@@ -6,8 +6,19 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+
+/// Limits checked against `release.json` before anything is unpacked or read into memory.
+///
+/// Cloudflare's own limits are 25 MiB per static asset and 10 MiB compressed code for a Worker.
+/// The bundle is read from a self-described `release.json`, so cidd bounds the declared sizes
+/// first: at most 10000 files, 128 MiB in total, 25 MiB per file, and 10 MiB in total for the
+/// uncompressed files under `worker/` (a conservative check for the compressed code limit).
+const MAX_FILE_COUNT: usize = 10_000;
+const MAX_TOTAL_DECLARED_SIZE: u64 = 128 * 1024 * 1024;
+const MAX_FILE_SIZE: u64 = 25 * 1024 * 1024;
+const MAX_MODULES_TOTAL_SIZE: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMeta {
@@ -392,14 +403,42 @@ fn parse_files(value: Option<&Value>) -> Result<Vec<FileMeta>> {
             ))
         }
     }
+    if files.len() > MAX_FILE_COUNT {
+        return Err(Error::Release(format!(
+            "release.json lists {} files, over the {MAX_FILE_COUNT} file limit",
+            files.len()
+        )));
+    }
     let mut seen = BTreeSet::new();
+    let mut total_size = 0u64;
+    let mut modules_total = 0u64;
     for file in &files {
-        sanitize_path(Path::new(&file.path))?;
+        let sanitized = sanitize_path(Path::new(&file.path))?;
         if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Release(format!(
                 "release file {:?} has an invalid sha256",
                 file.path
             )));
+        }
+        if file.size > MAX_FILE_SIZE {
+            return Err(Error::Release(format!(
+                "release file {:?} declares {} bytes, over the {MAX_FILE_SIZE} byte per-file limit",
+                file.path, file.size
+            )));
+        }
+        total_size = total_size.saturating_add(file.size);
+        if total_size > MAX_TOTAL_DECLARED_SIZE {
+            return Err(Error::Release(format!(
+                "release.json declares more than the {MAX_TOTAL_DECLARED_SIZE} byte total limit"
+            )));
+        }
+        if sanitized.starts_with("worker") {
+            modules_total = modules_total.saturating_add(file.size);
+            if modules_total > MAX_MODULES_TOTAL_SIZE {
+                return Err(Error::Release(format!(
+                    "release.json declares more than the {MAX_MODULES_TOTAL_SIZE} byte limit for the uncompressed worker/ modules"
+                )));
+            }
         }
         if !seen.insert(file.path.clone()) {
             return Err(Error::Release(format!(
@@ -411,12 +450,29 @@ fn parse_files(value: Option<&Value>) -> Result<Vec<FileMeta>> {
     Ok(files)
 }
 
+/// Whether a dot-prefixed path component is allowed. Only `.well-known` exactly, and only
+/// somewhere under `assets/` (for `assets/.well-known/security.txt` and the like).
+pub fn allowed_dot_component(component: &str, under_assets: bool) -> bool {
+    under_assets && component == ".well-known"
+}
+
 fn sanitize_path(path: &Path) -> Result<PathBuf> {
     let mut out = PathBuf::new();
+    let mut first = true;
+    let mut under_assets = false;
     for component in path.components() {
         match component {
             Component::Normal(part) => {
-                if part.as_encoded_bytes().starts_with(b".") {
+                if first {
+                    under_assets = part.as_encoded_bytes() == b"assets";
+                    first = false;
+                }
+                if part.as_encoded_bytes().starts_with(b".")
+                    && !(under_assets
+                        && part
+                            .to_str()
+                            .is_some_and(|name| allowed_dot_component(name, true)))
+                {
                     return Err(Error::Release(format!(
                         "refusing dotfile path component: {}",
                         path.display()
@@ -464,7 +520,8 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path, files: &[FileMeta]) -> Result<()> {
         .entries()
         .map_err(|e| Error::Release(format!("cannot read bundle.tar.gz: {e}")))?;
     let mut seen_files = BTreeSet::new();
-    let mut entry_count = 0usize;
+    let mut file_count = 0usize;
+    let mut dir_count = 0usize;
     for entry in entries {
         let mut entry = entry.map_err(|e| Error::Release(format!("cannot read tar entry: {e}")))?;
         let path = entry
@@ -472,16 +529,25 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path, files: &[FileMeta]) -> Result<()> {
             .map_err(|e| Error::Release(format!("cannot read tar path: {e}")))?
             .into_owned();
         let sanitized = sanitize_path(&path)?;
-        entry_count += 1;
-        if entry_count > files.len() {
-            return Err(Error::Release(format!(
-                "bundle contains more entries than release.json's {} files",
-                files.len()
-            )));
-        }
         let kind = entry.header().entry_type();
         match kind {
             tar::EntryType::Directory => {
+                dir_count += 1;
+                if dir_count > files.len() {
+                    return Err(Error::Release(format!(
+                        "bundle contains more directory entries than release.json's {} files",
+                        files.len()
+                    )));
+                }
+                if !declared
+                    .keys()
+                    .any(|file| file != &sanitized && file.starts_with(&sanitized))
+                {
+                    return Err(Error::Release(format!(
+                        "bundle contains directory entry {} that is not a prefix of any listed file",
+                        sanitized.display()
+                    )));
+                }
                 fs::create_dir_all(root.join(&sanitized)).map_err(|e| {
                     Error::Release(format!(
                         "cannot create directory {}: {e}",
@@ -490,6 +556,13 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path, files: &[FileMeta]) -> Result<()> {
                 })?;
             }
             tar::EntryType::Regular => {
+                file_count += 1;
+                if file_count > files.len() {
+                    return Err(Error::Release(format!(
+                        "bundle contains more entries than release.json's {} files",
+                        files.len()
+                    )));
+                }
                 if !seen_files.insert(sanitized.clone()) {
                     return Err(Error::Release(format!(
                         "bundle contains duplicate file {}",
@@ -547,9 +620,9 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path, files: &[FileMeta]) -> Result<()> {
             }
         }
     }
-    if entry_count != files.len() {
+    if file_count != files.len() {
         return Err(Error::Release(format!(
-            "bundle has {entry_count} entries but release.json lists {} files",
+            "bundle has {file_count} files but release.json lists {} files",
             files.len()
         )));
     }
@@ -581,18 +654,29 @@ fn verify_unpacked(root: &Path, files: &[FileMeta]) -> Result<()> {
                 file.path
             )));
         }
-        let bytes = fs::read(&target).map_err(|e| {
+        let mut handle = File::open(&target).map_err(|e| {
             Error::Release(format!("cannot read release file {:?}: {e}", file.path))
         })?;
-        if bytes.len() as u64 != file.size {
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let read = handle.read(&mut buffer).map_err(|e| {
+                Error::Release(format!("cannot read release file {:?}: {e}", file.path))
+            })?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            size += read as u64;
+        }
+        if size != file.size {
             return Err(Error::Release(format!(
-                "release file {:?} size {} does not match {}",
-                file.path,
-                bytes.len(),
-                file.size
+                "release file {:?} size {size} does not match {}",
+                file.path, file.size
             )));
         }
-        let actual = sha256_hex(&bytes);
+        let actual = hex::encode(hasher.finalize());
         if actual != file.sha256 {
             return Err(Error::Release(format!(
                 "release file {:?} sha256 {actual} does not match {}",
@@ -694,6 +778,84 @@ fn verify_wrangler_json(root: &Path, expected_worker: &str) -> Result<Value> {
         }
     }
     Ok(value)
+}
+
+/// The upload shape of a flat `wrangler.json`: main module, compatibility date and flags, and
+/// the routing settings of the assets configuration. Shared with `cidd check`; `deliver.rs`
+/// still has its own copy until that file is next edited.
+pub type UploadShape = (Option<String>, Option<String>, Vec<String>, Option<Value>);
+
+fn safe_relative_path(value: &str, label: &str) -> std::result::Result<(), String> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!("{label} {value:?} must be a relative path"));
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                if part.as_encoded_bytes().starts_with(b".") {
+                    return Err(format!("{label} {value:?} must not contain dotfiles"));
+                }
+            }
+            _ => return Err(format!("{label} {value:?} must be a clean relative path")),
+        }
+    }
+    Ok(())
+}
+
+pub fn upload_shape(flat: &Value) -> std::result::Result<UploadShape, String> {
+    let main = match flat.get("main") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) => {
+            safe_relative_path(path, "main")?;
+            Some(path.clone())
+        }
+        Some(_) => return Err("wrangler.json main must be a string".into()),
+    };
+    let compatibility_date = match flat.get("compatibility_date") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(date)) => Some(date.clone()),
+        Some(_) => return Err("wrangler.json compatibility_date must be a string".into()),
+    };
+    let compatibility_flags = match flat.get("compatibility_flags") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut flags = Vec::with_capacity(items.len());
+            for item in items {
+                let flag = item.as_str().ok_or_else(|| {
+                    "wrangler.json compatibility_flags must be strings".to_owned()
+                })?;
+                flags.push(flag.to_owned());
+            }
+            flags
+        }
+        Some(_) => return Err("wrangler.json compatibility_flags must be a list".into()),
+    };
+    // Only the routing settings wrangler sends as `metadata.assets.config` (wrangler 4.175.0 cli.js 63073-63080).
+    let assets = match flat.get("assets") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| "wrangler.json assets must be an object".to_owned())?;
+            if let Some(directory) = object.get("directory") {
+                if directory.as_str() != Some("assets") {
+                    return Err(
+                        "wrangler.json assets.directory must be \"assets\" (the release layout)"
+                            .into(),
+                    );
+                }
+            }
+            let mut config = serde_json::Map::new();
+            for key in ["html_handling", "not_found_handling", "run_worker_first"] {
+                if let Some(setting) = object.get(key).filter(|v| !v.is_null()) {
+                    config.insert(key.to_owned(), setting.clone());
+                }
+            }
+            Some(Value::Object(config))
+        }
+    };
+    Ok((main, compatibility_date, compatibility_flags, assets))
 }
 
 #[cfg(test)]
@@ -1099,5 +1261,252 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("does not match release.json size"), "{err}");
+    }
+
+    fn tar_gz_with_dirs(dirs: &[&str], files: &[(&str, &[u8])]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for dir in dirs {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            builder
+                .append_data(&mut header, format!("{dir}/"), io::empty())
+                .unwrap();
+        }
+        for (path, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, *path, Cursor::new(*data))
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn package_entries(
+        bundle: Vec<u8>,
+        listed: &[(&str, &[u8], u64)],
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let files: Vec<Value> = listed
+            .iter()
+            .map(|(path, data, size)| {
+                json!({"path": path, "sha256": sha256_hex(data), "size": size})
+            })
+            .collect();
+        let release = json!({
+            "schema": 1, "kind": "worker", "program": "site", "commit": commit(),
+            "worker_name": "site", "has_main": true, "wrangler_version": "4",
+            "bundle": {"file": "bundle.tar.gz", "sha256": sha256_hex(&bundle), "size": bundle.len()},
+            "files": files, "routes_declared": false, "migrations": [],
+        })
+        .to_string()
+        .into_bytes();
+        let sums = format!(
+            "{}  release.json\n{}  bundle.tar.gz\n",
+            sha256_hex(&release),
+            sha256_hex(&bundle)
+        )
+        .into_bytes();
+        (release, sums, bundle)
+    }
+
+    #[test]
+    fn directory_entries_must_be_prefixes_of_listed_files() {
+        let wrangler = br#"{"name":"site","workers_dev":false,"preview_urls":false}"#;
+        let files: [(&str, &[u8]); 2] = [
+            ("wrangler.json", wrangler.as_slice()),
+            ("worker/index.js", b"export default {};".as_slice()),
+        ];
+        let listed: Vec<(&str, &[u8], u64)> = files
+            .iter()
+            .map(|(path, data)| (*path, *data, data.len() as u64))
+            .collect();
+        let bundle = tar_gz_with_dirs(&["worker"], &files);
+        let (release, sums, bundle) = package_entries(bundle, &listed);
+        verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+
+        let bundle = tar_gz_with_dirs(&["worker", "unlisted"], &files);
+        let (release, sums, bundle) = package_entries(bundle, &listed);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("not a prefix"), "{err}");
+
+        let bundle = tar_gz_with_dirs(&["worker", "worker", "worker"], &files);
+        let (release, sums, bundle) = package_entries(bundle, &listed);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("more directory entries"), "{err}");
+    }
+
+    #[test]
+    fn dot_well_known_under_assets_is_allowed() {
+        let mut entries = good_entries();
+        entries.push(("assets/.well-known/security.txt", b"Contact: x".as_slice()));
+        let (release, sums, bundle) = package(&entries, "site");
+        let unpacked =
+            verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+        assert!(unpacked
+            .dir
+            .path()
+            .join("assets/.well-known/security.txt")
+            .is_file());
+    }
+
+    #[test]
+    fn declared_caps_are_checked_before_unpacking() {
+        let wrangler = br#"{"name":"site","workers_dev":false,"preview_urls":false}"#;
+        let files: [(&str, &[u8]); 2] = [
+            ("wrangler.json", wrangler.as_slice()),
+            ("worker/index.js", b"x".as_slice()),
+        ];
+        let bundle = tar_gz(&files);
+        let listed = [
+            ("wrangler.json", wrangler.as_slice(), wrangler.len() as u64),
+            ("worker/index.js", b"x".as_slice(), MAX_FILE_SIZE + 1),
+        ];
+        let (release, sums, bundle) = package_entries(bundle, &listed);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("per-file"), "{err}");
+
+        let modules: [(&str, &[u8]); 3] = [
+            ("wrangler.json", wrangler.as_slice()),
+            ("worker/a.js", b"a".as_slice()),
+            ("worker/b.js", b"b".as_slice()),
+        ];
+        let bundle = tar_gz(&modules);
+        let listed = [
+            ("wrangler.json", wrangler.as_slice(), wrangler.len() as u64),
+            ("worker/a.js", b"a".as_slice(), 6 * 1024 * 1024),
+            ("worker/b.js", b"b".as_slice(), 6 * 1024 * 1024),
+        ];
+        let (release, sums, bundle) = package_entries(bundle, &listed);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("worker/"), "{err}");
+
+        let assets: [(&str, &[u8]); 2] = [
+            ("wrangler.json", wrangler.as_slice()),
+            ("assets/a.bin", b"a".as_slice()),
+        ];
+        let bundle = tar_gz(&assets);
+        let mut listed: Vec<(&str, &[u8], u64)> = Vec::new();
+        for index in 0..6 {
+            let path = match index {
+                0 => "wrangler.json",
+                1 => "assets/a.bin",
+                2 => "assets/b.bin",
+                3 => "assets/c.bin",
+                4 => "assets/d.bin",
+                _ => "assets/e.bin",
+            };
+            listed.push((path, b"a".as_slice(), 22 * 1024 * 1024));
+        }
+        let (release, sums, bundle) = package_entries(bundle, &listed);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("total limit"), "{err}");
+    }
+
+    fn cidr_stage(with_assets: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("worker")).unwrap();
+        fs::write(root.join("worker/index.js"), b"export default {};").unwrap();
+        if with_assets {
+            fs::create_dir_all(root.join("assets")).unwrap();
+            fs::write(root.join("assets/index.html"), b"<title>x</title>").unwrap();
+            fs::write(root.join("assets/__release.txt"), format!("{}\n", commit())).unwrap();
+        }
+        let flat = json!({
+            "name": "site",
+            "main": "worker/index.js",
+            "no_bundle": true,
+            "find_additional_modules": true,
+            "base_dir": "worker",
+            "compatibility_date": "2026-12-01",
+            "workers_dev": false,
+            "preview_urls": false
+        });
+        fs::write(
+            root.join("wrangler.json"),
+            format!("{}\n", serde_json::to_string_pretty(&flat).unwrap()),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn cidr_release_for(
+        stage_dir: &Path,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, cidr::worker::pack::FileEntry) {
+        let (bundle, files) = cidr::worker::pack::pack(stage_dir).unwrap();
+        let first = files[0].clone();
+        let release = cidr::worker::Release {
+            schema: 1,
+            kind: "worker".into(),
+            program: "site".into(),
+            commit: commit(),
+            worker_name: "site".into(),
+            has_main: true,
+            wrangler_version: "4.0.0".into(),
+            bundle: cidr::worker::BundleInfo {
+                file: "bundle.tar.gz".into(),
+                sha256: cidr::worker::pack::sha256_hex(&bundle),
+                size: bundle.len() as u64,
+            },
+            files,
+            routes_declared: Vec::new(),
+            migrations: Vec::new(),
+        };
+        let release_json = format!("{}\n", serde_json::to_string_pretty(&release).unwrap());
+        let sums = format!(
+            "{}  bundle.tar.gz\n{}  release.json\n",
+            cidr::worker::pack::sha256_hex(&bundle),
+            cidr::worker::pack::sha256_hex(release_json.as_bytes())
+        );
+        (release_json.into_bytes(), sums.into_bytes(), bundle, first)
+    }
+
+    #[test]
+    fn a_real_cidr_bundle_is_accepted_by_cidd() {
+        for with_assets in [false, true] {
+            let dir = cidr_stage(with_assets);
+            let (release, sums, bundle, _) = cidr_release_for(dir.path());
+            let unpacked = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+                .unwrap_or_else(|e| panic!("with_assets={with_assets}: {e}"));
+            assert_eq!(unpacked.worker_name, "site");
+        }
+    }
+
+    #[test]
+    fn a_cidr_bundle_with_dot_well_known_assets_is_accepted_by_cidd() {
+        let dir = cidr_stage(true);
+        fs::create_dir_all(dir.path().join("assets/.well-known")).unwrap();
+        fs::write(
+            dir.path().join("assets/.well-known/security.txt"),
+            b"Contact: x",
+        )
+        .unwrap();
+        let (release, sums, bundle, _) = cidr_release_for(dir.path());
+        let unpacked =
+            verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+        assert!(unpacked
+            .dir
+            .path()
+            .join("assets/.well-known/security.txt")
+            .is_file());
     }
 }
