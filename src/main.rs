@@ -168,7 +168,7 @@ fn run_probe(args: ProbeArgs) -> Result<ExitCode> {
     // exactly which Worker to delete.
     eprintln!(
         "probe: scratch Worker {name} in account {}; if this run is killed before it ends, delete it: \
-         DELETE https://api.cloudflare.com/client/v4/accounts/{}/workers/scripts/{name}?force=true",
+         DELETE https://api.cloudflare.com/client/v4/accounts/{}/workers/scripts/{name}",
         args.account, args.account
     );
     let report = probe::probe(http.as_ref(), &token, &args.account, &name, &interrupted);
