@@ -1,6 +1,7 @@
 //! Fetch, verify and unpack a published release from the generic package registry.
 
-use crate::{Error, Result, Store};
+use crate::{Error, Result};
+use cidf::{Api, PackageFile};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,8 @@ pub struct Release {
     pub has_main: bool,
     pub wrangler_version: String,
     pub files: Vec<FileMeta>,
+    /// A note describing the routes `release.json` declares (held by OpenTofu, not deployed here).
+    pub routes_declared: Option<String>,
     pub dir: tempfile::TempDir,
 }
 
@@ -35,16 +38,26 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Fetch `release.json`, `SHA256SUMS` and `bundle.tar.gz`, verify them and unpack the bundle into a fresh temp dir.
+/// When `expect_sums` is given, each fetched file's sha256 must also match the line for it in that build journal.
 pub fn fetch_and_unpack(
-    store: &dyn Store,
+    api: &dyn Api,
     owner: &str,
     program: &str,
     commit: &str,
     worker: &str,
+    expect_sums: Option<&Path>,
 ) -> Result<Release> {
-    let release_bytes = store.package_get(owner, program, commit, "release.json")?;
-    let sums_bytes = store.package_get(owner, program, commit, "SHA256SUMS")?;
-    let bundle_bytes = store.package_get(owner, program, commit, "bundle.tar.gz")?;
+    let get = |file: &str| -> Result<Vec<u8>> {
+        let package_file = PackageFile::new(owner, program, commit, file)?;
+        api.package_get(&package_file)?
+            .ok_or_else(|| Error::Store(format!("missing {file}")))
+    };
+    let release_bytes = get("release.json")?;
+    let sums_bytes = get("SHA256SUMS")?;
+    let bundle_bytes = get("bundle.tar.gz")?;
+    if let Some(path) = expect_sums {
+        verify_expected_sums(path, &release_bytes, &sums_bytes, &bundle_bytes)?;
+    }
     verify_and_unpack(
         &release_bytes,
         &sums_bytes,
@@ -53,6 +66,48 @@ pub fn fetch_and_unpack(
         commit,
         worker,
     )
+}
+
+fn verify_expected_sums(
+    path: &Path,
+    release_bytes: &[u8],
+    sums_bytes: &[u8],
+    bundle_bytes: &[u8],
+) -> Result<()> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        Error::Release(format!(
+            "release bytes differ from the build journal: cannot read {}: {e}",
+            path.display()
+        ))
+    })?;
+    let expected = parse_sums(&text).map_err(|e| {
+        Error::Release(format!(
+            "release bytes differ from the build journal: {}: {e}",
+            path.display()
+        ))
+    })?;
+    let actual = [
+        ("release.json", sha256_hex(release_bytes)),
+        ("bundle.tar.gz", sha256_hex(bundle_bytes)),
+        ("SHA256SUMS", sha256_hex(sums_bytes)),
+    ];
+    for (name, hash) in actual {
+        match expected.get(name) {
+            Some(want) if want == &hash => {}
+            Some(want) => {
+                return Err(Error::Release(format!(
+                    "release bytes differ from the build journal: {name} is {hash}, build journal says {want}"
+                )))
+            }
+            None => {
+                return Err(Error::Release(format!(
+                    "release bytes differ from the build journal: {} has no {name} line",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The verification and unpacking half of [`fetch_and_unpack`], usable directly in tests.
@@ -144,15 +199,7 @@ pub fn verify_and_unpack(
         .and_then(Value::as_bool)
         .ok_or_else(|| Error::Release("release.json has no has_main".into()))?;
     let wrangler_version = required_str(&value, "wrangler_version")?;
-    if value
-        .get("routes_declared")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Err(Error::Release(
-            "release declares routes, but this driver delivers no routes".into(),
-        ));
-    }
+    let routes_declared = routes_declared(value.get("routes_declared"));
     if let Some(migrations) = value.get("migrations").and_then(Value::as_array) {
         if !migrations.is_empty() {
             return Err(Error::Release(
@@ -204,7 +251,7 @@ pub fn verify_and_unpack(
         .map_err(|e| Error::Release(format!("cannot make a temporary directory: {e}")))?;
     unpack_tar_gz(bundle_bytes, dir.path())?;
     verify_unpacked(dir.path(), &files)?;
-    verify_wrangler_json(dir.path())?;
+    verify_wrangler_json(dir.path(), expected_worker)?;
 
     Ok(Release {
         schema: schema as u32,
@@ -215,8 +262,33 @@ pub fn verify_and_unpack(
         has_main,
         wrangler_version: wrangler_version.to_owned(),
         files,
+        routes_declared,
         dir,
     })
+}
+
+fn routes_declared(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    match value {
+        Value::Null => None,
+        Value::Bool(false) => None,
+        Value::Bool(true) => Some("declared".into()),
+        Value::String(text) if text.is_empty() => None,
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) if items.is_empty() => None,
+        Value::Array(items) => Some(
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        Value::Object(map) if map.is_empty() => None,
+        other => Some(other.to_string()),
+    }
 }
 
 fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -504,15 +576,33 @@ fn collect_files(root: &Path, at: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn verify_wrangler_json(root: &Path) -> Result<()> {
+fn verify_wrangler_json(root: &Path, expected_worker: &str) -> Result<()> {
     let path = root.join("wrangler.json");
     let bytes = fs::read(&path)
         .map_err(|e| Error::Release(format!("bundle has no readable wrangler.json: {e}")))?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| Error::Release(format!("wrangler.json is not JSON: {e}")))?;
+    match value.get("name").and_then(Value::as_str) {
+        Some(name) if name == expected_worker => {}
+        Some(name) => {
+            return Err(Error::Release(format!(
+                "wrangler.json name {name:?} must equal target worker {expected_worker:?}"
+            )))
+        }
+        None => {
+            return Err(Error::Release(format!(
+                "wrangler.json has no name (target worker {expected_worker:?})"
+            )))
+        }
+    }
     if value.get("workers_dev") != Some(&Value::Bool(false)) {
         return Err(Error::Release(
             "wrangler.json must set workers_dev = false".into(),
+        ));
+    }
+    if value.get("preview_urls") != Some(&Value::Bool(false)) {
+        return Err(Error::Release(
+            "wrangler.json must set preview_urls = false".into(),
         ));
     }
     if let Some(route) = value.get("route") {
@@ -536,33 +626,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    struct MemStore {
+    struct FakeApi {
         files: std::collections::HashMap<String, Vec<u8>>,
     }
 
-    impl Store for MemStore {
-        fn package_get(
-            &self,
-            _owner: &str,
-            _package: &str,
-            _version: &str,
-            file: &str,
-        ) -> Result<Vec<u8>> {
-            self.files
-                .get(file)
-                .cloned()
-                .ok_or_else(|| Error::Store(format!("missing {file}")))
+    impl Api for FakeApi {
+        fn forge(&self) -> &cidf::Forge {
+            unreachable!()
         }
 
-        fn package_put(
-            &self,
-            _owner: &str,
-            _package: &str,
-            _version: &str,
-            _file: &str,
-            _bytes: &[u8],
-        ) -> Result<()> {
-            unreachable!()
+        fn package_get(&self, file: &PackageFile) -> cidf::Result<Option<Vec<u8>>> {
+            Ok(self.files.get(&file.file).cloned())
         }
     }
 
@@ -586,6 +660,14 @@ mod tests {
     }
 
     fn package(entries: &[(&str, &[u8])], worker: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        package_with_routes(entries, worker, json!(false))
+    }
+
+    fn package_with_routes(
+        entries: &[(&str, &[u8])],
+        worker: &str,
+        routes_declared: Value,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let bundle = tar_gz(entries);
         let files: Vec<Value> = entries
             .iter()
@@ -611,7 +693,7 @@ mod tests {
                 "size": bundle.len(),
             },
             "files": files,
-            "routes_declared": false,
+            "routes_declared": routes_declared,
             "migrations": [],
         })
         .to_string()
@@ -629,7 +711,8 @@ mod tests {
         vec![
             (
                 "wrangler.json",
-                br#"{"name":"site","workers_dev":false,"no_bundle":true}"#.as_slice(),
+                br#"{"name":"site","workers_dev":false,"preview_urls":false,"no_bundle":true}"#
+                    .as_slice(),
             ),
             ("worker/index.js", b"export default {};".as_slice()),
             (
@@ -653,7 +736,7 @@ mod tests {
             "export default {};"
         );
 
-        let store = MemStore {
+        let api = FakeApi {
             files: [
                 ("release.json".to_owned(), release),
                 ("SHA256SUMS".to_owned(), sums),
@@ -662,7 +745,7 @@ mod tests {
             .into_iter()
             .collect(),
         };
-        let fetched = fetch_and_unpack(&store, "owner", "site", &commit(), "site").unwrap();
+        let fetched = fetch_and_unpack(&api, "owner", "site", &commit(), "site", None).unwrap();
         assert!(fetched.dir.path().join("assets/index.html").is_file());
     }
 
@@ -774,7 +857,7 @@ mod tests {
         let entries: Vec<(&str, &[u8])> = vec![
             (
                 "wrangler.json",
-                br#"{"name":"site","workers_dev":false,"routes":["site.example.com/*"]}"#
+                br#"{"name":"site","workers_dev":false,"preview_urls":false,"routes":["site.example.com/*"]}"#
                     .as_slice(),
             ),
             ("worker/index.js", b"x".as_slice()),
@@ -785,5 +868,68 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("no routes"), "{err}");
+    }
+
+    #[test]
+    fn wrangler_name_and_preview_urls_are_checked() {
+        let mismatch: Vec<(&str, &[u8])> = vec![
+            (
+                "wrangler.json",
+                br#"{"name":"other","workers_dev":false,"preview_urls":false}"#.as_slice(),
+            ),
+            ("worker/index.js", b"x".as_slice()),
+        ];
+        let (release, sums, bundle) = package(&mismatch, "site");
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("name") && err.contains("other"), "{err}");
+
+        let preview: Vec<(&str, &[u8])> = vec![
+            (
+                "wrangler.json",
+                br#"{"name":"site","workers_dev":false,"preview_urls":true}"#.as_slice(),
+            ),
+            ("worker/index.js", b"x".as_slice()),
+        ];
+        let (release, sums, bundle) = package(&preview, "site");
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("preview_urls"), "{err}");
+
+        let absent: Vec<(&str, &[u8])> = vec![
+            (
+                "wrangler.json",
+                br#"{"name":"site","workers_dev":false}"#.as_slice(),
+            ),
+            ("worker/index.js", b"x".as_slice()),
+        ];
+        let (release, sums, bundle) = package(&absent, "site");
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("preview_urls"), "{err}");
+    }
+
+    #[test]
+    fn routes_declared_is_recorded_not_refused() {
+        for declared in [
+            json!(true),
+            json!(["site.example.com/*", "www.example.com/*"]),
+            json!("site.example.com/*"),
+        ] {
+            let (release, sums, bundle) = package_with_routes(&good_entries(), "site", declared);
+            let unpacked =
+                verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+            assert!(unpacked.routes_declared.is_some());
+        }
+        let (release, sums, bundle) = package(&good_entries(), "site");
+        let unpacked =
+            verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+        assert!(unpacked.routes_declared.is_none());
     }
 }

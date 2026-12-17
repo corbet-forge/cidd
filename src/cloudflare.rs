@@ -35,6 +35,15 @@ pub trait Provider: Send + Sync {
         versions: &[(String, u8)],
         message: &str,
     ) -> Result<()>;
+
+    /// The 40-hex commit recorded in a version's `workers/message` annotation, or `None` for a hand-deployed
+    /// version.
+    fn version_commit(
+        &self,
+        account: &str,
+        worker: &str,
+        version_id: &str,
+    ) -> Result<Option<String>>;
 }
 
 /// The real Cloudflare API implementation.
@@ -57,7 +66,11 @@ impl Cloudflare {
     }
 
     fn request(&self, method: Method, account: &str, worker: &str) -> Request {
-        Request::new(method, self.url(account, worker))
+        self.request_url(method, self.url(account, worker))
+    }
+
+    fn request_url(&self, method: Method, url: String) -> Request {
+        Request::new(method, url)
             .header(
                 "Authorization",
                 format!("Bearer {}", self.credential.expose()),
@@ -100,6 +113,37 @@ impl Provider for Cloudflare {
         let value = parse_json(&answer)?;
         check_success(&value, answer.status)?;
         Ok(())
+    }
+
+    fn version_commit(
+        &self,
+        account: &str,
+        worker: &str,
+        version_id: &str,
+    ) -> Result<Option<String>> {
+        let url = format!(
+            "{BASE}/accounts/{}/workers/scripts/{}/versions/{}",
+            cidf::url::encode_path(account),
+            cidf::url::encode_path(worker),
+            cidf::url::encode_path(version_id)
+        );
+        let answer = self.http.send(&self.request_url(Method::Get, url))?;
+        let value = parse_json(&answer)?;
+        check_success(&value, answer.status)?;
+        let message = value
+            .get("result")
+            .and_then(|result| result.get("metadata"))
+            .and_then(|metadata| metadata.get("annotations"))
+            .and_then(|annotations| annotations.get("workers/message"))
+            .and_then(Value::as_str);
+        let Some(first) = message.and_then(|m| m.split_whitespace().next()) else {
+            return Ok(None);
+        };
+        if first.len() == 40 && first.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(Some(first.to_owned()))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -323,5 +367,46 @@ mod tests {
             .to_string();
         assert!(err.contains("10042"), "{err}");
         assert!(err.contains("bad deployment"), "{err}");
+    }
+
+    #[test]
+    fn version_commit_reads_the_first_word_of_the_message() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let account = "0123456789abcdef0123456789abcdef";
+        let http = Arc::new(FakeHttp::new(vec![
+            (
+                200,
+                json!({"success": true, "result": {"id": "v1", "metadata": {"annotations": {
+                    "workers/message": format!("{commit} run-1")
+                }}}}),
+            ),
+            (
+                200,
+                json!({"success": true, "result": {"id": "v2", "metadata": {"annotations": {
+                    "workers/message": "deployed by hand"
+                }}}}),
+            ),
+            (
+                200,
+                json!({"success": true, "result": {"id": "v3", "metadata": {"annotations": {}}}}),
+            ),
+        ]));
+        let cf = Cloudflare::new(http.clone(), Secret::new("cf-token-value"));
+        assert_eq!(
+            cf.version_commit(account, "site", "v1").unwrap(),
+            Some(commit.to_owned())
+        );
+        assert_eq!(cf.version_commit(account, "site", "v2").unwrap(), None);
+        assert_eq!(cf.version_commit(account, "site", "v3").unwrap(), None);
+        let seen = http.seen.lock().unwrap();
+        assert_eq!(seen[0].method, Method::Get);
+        assert_eq!(
+            seen[0].url,
+            format!("{BASE}/accounts/{account}/workers/scripts/site/versions/v1")
+        );
+        assert!(seen[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer cf-token-value"));
     }
 }

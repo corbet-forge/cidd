@@ -30,6 +30,7 @@ pub fn upload(request: &WranglerUpload<'_>) -> Result<String> {
         .map_err(|e| Error::Wrangler(format!("cannot make a temporary HOME: {e}")))?;
     let output_path = temp.path().join("wrangler-output.ndjson");
     let tag: String = request.commit.chars().take(12).collect();
+    let message = version_message(request.commit, request.run);
 
     let mut command = Command::new(request.executable);
     command.current_dir(request.dir);
@@ -41,7 +42,7 @@ pub fn upload(request: &WranglerUpload<'_>) -> Result<String> {
         .arg("--tag")
         .arg(&tag)
         .arg("--message")
-        .arg(request.run);
+        .arg(&message);
     if request.dry_run {
         command.arg("--dry-run");
     }
@@ -82,6 +83,15 @@ pub fn upload(request: &WranglerUpload<'_>) -> Result<String> {
         ))
     })?;
     parse_version_id(&text)
+}
+
+/// The version message: the full commit, a space, and the run truncated so the whole message is at most 100
+/// characters.
+pub fn version_message(commit: &str, run: &str) -> String {
+    const LIMIT: usize = 100;
+    let used = commit.chars().count() + 1;
+    let run: String = run.chars().take(LIMIT.saturating_sub(used)).collect();
+    format!("{commit} {run}")
 }
 
 fn trim_output(text: &str) -> &str {
@@ -179,8 +189,9 @@ mod tests {
         assert_eq!(
             args,
             format!(
-                "ARGS:versions upload --config wrangler.json --tag {} --message run-42",
-                &commit[..12]
+                "ARGS:versions upload --config wrangler.json --tag {} --message {} run-42",
+                &commit[..12],
+                commit
             )
         );
         let env: HashMap<String, String> = lines
@@ -280,5 +291,18 @@ mod tests {
         assert_eq!(got, "ver-dry");
         let text = fs::read_to_string(&log).unwrap();
         assert!(text.lines().next().unwrap().ends_with("--dry-run"));
+    }
+
+    #[test]
+    fn version_message_keeps_the_full_commit_and_is_at_most_100_characters() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let message = version_message(commit, &"x".repeat(80));
+        assert_eq!(message.chars().count(), 100);
+        assert!(message.starts_with(&format!("{commit} ")));
+        assert_eq!(&message[41..], &"x".repeat(59));
+        assert_eq!(
+            version_message(commit, "run-42"),
+            format!("{commit} run-42")
+        );
     }
 }

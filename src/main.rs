@@ -3,7 +3,6 @@ use cidd::cloudflare::{Cloudflare, Provider};
 use cidd::decl::Target;
 use cidd::deliver::{self, DeliverRequest, Dependencies, RollbackRequest, RunResult};
 use cidd::secret::Secret;
-use cidd::HttpStore;
 use cidf::http::{Client, Http};
 use cidf::{Api, RepoId, Token};
 use clap::{Args, Parser, Subcommand};
@@ -69,6 +68,9 @@ struct DeliverArgs {
     /// Upload and stop without staging, verifying, promoting or writing a journal.
     #[arg(long)]
     dry_run: bool,
+    /// Build journal SHA256SUMS expected from the operator's build.
+    #[arg(long)]
+    expect_sums: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -97,7 +99,6 @@ fn run() -> Result<ExitCode> {
 
 struct ForgeSetup {
     api: Box<dyn Api>,
-    store: HttpStore,
     http: Arc<dyn Http>,
     repo: RepoId,
 }
@@ -115,18 +116,8 @@ fn connect(common: &CommonArgs) -> Result<ForgeSetup> {
         Some(forge) => forge,
         None => cidf::detect(http.as_ref(), &common.forge, None)?,
     };
-    let api = cidf::connect(
-        forge.clone(),
-        http.clone(),
-        Some(Token::new(token.expose())),
-    );
-    let store = HttpStore::new(forge.base, token, http.clone());
-    Ok(ForgeSetup {
-        api,
-        store,
-        http,
-        repo,
-    })
+    let api = cidf::connect(forge, http.clone(), Some(Token::new(token.expose())));
+    Ok(ForgeSetup { api, http, repo })
 }
 
 fn provider_factory(
@@ -151,10 +142,10 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
         credentials_dir: common.credentials_dir.clone(),
         state_dir: common.state_dir,
         dry_run: args.dry_run,
+        expect_sums: args.expect_sums,
     };
     let deps = Dependencies {
         api: setup.api.as_ref(),
-        store: &setup.store,
         http: setup.http.as_ref(),
     };
     let make_provider = provider_factory(common.credentials_dir, setup.http.clone());
@@ -177,7 +168,6 @@ fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
     };
     let deps = Dependencies {
         api: setup.api.as_ref(),
-        store: &setup.store,
         http: setup.http.as_ref(),
     };
     let make_provider = provider_factory(common.credentials_dir, setup.http.clone());
