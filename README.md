@@ -63,6 +63,31 @@ Before any release work, the run requires: `permit.program == target.program`; `
 returns the filtered binding sections the uploader receives, and names any binding not in the permit); and every
 check URL's host is in `permit.hosts`.
 
+## Checking declarations in CI
+
+A product repository can check its declarations in ordinary CI without a credential or network access to any
+provider:
+
+```sh
+cidd check --repo-root .
+```
+
+It reads only files under the repository root and runs only the wrangler config reader through `node`. It reports
+every problem it finds, one line each, and exits 1 if there are any, 0 if there are none. On success it prints
+`ok: <n> targets, <m> programs`; a repository without `.ci/delivery.toml` prints `ok: no delivery targets` and exits 0.
+
+It checks:
+
+1. `.ci/delivery.toml` exists and parses with `decl.rs` (schema, unknown keys, names, account, `https` checks and at
+   least one check per target).
+2. `.ci/release.toml` parses with `cidr`'s reader.
+3. Every target's `program` is declared in `.ci/release.toml` with kind `"worker"`, and target names are unique.
+4. For every such program, `cidr::worker::resolve` succeeds (`workers_dev` and `preview_urls` off, no unknown keys
+   with values) and the resolved worker name equals the target's `worker`.
+5. If a target has `approved`, `by`, `on` and `register` are non-empty and `on` is a date `YYYY-MM-DD`.
+6. Migrations are not checked yet: the declaration schema does not have `[[target.migration]]`; that check will
+   require the named file to exist and record its sha256.
+
 ## The run
 
 ```

@@ -59,81 +59,21 @@ struct RawCheck {
 }
 
 impl Declaration {
+    /// Parse and validate strictly: any problem is an error (all problems, one per line).
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| Error::Declaration("delivery.toml is not UTF-8".into()))?;
-        let raw: RawDocument = toml::from_str(text)
-            .map_err(|e| Error::Declaration(format!("delivery.toml does not parse: {e}")))?;
-        if raw.schema != 1 {
-            return Err(Error::Declaration(format!(
-                "unsupported delivery.toml schema {} (only 1 is supported)",
-                raw.schema
-            )));
+        let (declaration, problems) = parse_document(bytes).map_err(Error::Declaration)?;
+        if !problems.is_empty() {
+            return Err(Error::Declaration(problems.join("; ")));
         }
-        let mut names = HashSet::new();
-        let mut targets = Vec::with_capacity(raw.targets.len());
-        for target in raw.targets {
-            if !is_name(&target.name) {
-                return Err(Error::Declaration(format!(
-                    "target name {:?} must match [a-z0-9-]+",
-                    target.name
-                )));
-            }
-            if !names.insert(target.name.clone()) {
-                return Err(Error::Declaration(format!(
-                    "duplicate target name {:?}",
-                    target.name
-                )));
-            }
-            for (label, value) in [("driver", &target.driver), ("program", &target.program)] {
-                if !is_name(value) {
-                    return Err(Error::Declaration(format!(
-                        "target {}: {} {:?} must match [a-z0-9-]+",
-                        target.name, label, value
-                    )));
-                }
-            }
-            let identity = target
-                .identity
-                .unwrap_or_else(|| DEFAULT_IDENTITY.to_owned());
-            if !is_identity_path(&identity) {
-                return Err(Error::Declaration(format!(
-                    "target {}: identity {:?} must be an absolute path without whitespace or a host",
-                    target.name, identity
-                )));
-            }
-            if target.checks.is_empty() {
-                return Err(Error::Declaration(format!(
-                    "target {}: at least one [[target.check]] is required",
-                    target.name
-                )));
-            }
-            let mut checks = Vec::with_capacity(target.checks.len());
-            for check in target.checks {
-                if !is_https_url(&check.url) {
-                    return Err(Error::Declaration(format!(
-                        "target {}: check url {:?} must be an https URL",
-                        target.name, check.url
-                    )));
-                }
-                checks.push(Check {
-                    url: check.url,
-                    expect: check.expect,
-                    contains: check.contains,
-                });
-            }
-            targets.push(Target {
-                name: target.name,
-                driver: target.driver,
-                program: target.program,
-                identity,
-                checks,
-            });
-        }
-        Ok(Self {
-            schema: raw.schema,
-            targets,
-        })
+        Ok(declaration)
+    }
+
+    /// Parse and validate, collecting every problem found (for `cidd check`).
+    ///
+    /// A declaration with per-target problems is still returned alongside the problem lines, so callers can keep
+    /// checking its targets. Only a fatal error (not UTF-8, invalid TOML, unknown keys, unsupported schema) is `Err`.
+    pub fn parse_collecting(bytes: &[u8]) -> std::result::Result<(Self, Vec<String>), String> {
+        parse_document(bytes)
     }
 
     pub fn target(&self, name: &str) -> Result<&Target> {
@@ -142,6 +82,83 @@ impl Declaration {
             .find(|t| t.name == name)
             .ok_or_else(|| Error::Declaration(format!("target {name:?} is not declared")))
     }
+}
+
+fn parse_document(bytes: &[u8]) -> std::result::Result<(Declaration, Vec<String>), String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "delivery.toml is not UTF-8".to_owned())?;
+    let raw: RawDocument =
+        toml::from_str(text).map_err(|e| format!("delivery.toml does not parse: {e}"))?;
+    if raw.schema != 1 {
+        return Err(format!(
+            "unsupported delivery.toml schema {} (only 1 is supported)",
+            raw.schema
+        ));
+    }
+    let mut names = HashSet::new();
+    let mut problems = Vec::new();
+    let mut targets = Vec::with_capacity(raw.targets.len());
+    for target in raw.targets {
+        if !is_name(&target.name) {
+            problems.push(format!(
+                "target name {:?} must match [a-z0-9-]+",
+                target.name
+            ));
+        }
+        if !names.insert(target.name.clone()) {
+            problems.push(format!("duplicate target name {:?}", target.name));
+        }
+        for (label, value) in [("driver", &target.driver), ("program", &target.program)] {
+            if !is_name(value) {
+                problems.push(format!(
+                    "target {}: {} {:?} must match [a-z0-9-]+",
+                    target.name, label, value
+                ));
+            }
+        }
+        let identity = target
+            .identity
+            .unwrap_or_else(|| DEFAULT_IDENTITY.to_owned());
+        if !is_identity_path(&identity) {
+            problems.push(format!(
+                "target {}: identity {:?} must be an absolute path without whitespace or a host",
+                target.name, identity
+            ));
+        }
+        if target.checks.is_empty() {
+            problems.push(format!(
+                "target {}: at least one [[target.check]] is required",
+                target.name
+            ));
+        }
+        let mut checks = Vec::with_capacity(target.checks.len());
+        for check in target.checks {
+            if !is_https_url(&check.url) {
+                problems.push(format!(
+                    "target {}: check url {:?} must be an https URL",
+                    target.name, check.url
+                ));
+            }
+            checks.push(Check {
+                url: check.url,
+                expect: check.expect,
+                contains: check.contains,
+            });
+        }
+        targets.push(Target {
+            name: target.name,
+            driver: target.driver,
+            program: target.program,
+            identity,
+            checks,
+        });
+    }
+    Ok((
+        Declaration {
+            schema: raw.schema,
+            targets,
+        },
+        problems,
+    ))
 }
 
 pub fn is_name(value: &str) -> bool {
@@ -277,6 +294,23 @@ contains = "<title>"
         );
         let err = Declaration::parse(text.as_bytes()).unwrap_err().to_string();
         assert!(err.contains("at least one"), "{err}");
+    }
+
+    #[test]
+    fn collecting_reports_every_problem() {
+        let text = VALID
+            .replace("identity = ", "identity_unused = ")
+            .replace("https://site.example.com/", "http://site.example.com/")
+            .replace("program = \"site\"", "program = \"Site\"");
+        let text = text.replace("identity_unused = ", "identity = ");
+        let (decl, problems) = Declaration::parse_collecting(text.as_bytes()).unwrap();
+        assert_eq!(decl.targets.len(), 1);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.contains("program")),
+            "{problems:?}"
+        );
+        assert!(problems.iter().any(|p| p.contains("https")), "{problems:?}");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use cidd::check;
 use cidd::cloudflare::{Cloudflare, Provider};
 use cidd::deliver::{self, DeliverRequest, Dependencies, Mode, RollbackRequest, RunResult};
 use cidd::permit::{Permit, PermitTarget};
@@ -31,6 +32,15 @@ enum Command {
     Deliver(DeliverArgs),
     /// Roll a target back to an explicit version by hand.
     Rollback(RollbackArgs),
+    /// Check declarations in a repository checkout without a credential or provider network.
+    Check(CheckArgs),
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    /// Root of the repository checkout.
+    #[arg(long)]
+    repo_root: PathBuf,
 }
 
 #[derive(Args)]
@@ -112,7 +122,27 @@ fn run() -> Result<ExitCode> {
     match cli.command {
         Command::Deliver(args) => run_deliver(args),
         Command::Rollback(args) => run_rollback(args),
+        Command::Check(args) => run_check(args),
     }
+}
+
+fn run_check(args: CheckArgs) -> Result<ExitCode> {
+    let report = check::check_repo(&args.repo_root)?;
+    if !report.delivery_present {
+        println!("ok: no delivery targets");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if report.problems.is_empty() {
+        println!(
+            "ok: {} targets, {} programs",
+            report.targets, report.programs
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    for problem in &report.problems {
+        eprintln!("{problem}");
+    }
+    Ok(ExitCode::FAILURE)
 }
 
 struct ForgeSetup {
