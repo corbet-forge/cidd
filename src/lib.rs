@@ -11,6 +11,7 @@ pub mod deliver;
 pub mod journal;
 pub mod release;
 pub mod secret;
+pub mod upload;
 pub mod wrangler;
 
 /// The one error type of the library.
