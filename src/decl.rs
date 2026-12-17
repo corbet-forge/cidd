@@ -108,126 +108,20 @@ struct RawCheck {
 
 impl Declaration {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| Error::Declaration("delivery.toml is not UTF-8".into()))?;
-        let raw: RawDocument = toml::from_str(text)
-            .map_err(|e| Error::Declaration(format!("delivery.toml does not parse: {e}")))?;
-        if raw.schema != 1 {
-            return Err(Error::Declaration(format!(
-                "unsupported delivery.toml schema {} (only 1 is supported)",
-                raw.schema
-            )));
+        let (declaration, problems) = parse_document(bytes, true).map_err(Error::Declaration)?;
+        if let Some(first) = problems.into_iter().next() {
+            return Err(Error::Declaration(first));
         }
-        let mut names = HashSet::new();
-        let mut targets = Vec::with_capacity(raw.targets.len());
-        for target in raw.targets {
-            if !is_name(&target.name) {
-                return Err(Error::Declaration(format!(
-                    "target name {:?} must match [a-z0-9-]+",
-                    target.name
-                )));
-            }
-            if !names.insert(target.name.clone()) {
-                return Err(Error::Declaration(format!(
-                    "duplicate target name {:?}",
-                    target.name
-                )));
-            }
-            for (label, value) in [
-                ("program", &target.program),
-                ("worker", &target.worker),
-                ("credential", &target.credential),
-            ] {
-                if !is_name(value) {
-                    return Err(Error::Declaration(format!(
-                        "target {}: {} {:?} must match [a-z0-9-]+",
-                        target.name, label, value
-                    )));
-                }
-            }
-            if !is_account(&target.account) {
-                return Err(Error::Declaration(format!(
-                    "target {}: account {:?} must be 32 hex characters",
-                    target.name, target.account
-                )));
-            }
-            let ring = match target.ring {
-                RawRing::Word(word) => {
-                    if word == "direct" {
-                        Ring::Direct
-                    } else {
-                        return Err(Error::Declaration(format!(
-                            "target {}: ring {:?} must be \"direct\" or {{ gradual = 1..=99 }}",
-                            target.name, word
-                        )));
-                    }
-                }
-                RawRing::Gradual(g) => {
-                    if (1..=99).contains(&g.gradual) {
-                        Ring::Gradual(g.gradual as u8)
-                    } else {
-                        return Err(Error::Declaration(format!(
-                            "target {}: gradual percent {} must be between 1 and 99",
-                            target.name, g.gradual
-                        )));
-                    }
-                }
-            };
-            let approved = match target.approved {
-                Some(a) => {
-                    if a.by.trim().is_empty()
-                        || a.on.trim().is_empty()
-                        || a.register.trim().is_empty()
-                    {
-                        return Err(Error::Declaration(format!(
-                            "target {}: approved.by, approved.on and approved.register must not be empty",
-                            target.name
-                        )));
-                    }
-                    Some(Approved {
-                        by: a.by,
-                        on: a.on,
-                        register: a.register,
-                    })
-                }
-                None => None,
-            };
-            if target.checks.is_empty() {
-                return Err(Error::Declaration(format!(
-                    "target {}: at least one [[target.check]] is required",
-                    target.name
-                )));
-            }
-            let mut checks = Vec::with_capacity(target.checks.len());
-            for check in target.checks {
-                if !is_https_url(&check.url) {
-                    return Err(Error::Declaration(format!(
-                        "target {}: check url {:?} must be an https URL",
-                        target.name, check.url
-                    )));
-                }
-                checks.push(Check {
-                    url: check.url,
-                    expect: check.expect,
-                    contains: check.contains,
-                });
-            }
-            targets.push(Target {
-                name: target.name,
-                driver: target.driver,
-                program: target.program,
-                account: target.account,
-                worker: target.worker,
-                credential: target.credential,
-                ring,
-                approved,
-                checks,
-            });
-        }
-        Ok(Self {
-            schema: raw.schema,
-            targets,
-        })
+        Ok(declaration)
+    }
+
+    /// Parse and validate the declaration, collecting every problem found.
+    ///
+    /// A declaration with per-target problems is still returned alongside the
+    /// problem lines so callers can keep checking its targets. Only a fatal
+    /// error (not UTF-8, invalid TOML, unsupported schema) returns `Err`.
+    pub fn parse_collecting(bytes: &[u8]) -> std::result::Result<(Self, Vec<String>), String> {
+        parse_document(bytes, false)
     }
 
     pub fn target(&self, name: &str) -> Result<&Target> {
@@ -236,6 +130,135 @@ impl Declaration {
             .find(|t| t.name == name)
             .ok_or_else(|| Error::Declaration(format!("target {name:?} is not declared")))
     }
+}
+
+fn parse_document(
+    bytes: &[u8],
+    strict: bool,
+) -> std::result::Result<(Declaration, Vec<String>), String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "delivery.toml is not UTF-8".to_owned())?;
+    let raw: RawDocument =
+        toml::from_str(text).map_err(|e| format!("delivery.toml does not parse: {e}"))?;
+    if raw.schema != 1 {
+        return Err(format!(
+            "unsupported delivery.toml schema {} (only 1 is supported)",
+            raw.schema
+        ));
+    }
+    let mut names = HashSet::new();
+    let mut problems = Vec::new();
+    let mut targets = Vec::with_capacity(raw.targets.len());
+    for target in raw.targets {
+        if !is_name(&target.name) {
+            problems.push(format!(
+                "target name {:?} must match [a-z0-9-]+",
+                target.name
+            ));
+        }
+        if strict && !names.insert(target.name.clone()) {
+            problems.push(format!("duplicate target name {:?}", target.name));
+        }
+        for (label, value) in [
+            ("program", &target.program),
+            ("worker", &target.worker),
+            ("credential", &target.credential),
+        ] {
+            if !is_name(value) {
+                problems.push(format!(
+                    "target {}: {} {:?} must match [a-z0-9-]+",
+                    target.name, label, value
+                ));
+            }
+        }
+        if !is_account(&target.account) {
+            problems.push(format!(
+                "target {}: account {:?} must be 32 hex characters",
+                target.name, target.account
+            ));
+        }
+        let ring = match &target.ring {
+            RawRing::Word(word) => {
+                if word == "direct" {
+                    Ring::Direct
+                } else {
+                    problems.push(format!(
+                        "target {}: ring {:?} must be \"direct\" or {{ gradual = 1..=99 }}",
+                        target.name, word
+                    ));
+                    Ring::Direct
+                }
+            }
+            RawRing::Gradual(g) => {
+                if (1..=99).contains(&g.gradual) {
+                    Ring::Gradual(g.gradual as u8)
+                } else {
+                    problems.push(format!(
+                        "target {}: gradual percent {} must be between 1 and 99",
+                        target.name, g.gradual
+                    ));
+                    Ring::Direct
+                }
+            }
+        };
+        let approved = match target.approved {
+            Some(a) => {
+                if strict
+                    && (a.by.trim().is_empty()
+                        || a.on.trim().is_empty()
+                        || a.register.trim().is_empty())
+                {
+                    problems.push(format!(
+                        "target {}: approved.by, approved.on and approved.register must not be empty",
+                        target.name
+                    ));
+                }
+                Some(Approved {
+                    by: a.by,
+                    on: a.on,
+                    register: a.register,
+                })
+            }
+            None => None,
+        };
+        if target.checks.is_empty() {
+            problems.push(format!(
+                "target {}: at least one [[target.check]] is required",
+                target.name
+            ));
+        }
+        let mut checks = Vec::with_capacity(target.checks.len());
+        for check in target.checks {
+            if !is_https_url(&check.url) {
+                problems.push(format!(
+                    "target {}: check url {:?} must be an https URL",
+                    target.name, check.url
+                ));
+            }
+            checks.push(Check {
+                url: check.url,
+                expect: check.expect,
+                contains: check.contains,
+            });
+        }
+        targets.push(Target {
+            name: target.name,
+            driver: target.driver,
+            program: target.program,
+            account: target.account,
+            worker: target.worker,
+            credential: target.credential,
+            ring,
+            approved,
+            checks,
+        });
+    }
+    Ok((
+        Declaration {
+            schema: raw.schema,
+            targets,
+        },
+        problems,
+    ))
 }
 
 fn is_name(value: &str) -> bool {
@@ -344,6 +367,21 @@ contains = "<title>"
         );
         let err = Declaration::parse(text.as_bytes()).unwrap_err().to_string();
         assert!(err.contains("at least one"), "{err}");
+    }
+
+    #[test]
+    fn collecting_reports_every_problem() {
+        let text = VALID
+            .replace("0123456789abcdef0123456789abcdef", "abc")
+            .replace("https://site.example.com/", "http://site.example.com/");
+        let (decl, problems) = Declaration::parse_collecting(text.as_bytes()).unwrap();
+        assert_eq!(decl.targets.len(), 1);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.contains("32 hex")),
+            "{problems:?}"
+        );
+        assert!(problems.iter().any(|p| p.contains("https")), "{problems:?}");
     }
 
     #[test]
