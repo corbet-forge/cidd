@@ -60,6 +60,31 @@ pub struct Bindings {
     pub analytics_engine: Vec<String>,
     #[serde(default)]
     pub durable_objects: Vec<DurableObjectPermit>,
+    /// Check shapes and keys without allowlisting any resource: only [`Bindings::allow_all`] sets it.
+    #[serde(skip)]
+    allow_all: bool,
+}
+
+impl Bindings {
+    /// A permit that allows every binding and every id or flag. Used only by `cidd check` to
+    /// validate the shape of a release's bindings; delivery always uses the operator's permit.
+    pub fn allow_all() -> Self {
+        Self {
+            plain_text: true,
+            json: true,
+            assets: true,
+            version_metadata: true,
+            ai: true,
+            d1: Vec::new(),
+            kv: Vec::new(),
+            r2: Vec::new(),
+            services: Vec::new(),
+            queues: Vec::new(),
+            analytics_engine: Vec::new(),
+            durable_objects: Vec::new(),
+            allow_all: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -290,7 +315,7 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
             "assets" => {
                 let assets: raw::Assets = strict(key, value)?;
                 if let Some(name) = assets.binding {
-                    require(allowed.assets, "assets", &name)?;
+                    require(allowed.allow_all || allowed.assets, "assets", &name)?;
                     out.push(Binding::Assets { name });
                 }
             }
@@ -301,14 +326,14 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
                 for (name, var) in vars {
                     match var {
                         Value::String(text) => {
-                            require(allowed.plain_text, "plain text", name)?;
+                            require(allowed.allow_all || allowed.plain_text, "plain text", name)?;
                             out.push(Binding::PlainText {
                                 name: name.clone(),
                                 text: text.clone(),
                             });
                         }
                         json => {
-                            require(allowed.json, "json", name)?;
+                            require(allowed.allow_all || allowed.json, "json", name)?;
                             out.push(Binding::Json {
                                 name: name.clone(),
                                 json: json.clone(),
@@ -319,17 +344,21 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
             }
             "version_metadata" => {
                 let item: raw::Named = strict(key, value)?;
-                require(allowed.version_metadata, "version_metadata", &item.binding)?;
+                require(
+                    allowed.allow_all || allowed.version_metadata,
+                    "version_metadata",
+                    &item.binding,
+                )?;
                 out.push(Binding::VersionMetadata { name: item.binding });
             }
             "ai" => {
                 let item: raw::Named = strict(key, value)?;
-                require(allowed.ai, "ai", &item.binding)?;
+                require(allowed.allow_all || allowed.ai, "ai", &item.binding)?;
                 out.push(Binding::Ai { name: item.binding });
             }
             "d1_databases" => {
                 for item in strict::<Vec<raw::D1>>(key, value)? {
-                    listed(&allowed.d1, "d1", &item.database_id)?;
+                    listed(allowed, &allowed.d1, "d1", &item.database_id)?;
                     out.push(Binding::D1 {
                         name: item.binding,
                         id: item.database_id,
@@ -338,7 +367,7 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
             }
             "kv_namespaces" => {
                 for item in strict::<Vec<raw::Kv>>(key, value)? {
-                    listed(&allowed.kv, "kv", &item.id)?;
+                    listed(allowed, &allowed.kv, "kv", &item.id)?;
                     out.push(Binding::KvNamespace {
                         name: item.binding,
                         namespace_id: item.id,
@@ -353,7 +382,7 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
                             item.binding
                         )));
                     }
-                    listed(&allowed.r2, "r2", &item.bucket_name)?;
+                    listed(allowed, &allowed.r2, "r2", &item.bucket_name)?;
                     out.push(Binding::R2Bucket {
                         name: item.binding,
                         bucket_name: item.bucket_name,
@@ -368,7 +397,13 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
                             item.binding
                         )));
                     }
-                    listed(&allowed.services, "service", &item.service)?;
+                    if item.environment.is_some() {
+                        return Err(refused(format!(
+                            "wrangler.json service binding {:?}: an environment is not supported by cidd",
+                            item.binding
+                        )));
+                    }
+                    listed(allowed, &allowed.services, "service", &item.service)?;
                     out.push(Binding::Service {
                         name: item.binding,
                         service: item.service,
@@ -378,7 +413,12 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
             }
             "analytics_engine_datasets" => {
                 for item in strict::<Vec<raw::Dataset>>(key, value)? {
-                    listed(&allowed.analytics_engine, "analytics_engine", &item.dataset)?;
+                    listed(
+                        allowed,
+                        &allowed.analytics_engine,
+                        "analytics_engine",
+                        &item.dataset,
+                    )?;
                     out.push(Binding::AnalyticsEngine {
                         name: item.binding,
                         dataset: item.dataset,
@@ -393,7 +433,7 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
                     ));
                 }
                 for item in queues.producers {
-                    listed(&allowed.queues, "queue", &item.queue)?;
+                    listed(allowed, &allowed.queues, "queue", &item.queue)?;
                     out.push(Binding::Queue {
                         name: item.binding,
                         queue_name: item.queue,
@@ -403,9 +443,11 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
             "durable_objects" => {
                 let objects: raw::DurableObjects = strict(key, value)?;
                 for item in objects.bindings {
-                    let permitted = allowed.durable_objects.iter().any(|entry| {
-                        entry.class_name == item.class_name && entry.script_name == item.script_name
-                    });
+                    let permitted = allowed.allow_all
+                        || allowed.durable_objects.iter().any(|entry| {
+                            entry.class_name == item.class_name
+                                && entry.script_name == item.script_name
+                        });
                     if !permitted {
                         return Err(refused(format!(
                             "wrangler.json durable_objects binding {:?} (class {:?}) is not permitted",
@@ -452,8 +494,8 @@ fn require(ok: bool, kind: &str, name: &str) -> Result<()> {
     }
 }
 
-fn listed(allowed: &[String], kind: &str, id: &str) -> Result<()> {
-    if allowed.iter().any(|entry| entry == id) {
+fn listed(allowed: &Bindings, ids: &[String], kind: &str, id: &str) -> Result<()> {
+    if allowed.allow_all || ids.iter().any(|entry| entry == id) {
         Ok(())
     } else {
         Err(refused(format!(
@@ -715,5 +757,41 @@ mod tests {
 
         let doo = json!({"durable_objects": {"bindings": [{"class_name": "Other"}]}});
         assert!(permitted_bindings(&doo, entry).is_err());
+    }
+
+    #[test]
+    fn service_binding_environment_is_refused() {
+        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
+        let entry = permit.find("owner/repo", "site").unwrap();
+        let flat = json!({
+            "services": [{"binding": "API", "service": "api", "environment": "staging"}]
+        });
+        let err = permitted_bindings(&flat, entry).unwrap_err().to_string();
+        assert!(err.contains("environment"), "{err}");
+    }
+
+    #[test]
+    fn allow_all_checks_shapes_but_allows_every_id() {
+        let flat = json!({
+            "name": "site",
+            "vars": {"PUBLIC": "hello", "NUMBER": 1},
+            "ai": {"binding": "AI"},
+            "d1_databases": [{"binding": "DB", "database_id": "any-db"}],
+            "kv_namespaces": [{"binding": "KV", "id": "any-kv"}],
+            "r2_buckets": [{"binding": "B", "bucket_name": "any-bucket"}],
+            "services": [{"binding": "API", "service": "any-service"}],
+            "queues": {"producers": [{"binding": "Q", "queue": "any-queue"}]},
+            "analytics_engine_datasets": [{"binding": "DS", "dataset": "any-dataset"}],
+            "durable_objects": {"bindings": [{"name": "ROOM", "class_name": "Any"}]}
+        });
+        let bindings = permitted_bindings(&flat, &Bindings::allow_all()).unwrap();
+        assert_eq!(bindings.len(), 10);
+
+        let bad = json!({
+            "kv_namespaces": [{"binding": "KV", "id": "any-kv", "preview_id": "x"}]
+        });
+        assert!(permitted_bindings(&bad, &Bindings::allow_all()).is_err());
+        let refused = json!({"triggers": {"crons": ["*/5 * * * *"]}});
+        assert!(permitted_bindings(&refused, &Bindings::allow_all()).is_err());
     }
 }
