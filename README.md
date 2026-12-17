@@ -88,6 +88,30 @@ It checks:
 6. Migrations are not checked yet: the declaration schema does not have `[[target.migration]]`; that check will
    require the named file to exist and record its sha256.
 
+## Probing Cloudflare's API
+
+```
+cidd probe --account <32 hex> --credential-file <path> [--name cidd-probe-<8 hex>]
+```
+
+`cidd probe` writes to the provider, so it needs the owner's explicit yes before it is run, once, against a scratch Worker. It creates only a Worker named `cidd-probe-*` (the default is `cidd-probe-` plus 8 random lowercase hex characters), proves with a GET first that no Worker of that name exists, and never overwrites or deletes an existing Worker. It never adds a route and never enables workers.dev or preview URLs.
+
+The scratch Worker holds a small module, has its workers.dev and preview URLs explicitly disabled, receives two uploaded versions (the second with two static assets to exercise the assets upload session), and is deployed at `[v1 100]` and then `[v1 100, v2 0]` (falling back to `[v1 99.99, v2 0.01]` if zero percent is refused). The probe reads back the version annotations and deployment percentages to record:
+
+- whether a 0% stage is accepted, or its Cloudflare error and the smallest fractional fallback accepted;
+- where the tag and message annotations appear in the version JSON and whether `Cloudflare::version_commit` finds the message;
+- what the assets upload session accepted, which buckets it asked for, and whether the completion JWT came back;
+- whether deployment percentages come back as integers or fractions;
+- the workers.dev state reported after creation.
+
+It always deletes the scratch Worker it created, on success, on a failed step, and on SIGINT/SIGTERM, with `DELETE ...?force=true` followed by a GET that must answer 404. Human progress lines go to stderr, one per step. Stdout carries exactly one JSON line:
+
+```json
+{"probe":"cidd-probe-0a1b2c3d","account":"<32 hex>","at":"<RFC 3339 UTC>","facts":{"zero_percent":{},"annotations_paths":[],"version_commit_found":false,"assets_session":{},"workers_dev_after_create":{},"percentages":"integer|fraction"},"steps":[{"step":"create","ok":true,"detail":"..."}],"deleted":true}
+```
+
+Exit codes: `0` when the Worker was deleted (even if a fact was negative, such as a refused 0% stage), `2` when a step before the facts failed or the name was refused but no Worker was left behind, and `3` when deletion failed; in that last case a loud stderr line names the Worker so the operator deletes it by hand. The credential is read with `Secret::from_file` (group- or world-readable files are refused) and the HTTP client uses the same settings as delivery: https only, no redirects, 60 s timeout. The token never appears in a step detail or the JSON output.
+
 ## The run
 
 ```

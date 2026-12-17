@@ -3,6 +3,7 @@ use cidd::check;
 use cidd::cloudflare::{Cloudflare, Provider};
 use cidd::deliver::{self, DeliverRequest, Dependencies, Mode, RollbackRequest, RunResult};
 use cidd::permit::{Permit, PermitTarget};
+use cidd::probe;
 use cidd::secret::Secret;
 use cidd::uploader::{UploadRequest, Uploader};
 use cidf::http::{Client, Http, Redirects, Settings};
@@ -34,6 +35,21 @@ enum Command {
     Rollback(RollbackArgs),
     /// Check declarations in a repository checkout without a credential or provider network.
     Check(CheckArgs),
+    /// Probe Cloudflare's API with a scratch Worker that is always deleted.
+    Probe(ProbeArgs),
+}
+
+#[derive(Args)]
+struct ProbeArgs {
+    /// Cloudflare account id (32 hex characters).
+    #[arg(long)]
+    account: String,
+    /// File holding the Cloudflare API token; must not be readable by group or others.
+    #[arg(long)]
+    credential_file: PathBuf,
+    /// Scratch Worker name starting with cidd-probe- (default: cidd-probe-<8 random hex>).
+    #[arg(long)]
+    name: Option<String>,
 }
 
 #[derive(Args)]
@@ -123,7 +139,40 @@ fn run() -> Result<ExitCode> {
         Command::Deliver(args) => run_deliver(args),
         Command::Rollback(args) => run_rollback(args),
         Command::Check(args) => run_check(args),
+        Command::Probe(args) => run_probe(args),
     }
+}
+
+fn run_probe(args: ProbeArgs) -> Result<ExitCode> {
+    if !cidd::permit::is_account(&args.account) {
+        anyhow::bail!("account {:?} must be 32 hex characters", args.account);
+    }
+    let name = args.name.unwrap_or_else(probe::default_name);
+    if !probe::is_probe_name(&name) {
+        anyhow::bail!(
+            "probe Worker name {:?} must start with \"cidd-probe-\" and match ^[a-z][a-z0-9-]{{0,62}}$",
+            name
+        );
+    }
+    let token = Secret::from_file(&args.credential_file)
+        .with_context(|| "cannot read the Cloudflare credential")?;
+    let http: Arc<dyn Http> = Arc::new(Client::with(Settings {
+        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
+        timeout: Duration::from_secs(60),
+        redirects: Redirects::None,
+        https_only: true,
+        ..Settings::default()
+    }));
+    let interrupted = install_signals()?;
+    let report = probe::probe(http.as_ref(), &token, &args.account, &name, &interrupted);
+    for line in report.human_lines() {
+        eprintln!("{line}");
+    }
+    if report.delete_failed {
+        eprintln!("{}", report.delete_failure_message());
+    }
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(ExitCode::from(report.exit_code()))
 }
 
 fn run_check(args: CheckArgs) -> Result<ExitCode> {

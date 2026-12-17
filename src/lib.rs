@@ -11,6 +11,7 @@ pub mod decl;
 pub mod deliver;
 pub mod journal;
 pub mod permit;
+pub mod probe;
 pub mod release;
 pub mod secret;
 pub mod upload;

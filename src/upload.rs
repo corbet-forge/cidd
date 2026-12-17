@@ -723,27 +723,27 @@ fn asset_content_type(path: &Path) -> Option<&'static str> {
 
 static BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn next_boundary() -> String {
+pub(crate) fn next_boundary() -> String {
     let count = BOUNDARY_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("----cidd-{:x}-{count:x}", std::process::id())
 }
 
 /// A tiny multipart/form-data builder that writes the exact bytes undici's `FormData` would put on
 /// the wire: text fields without a filename or content type, and file parts with filename and type.
-struct Multipart {
+pub(crate) struct Multipart {
     boundary: String,
     body: Vec<u8>,
 }
 
 impl Multipart {
-    fn new(boundary: impl Into<String>) -> Self {
+    pub(crate) fn new(boundary: impl Into<String>) -> Self {
         Self {
             boundary: boundary.into(),
             body: Vec::new(),
         }
     }
 
-    fn boundary(&self) -> &str {
+    pub(crate) fn boundary(&self) -> &str {
         &self.boundary
     }
 
@@ -753,7 +753,7 @@ impl Multipart {
         self.body.extend_from_slice(b"\r\n");
     }
 
-    fn field(&mut self, name: &str, value: &[u8]) {
+    pub(crate) fn field(&mut self, name: &str, value: &[u8]) {
         self.start_part();
         self.body.extend_from_slice(
             format!(
@@ -766,7 +766,7 @@ impl Multipart {
         self.body.extend_from_slice(b"\r\n");
     }
 
-    fn file(&mut self, name: &str, filename: &str, content_type: &str, data: &[u8]) {
+    pub(crate) fn file(&mut self, name: &str, filename: &str, content_type: &str, data: &[u8]) {
         self.start_part();
         self.body.extend_from_slice(
             format!(
@@ -781,7 +781,7 @@ impl Multipart {
         self.body.extend_from_slice(b"\r\n");
     }
 
-    fn into_body(mut self) -> Vec<u8> {
+    pub(crate) fn into_body(mut self) -> Vec<u8> {
         self.body.extend_from_slice(b"--");
         self.body.extend_from_slice(self.boundary.as_bytes());
         self.body.extend_from_slice(b"--\r\n");
