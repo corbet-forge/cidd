@@ -106,10 +106,10 @@ struct DeliverArgs {
     /// Upload and stop without staging, verifying, promoting or writing a journal.
     #[arg(long)]
     dry_run: bool,
-    /// Build journal SHA256SUMS expected from the operator's build (required unless --mode ci).
+    /// Build journal SHA256SUMS expected from the release builder (required in every mode).
     #[arg(long)]
     expect_sums: Option<PathBuf>,
-    /// Delivery mode: operator requires --expect-sums; ci makes it optional.
+    /// Delivery mode (operator or ci); --expect-sums is required in both.
     #[arg(long, value_enum, default_value_t = ModeArg::Operator)]
     mode: ModeArg,
 }
@@ -161,6 +161,7 @@ fn run_probe(args: ProbeArgs) -> Result<ExitCode> {
         timeout: Duration::from_secs(60),
         redirects: Redirects::None,
         https_only: true,
+        ambient_proxy: false,
         ..Settings::default()
     }));
     let interrupted = install_signals()?;
@@ -226,6 +227,7 @@ fn connect(common: &CommonArgs) -> Result<ForgeSetup> {
         timeout: Duration::from_secs(60),
         redirects: Redirects::None,
         https_only: true,
+        ambient_proxy: false,
         ..Settings::default()
     }));
     let forge = match cidf::known(&common.forge, None)? {
@@ -293,8 +295,8 @@ fn install_signals() -> Result<Arc<AtomicBool>> {
 fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
     let common = args.common;
     validate_inputs(&common)?;
-    if matches!(args.mode, ModeArg::Operator) && args.expect_sums.is_none() {
-        anyhow::bail!("--expect-sums is required unless --mode ci is given");
+    if args.expect_sums.is_none() {
+        anyhow::bail!("--expect-sums is required in every mode");
     }
     let permit = Permit::from_file(&common.permit)?;
     let setup = connect(&common)?;
