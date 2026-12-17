@@ -139,11 +139,18 @@ pub fn check_repo(repo_root: &Path) -> Result<CheckReport> {
                                             target.name, target.program
                                         )),
                                     }
-                                    check_assets_tree(
-                                        &repo_root.join(&worker.dir).join("assets"),
-                                        target,
-                                        &mut problems,
-                                    );
+                                    match configured_assets_directory(repo_root, worker) {
+                                        Ok(Some(directory)) => check_assets_tree(
+                                            &repo_root.join(&worker.dir).join(directory),
+                                            target,
+                                            &mut problems,
+                                        ),
+                                        Ok(None) => {}
+                                        Err(err) => problems.push(format!(
+                                            "target {}: cannot determine the assets directory for program {:?}: {err}",
+                                            target.name, target.program
+                                        )),
+                                    }
                                 }
                                 Err(err) => {
                                     problems.push(format!(
@@ -174,6 +181,115 @@ pub fn check_repo(repo_root: &Path) -> Result<CheckReport> {
         targets,
         programs,
     })
+}
+
+const READ_CONFIG_MJS: &str = r#"// Resolve a wrangler configuration using wrangler's own reader.
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const config = process.argv[2] ?? "wrangler.toml";
+const envArg = process.argv[3];
+const env = envArg ? envArg : undefined;
+
+const require = createRequire(join(process.cwd(), "package.json"));
+let modulePath;
+try {
+  modulePath = require.resolve("wrangler");
+} catch (error) {
+  const fallback = process.env.CIDR_WRANGLER_MODULE;
+  if (!fallback) throw error;
+  modulePath = fallback;
+}
+
+const mod = await import(pathToFileURL(modulePath).href);
+const readConfig = mod.unstable_readConfig ?? mod.default?.unstable_readConfig;
+if (typeof readConfig !== "function") {
+  throw new Error("wrangler does not export unstable_readConfig");
+}
+const resolved = readConfig({ config, env }, {});
+process.stdout.write(JSON.stringify(resolved) + "\n");
+"#;
+
+/// Read the resolved wrangler configuration again to learn the configured assets directory:
+/// `cidr` rewrites it to `assets` in the flat config shipped in the release.
+fn configured_assets_directory(
+    repo_root: &Path,
+    worker: &cidr::WorkerDecl,
+) -> std::result::Result<Option<String>, String> {
+    let dir = repo_root.join(&worker.dir);
+    let tmp =
+        tempfile::tempdir().map_err(|err| format!("cannot make a temporary directory: {err}"))?;
+    let script = tmp.path().join("read-config.mjs");
+    std::fs::write(&script, READ_CONFIG_MJS)
+        .map_err(|err| format!("cannot write the config reader: {err}"))?;
+    let node = std::env::var("CIDR_NODE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "node".to_owned());
+    let env_arg = worker.env.clone().unwrap_or_default();
+    let output = std::process::Command::new(&node)
+        .current_dir(&dir)
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .env_remove("CLOUDFLARE_API_KEY")
+        .env_remove("CLOUDFLARE_EMAIL")
+        .env_remove("CF_API_TOKEN")
+        .env_remove("CF_API_KEY")
+        .env_remove("CF_EMAIL")
+        .env("CI", "1")
+        .env("WRANGLER_SEND_METRICS", "false")
+        .env("WRANGLER_HIDE_BANNER", "true")
+        .arg(&script)
+        .arg(&worker.config)
+        .arg(&env_arg)
+        .output()
+        .map_err(|err| format!("cannot run {node}: {err}"))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "resolving wrangler config failed with {}: {}{}",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = stdout.trim();
+    let resolved: serde_json::Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(first) => {
+            if let Some(last) = text.lines().rev().find(|line| !line.trim().is_empty()) {
+                serde_json::from_str(last.trim())
+                    .map_err(|_| format!("wrangler config reader did not print JSON: {first}"))?
+            } else {
+                return Err(format!(
+                    "wrangler config reader did not print JSON: {first}"
+                ));
+            }
+        }
+    };
+    assets_directory_of(&resolved)
+}
+
+fn assets_directory_of(
+    resolved: &serde_json::Value,
+) -> std::result::Result<Option<String>, String> {
+    match resolved.get("assets") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(directory)) if !directory.is_empty() => {
+            Ok(Some(directory.clone()))
+        }
+        Some(serde_json::Value::Object(map)) => match map.get("directory") {
+            Some(serde_json::Value::String(directory)) if !directory.is_empty() => {
+                Ok(Some(directory.clone()))
+            }
+            Some(serde_json::Value::String(_)) => Err("assets.directory must not be empty".into()),
+            Some(_) => Err("assets.directory must be a string".into()),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 /// Refuse dot-prefixed files under a program's assets directory, except `.well-known`.
@@ -377,7 +493,10 @@ mod tests {
     fn check_applies_the_assets_dotfile_rule_but_allows_dot_well_known() {
         let _guard = TEST_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let node = tree(tmp.path(), r#","compatibility_date":"2026-12-01""#);
+        let node = tree(
+            tmp.path(),
+            r#","compatibility_date":"2026-12-01","assets":{"directory":"assets"}"#,
+        );
         std::env::set_var("CIDR_NODE", &node);
         let assets = tmp.path().join("apps/site/assets");
         fs::create_dir_all(assets.join(".well-known")).unwrap();
@@ -386,6 +505,33 @@ mod tests {
         assert!(report.problems.is_empty(), "{:?}", report.problems);
 
         fs::write(assets.join(".env"), b"secret").unwrap();
+        let report = check_repo(tmp.path()).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.contains(".env") && problem.contains("dot-prefixed")),
+            "{:?}",
+            report.problems
+        );
+    }
+
+    #[test]
+    fn check_scans_the_configured_assets_directory() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let node = tree(
+            tmp.path(),
+            r#","compatibility_date":"2026-12-01","assets":{"directory":"public"}"#,
+        );
+        std::env::set_var("CIDR_NODE", &node);
+        let public = tmp.path().join("apps/site/public");
+        fs::create_dir_all(public.join(".well-known")).unwrap();
+        fs::write(public.join(".well-known/security.txt"), b"Contact: x").unwrap();
+        let report = check_repo(tmp.path()).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+        fs::write(public.join(".env"), b"secret").unwrap();
         let report = check_repo(tmp.path()).unwrap();
         assert!(
             report

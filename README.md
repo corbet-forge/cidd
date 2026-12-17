@@ -102,7 +102,8 @@ It checks:
    `limits`, `placement`, `upload_source_maps`, `rules`, `preview_id`, `preview_database_id`, a Durable Object
    `environment`, a service `environment` and the like fail here as they do at delivery); the upload shape
    (`main`, `compatibility_flags`, the assets configuration); the requirement that `compatibility_date` is present;
-   and the dotfile rule over the program's `assets` directory, with `.well-known` allowed.
+   and the dotfile rule over the program's configured assets directory (for example `assets` or `public`,
+   which cidr copies to `assets/`), with `.well-known` allowed.
 6. Migrations are not checked yet: the declaration schema does not have `[[target.migration]]`; that check will
    require the named file to exist and record its sha256.
 
