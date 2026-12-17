@@ -210,9 +210,7 @@ struct ForgeSetup {
 fn validate_inputs(common: &CommonArgs) -> Result<()> {
     deliver::validate_run_id(&common.run)?;
     deliver::validate_target_name(&common.target)?;
-    if common.commit.len() != 40 || !common.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        anyhow::bail!("commit {:?} is not 40 hex characters", common.commit);
-    }
+    deliver::validate_commit(&common.commit)?;
     Ok(())
 }
 
@@ -298,6 +296,20 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
     }
     let permit = Permit::from_file(&common.permit)?;
     let setup = connect(&common)?;
+    let checks_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
+        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
+        timeout: cidd::checks::CHECK_REQUEST_TIMEOUT,
+        redirects: Redirects::None,
+        https_only: true,
+        ..Settings::default()
+    }));
+    let cloudflare_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
+        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
+        timeout: Duration::from_secs(10),
+        redirects: Redirects::None,
+        https_only: true,
+        ..Settings::default()
+    }));
     let interrupted = install_signals()?;
     let request = DeliverRequest {
         repo: setup.repo.clone(),
@@ -318,13 +330,13 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
     };
     let deps = Dependencies {
         api: setup.api.as_ref(),
-        http: setup.http.as_ref(),
+        http: checks_http.as_ref(),
     };
     let uploader = ApiUploader {
         http: setup.http.clone(),
         credentials_dir: common.credentials_dir.clone(),
     };
-    let make_provider = provider_factory(common.credentials_dir, setup.http.clone());
+    let make_provider = provider_factory(common.credentials_dir, cloudflare_http);
     let result = deliver::deliver(
         &request,
         &deps,
@@ -340,6 +352,20 @@ fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
     validate_inputs(&common)?;
     let permit = Permit::from_file(&common.permit)?;
     let setup = connect(&common)?;
+    let checks_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
+        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
+        timeout: cidd::checks::CHECK_REQUEST_TIMEOUT,
+        redirects: Redirects::None,
+        https_only: true,
+        ..Settings::default()
+    }));
+    let cloudflare_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
+        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
+        timeout: Duration::from_secs(10),
+        redirects: Redirects::None,
+        https_only: true,
+        ..Settings::default()
+    }));
     let interrupted = install_signals()?;
     let request = RollbackRequest {
         repo: setup.repo.clone(),
@@ -355,9 +381,9 @@ fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
     };
     let deps = Dependencies {
         api: setup.api.as_ref(),
-        http: setup.http.as_ref(),
+        http: checks_http.as_ref(),
     };
-    let make_provider = provider_factory(common.credentials_dir, setup.http.clone());
+    let make_provider = provider_factory(common.credentials_dir, cloudflare_http);
     let result = deliver::rollback(&request, &deps, make_provider, &|delay: Duration| {
         std::thread::sleep(delay)
     })?;
