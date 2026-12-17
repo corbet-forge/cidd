@@ -114,18 +114,22 @@ cidd probe --account <32 hex> --credential-file <path> [--name cidd-probe-<8 hex
 
 `cidd probe` writes to the provider, so it needs the owner's explicit yes before it is run, once, against a scratch Worker. It creates only a Worker named `cidd-probe-*` (the default is `cidd-probe-` plus 8 random lowercase hex characters), proves with a GET first that no Worker of that name exists, and never overwrites or deletes an existing Worker. It never adds a route and never enables workers.dev or preview URLs.
 
-The scratch Worker holds a small module, has its workers.dev and preview URLs explicitly disabled, receives two uploaded versions (the second with two static assets to exercise the assets upload session), and is deployed at `[v1 100]` and then `[v1 100, v2 0]` (falling back to `[v1 99.99, v2 0.01]` if zero percent is refused). The probe reads back the version annotations and deployment percentages to record:
+The scratch Worker holds a small module. Its subdomain state is read with a GET before the disabling POST (recording the default after create) and read again with a GET after the POST (recording the disabled state). The probe receives two uploaded versions (the second with two static assets to exercise the assets upload session), and is deployed at `[v1 100]` and then `[v1 100, v2 0]`. If zero percent is refused, the refusal is recorded and the probe continues without staging; it never falls back to a fractional 99.99/0.01 split. The probe reads back the version annotations and deployment percentages to record:
 
-- whether a 0% stage is accepted, or its Cloudflare error and the smallest fractional fallback accepted;
+- whether a 0% stage is accepted, or its Cloudflare error; a refusal is recorded and the run continues without a fallback stage;
+- for `deploy_v1` and `stage_zero`, the POST `/deployments` answer and the newest entry of the next GET `/deployments` side by side, with `same_representation` comparing the ids, the versions as a set, and the `created_on` strings;
+- Cloudflare's error code for a GET of the missing script, from the preflight 404 and from the post-delete verifying GET;
 - where the tag and message annotations appear in the version JSON and whether `Cloudflare::version_commit` finds the message;
 - what the assets upload session accepted, which buckets it asked for, and whether the completion JWT came back;
 - whether deployment percentages come back as integers or fractions;
-- the workers.dev state reported after creation.
+- the workers.dev and preview state before and after the disabling POST.
 
-It always deletes the scratch Worker it created, on success, on a failed step, and on SIGINT/SIGTERM, with `DELETE ...?force=true` followed by a GET that must answer 404. Human progress lines go to stderr, one per step. Stdout carries exactly one JSON line:
+The interrupt flag is checked between steps and between the requests inside a multi-request step, including the session, bucket upload and version upload requests of `upload_v2`. It always deletes the scratch Worker it created, on success, on a failed step, and on SIGINT/SIGTERM, with a plain `DELETE` (no `?force=true`: the scratch Worker has no Durable Objects or references) followed by a GET that must answer 404. A panic is caught around the probe steps and separately around the delete, so a panic during delete still produces the report and the loud exit 3 line. DELETE and the verifying GET are each retried three times with waits of 1, 3 and 6 seconds; a 404 on DELETE counts as deleted only when the verifying GET also answers 404.
+
+Human progress lines go to stderr, one per step. Stdout carries exactly one JSON line:
 
 ```json
-{"probe":"cidd-probe-0a1b2c3d","account":"<32 hex>","at":"<RFC 3339 UTC>","facts":{"zero_percent":{},"annotations_paths":[],"version_commit_found":false,"assets_session":{},"workers_dev_after_create":{},"percentages":"integer|fraction"},"steps":[{"step":"create","ok":true,"detail":"..."}],"deleted":true}
+{"probe":"cidd-probe-0a1b2c3d","account":"<32 hex>","at":"<RFC 3339 UTC>","facts":{"zero_percent":{},"annotations_paths":[],"version_commit_found":false,"assets_session":{},"workers_dev_after_create":{},"workers_dev_after_disable":{},"deployments_representations":{"deploy_v1":{"post":{},"get":{},"same_representation":true},"stage_zero":{"post":{},"get":{},"same_representation":true}},"missing_script_error_codes":{"preflight":10007,"delete_verify":10007},"percentages":"integer|fraction"},"steps":[{"step":"create","ok":true,"detail":"..."}],"deleted":true}
 ```
 
 Exit codes: `0` when the Worker was deleted (even if a fact was negative, such as a refused 0% stage), `2` when a step before the facts failed or the name was refused but no Worker was left behind, and `3` when deletion failed; in that last case a loud stderr line names the Worker so the operator deletes it by hand. The credential is read with `Secret::from_file` (group- or world-readable files are refused) and the HTTP client uses the same settings as delivery: https only, no redirects, 60 s timeout and `ambient_proxy: false` (never reads `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`).
