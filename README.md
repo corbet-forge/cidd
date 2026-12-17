@@ -162,7 +162,8 @@ Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detai
 2. **declaration**: reads and validates `.ci/delivery.toml` at the commit, checks the target against the permit
    (driver, program, check hosts). A missing or unparsable declaration, an undeclared target, or a lock error after
    the permit was found uploads a failed journal (`failed` outcome, failure status) instead of returning without a
-   trace; the journal's package name is the permit's `program`.
+   trace; the journal's package name is the permit's `program`. The same trace is written when a target has no
+   permit entry and its declaration is missing, unparsable or undeclared, using the target name as the package.
 3. **restore**: if an unfinished-run state file `<state-dir>/<account>__<worker>.run.json` exists
    (`{run, repository, commit, old, new, step}`), it is restored only when the newest deployment contains
    `state.new` (what the unfinished run left): a run deploys `[old 100]` with compare-and-swap, journals a `restore`

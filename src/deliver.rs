@@ -538,9 +538,60 @@ fn not_permitted(
     run: &str,
     started: String,
 ) -> Result<RunResult> {
-    let raw = read_declaration(deps, repo, commit)?;
-    let declaration = decl::Declaration::parse(&raw)?;
-    let target = declaration.target(target_name)?.clone();
+    let raw = match read_declaration(deps, repo, commit) {
+        Ok(raw) => raw,
+        Err(e) => {
+            return early_failure(
+                deps,
+                repo,
+                commit,
+                target_name,
+                target_name,
+                target_name,
+                run,
+                started,
+                None,
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
+    let declaration = match decl::Declaration::parse(&raw) {
+        Ok(declaration) => declaration,
+        Err(e) => {
+            return early_failure(
+                deps,
+                repo,
+                commit,
+                target_name,
+                target_name,
+                target_name,
+                run,
+                started,
+                None,
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
+    let target = match declaration.target(target_name) {
+        Ok(target) => target.clone(),
+        Err(e) => {
+            return early_failure(
+                deps,
+                repo,
+                commit,
+                target_name,
+                target_name,
+                target_name,
+                run,
+                started,
+                None,
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
     let mut journal = Journal::new(
         repo.to_string(),
         commit.to_owned(),
@@ -2773,6 +2824,60 @@ mod tests {
             state_entries.is_empty(),
             "no lock or state file for an unpermitted target"
         );
+    }
+
+    #[test]
+    fn not_permitted_with_bad_declaration_writes_a_failed_journal_and_status() {
+        for (case, declaration, expect) in [
+            ("missing", None, "delivery.toml"),
+            ("unparsable", Some("schema = [[["), "declaration"),
+            (
+                "undeclared",
+                Some(
+                    "schema = 1\n\n[[target]]\nname = \"other\"\ndriver = \"cloudflare-worker\"\nprogram = \"site\"\n\n[[target.check]]\nurl = \"https://site.example.com/\"\nexpect = 200\n",
+                ),
+                "target",
+            ),
+        ] {
+            let permit = permit_json().replace("owner/repo", "other/repo");
+            let fixture = Fixture::new(
+                &decl_text(),
+                &permit,
+                vec![deployment(&[(OLD_VERSION, 100.0)])],
+                identity_ok_responder,
+                false,
+            );
+            match declaration {
+                None => fixture.api.remove_declaration(),
+                Some(text) => fixture.api.set_declaration(text),
+            }
+            let result = fixture.run(&noop).unwrap();
+            assert!(!result.ok, "{case}");
+            assert_eq!(result.journal.outcome, "failed", "{case}");
+            let declaration = result
+                .journal
+                .steps
+                .iter()
+                .find(|s| s.step == "declaration")
+                .unwrap();
+            assert!(!declaration.ok, "{case}");
+            assert!(
+                declaration.detail.to_ascii_lowercase().contains(expect),
+                "{case}: {}",
+                declaration.detail
+            );
+            let puts = journal_puts(&fixture.api);
+            assert_eq!(puts.len(), 1, "{case}");
+            assert_eq!(puts[0].1, "site", "{case}");
+            let statuses = fixture.api.statuses();
+            assert_eq!(statuses.len(), 1, "{case}");
+            assert_eq!(statuses[0].state, StatusState::Failure, "{case}");
+            let state_entries: Vec<_> = fs::read_dir(&fixture.req.state_dir)
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(state_entries.is_empty(), "{case}: no lock or state file");
+        }
     }
 
     #[test]
