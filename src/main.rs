@@ -303,6 +303,7 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
         timeout: cidd::checks::CHECK_REQUEST_TIMEOUT,
         redirects: Redirects::None,
         https_only: true,
+        ambient_proxy: false,
         ..Settings::default()
     }));
     let cloudflare_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
@@ -310,6 +311,7 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
         timeout: Duration::from_secs(10),
         redirects: Redirects::None,
         https_only: true,
+        ambient_proxy: false,
         ..Settings::default()
     }));
     let interrupted = install_signals()?;
@@ -359,6 +361,7 @@ fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
         timeout: cidd::checks::CHECK_REQUEST_TIMEOUT,
         redirects: Redirects::None,
         https_only: true,
+        ambient_proxy: false,
         ..Settings::default()
     }));
     let cloudflare_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
@@ -366,6 +369,7 @@ fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
         timeout: Duration::from_secs(10),
         redirects: Redirects::None,
         https_only: true,
+        ambient_proxy: false,
         ..Settings::default()
     }));
     let interrupted = install_signals()?;

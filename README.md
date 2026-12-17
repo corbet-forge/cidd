@@ -249,11 +249,12 @@ the old version (error code 10220 or a "secrets have changed" message), `cidd` d
 
 ### systemd `TimeoutStopSec`
 
-One rollback needs at most 240 s (4 minutes), so set `TimeoutStopSec=240` in the unit. This covers the worst
+One rollback needs at most 300 s (5 minutes), so set `TimeoutStopSec=300` in the unit. This covers the worst
 case with the new timeouts: up to 10 s to observe the signal during a checks request (1 s during a wait); four
-rollback attempts, each at most a 10 s deployments GET plus a 10 s deployment POST (4 × 20 s = 80 s), plus the
-1, 4 and 10 s waits (15 s); one 10 s read in `serving_now`; and the journal upload plus commit status on the forge
-client, at most 2 × 60 s = 120 s. That is 10 + 95 + 10 + 120 = 235 s, rounded up to 240 s. Set
+rollback attempts, each at most three 10 s Cloudflare requests (the deployments GET, the deployment POST and the
+re-read after a failed write: 4 × 30 s = 120 s), plus the 1, 4 and 10 s waits (15 s); one 10 s read in
+`serving_now`; and the journal upload plus commit status on the forge client, at most 2 × 60 s = 120 s. That is
+10 + 135 + 10 + 120 = 275 s, rounded up to 300 s. Set
 `StateDirectory=` with mode 0700 for the state and lock files.
 
 ### Outcomes
