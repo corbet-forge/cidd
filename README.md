@@ -4,14 +4,44 @@
 commit status, and rolls back when verification fails. Its first driver is `cloudflare-worker`.
 
 It runs without a repository checkout, never runs repository code, and holds the provider credential only in
-memory. The delivery logic is built over small traits so tests run against fakes with no network and no real
-Cloudflare account.
+memory. The delivery logic is built over small traits (`cidf::Api`, `cloudflare::Provider`, `uploader::Uploader`
+and `cidf::Http`) so tests run against fakes with no network and no real Cloudflare account.
+
+## The operator's permit
+
+Where a release may go is decided by an operator-owned JSON permit passed with `--permit <file>`, never by a
+repository. Unknown keys are refused at every level (`deny_unknown_fields`). A permit contains only what the
+operator permits: the repository and target, the program, the account, the Worker, the credential name, the
+bindings a release may use, and the hosts checks may call.
+
+```json
+{"schema":1,"targets":[{
+  "repository":"owner/name","target":"site","program":"site",
+  "account":"0123456789abcdef0123456789abcdef","worker":"site","credential":"cloudflare-deploy",
+  "bindings":{
+    "plain_text":true,"json":true,"assets":true,"version_metadata":true,"ai":false,
+    "d1":["<database id>"],"kv":["<namespace id>"],"r2":["<bucket>"],"services":["<worker>"],
+    "queues":["<queue>"],"analytics_engine":["<dataset>"],
+    "durable_objects":[{"class_name":"X","script_name":null}]
+  },
+  "hosts":["site.example.com"]
+}]}
+```
+
+Worker names must match `^[a-z][a-z0-9-]{0,62}$` (the version override header is an RFC 8941 dictionary whose
+keys start with a letter). The permit entry is the first activation: there is no `approved` field in the
+repository's declaration.
+
+A target with no permit entry is not activated: the run records outcome `not_permitted`, sets the commit status
+to pending with `awaiting the operator's permit`, uploads the journal, and does nothing else.
 
 ## Declaration: `.ci/delivery.toml`
 
-`cidd` reads `.ci/delivery.toml` from the forge at the commit. Unknown keys are refused, `schema` must be `1`, target,
-program, worker and credential names must match `[a-z0-9-]+`, `account` must be 32 hex characters, check URLs must be
-`https`, and every target needs at least one check.
+`cidd` reads `.ci/delivery.toml` from the forge at the commit. It contains only what the product owns: per target
+`name`, `driver`, `program`, optional `identity` (a path, default `/__release.txt`), and `checks` (`url`, `expect`,
+`contains`). Unknown keys are refused, including the old operator keys `account`, `worker`, `credential`,
+`approved` and `ring`. `schema` must be `1`, names match `[a-z0-9-]+`, check URLs must be `https`, and every
+target needs at least one check.
 
 ```toml
 schema = 1
@@ -19,104 +49,134 @@ schema = 1
 [[target]]
 name = "site"                      # commit status "delivery/site", journal file names
 driver = "cloudflare-worker"
-program = "site"                   # release package name
-account = "0123456789abcdef0123456789abcdef"
-worker = "site"                    # must equal release.json worker_name and wrangler.json name
-credential = "cloudflare-deploy"   # a name only, resolved from --credentials-dir
-ring = "direct"                    # "direct" or { gradual = 10 } (1..=99)
-approved = { by = "owner", on = "2026-12-17", register = "decisions/2026-12-17.md#site" }
+program = "site"                   # must equal permit.program
+identity = "/__release.txt"        # optional, default; proves which version answers
 
 [[target.check]]
-url = "https://site.example.com/"
+url = "https://site.example.com/"  # https, host must be in permit.hosts
 expect = 200
 contains = "<title>"
 ```
 
-Without `approved` the target has never been delivered: the run records `awaiting_first_activation`, sets the commit
-status to pending with that description, and exits 0 without uploading or deploying anything.
+Before any release work, the run requires: `permit.program == target.program`; `release.json`'s `worker_name ==`
+`wrangler.json`'s `name == permit.worker`; every binding in `wrangler.json` is permitted (`permitted_bindings`
+returns the filtered binding sections the uploader receives, and names any binding not in the permit); and every
+check URL's host is in `permit.hosts`.
 
 ## The run
 
-`cidd deliver --forge <url> --repo <owner/name> --commit <40hex> --target <name> --run <id> --wrangler <path>
---credentials-dir <dir> --state-dir <dir> --forge-token-file <file> [--dry-run] [--expect-sums <file>]`
+```
+cidd deliver --forge <url> --repo <owner/name> --commit <40hex> --target <name> --run <id> \
+  --permit <file> --credentials-dir <dir> --state-dir <dir> --forge-token-file <file> \
+  [--deadline-secs <n>] [--dry-run] [--expect-sums <file>] [--mode operator|ci]
+```
+
+`--run` (letters, digits, `.`, `_`, `-`, at most 64) and `--target` are validated before anything else, including
+lock paths and journal names. `--expect-sums` is required unless `--mode ci` is given; the default mode is
+`operator`.
 
 Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detail:
 
-1. **lock**: takes the exclusive blocking lock `<state-dir>/<owner>__<name>__<target>.lock`.
-2. **declaration**: reads and validates `.ci/delivery.toml` at the commit, finds the target, requires driver
-   `cloudflare-worker`.
-3. **first activation**: no `approved` means outcome `awaiting_first_activation`, pending status, exit 0, nothing else.
+1. **lock**: takes the exclusive blocking lock `<state-dir>/<account>__<worker>.lock`, built only from validated
+   permit values. This locks per account and Worker, not per repository target.
+2. **declaration**: reads and validates `.ci/delivery.toml` at the commit, checks the target against the permit
+   (driver, program, check hosts).
+3. **restore**: if an unfinished-run state file `<state-dir>/<account>__<worker>.run.json` exists
+   (`{run, repository, commit, old, new, step}`), a run first restores the old version: if the newest deployment
+   is not `[old 100]`, it deploys `[old 100]` with compare-and-swap, journals a `restore` step, removes the stale
+   state file, and then continues normally.
 4. **current**: reads the Worker's deployments; the newest deployment must have exactly one version at 100% and no
-   split traffic. A gradual deployment in progress is refused. No deployments means the Worker has never been
-   deployed.
-5. **supersede**: reads the live version's commit from `version_commit` (the first word of its `workers/message`
-   annotation, when that word is 40 hex). If it equals this run's commit, the run stops with outcome `already_live`
-   and status success `<worker> already live`; nothing is uploaded. If this run's commit is an ancestor of the live
-   commit (`is_ancestor`), the run stops with outcome `superseded` and status success
-   `superseded by <live commit first 12>`, and nothing is uploaded. A hand-deployed live version (no commit in its
-   message), or a live commit that is not a descendant of this run's commit, continues.
+   split traffic. Percentages are read as `f64`. A split deployment in progress is refused. A Worker with no
+   deployment at all is refused with
+   `the Worker does not exist or was never deployed: OpenTofu creates it; delivery only adds versions`.
+5. **supersede**: reads the live version's commit from the first word of its `workers/message` annotation when that
+   word is 40 hex. If it equals this run's commit, the run stops with outcome `already_live` and status success
+   `<worker> already live`; nothing is uploaded. If this run's commit is an ancestor of the live commit, the run
+   stops with outcome `superseded` and status success `superseded by <live commit first 12>`, and nothing is
+   uploaded. A hand-deployed live version (no commit in its message), or a live commit that is not a descendant of
+   this run's commit, continues. An unknown live commit (the forge's compare answers 404) also continues with a
+   note and never fails the run.
 6. **release**: fetches `release.json`, `SHA256SUMS` and `bundle.tar.gz` from the forge's generic package registry
    (through `cidf`), verifies the sums and the release metadata (`kind`, `program`, `commit`, `worker_name`, bundle
-   hash and size), unpacks into a fresh temp dir refusing absolute paths, `..`, symlinks, hardlinks and device files,
-   verifies every file against `release.json`, and requires `wrangler.json` whose `name` equals the target's
-   `worker`, with `workers_dev = false`, `preview_urls = false` and no routes. Routes declared by `release.json`
-   (`routes_declared`) are not refused: routes and custom domains are held by OpenTofu, and the journal's `release`
-   step records them as a note.
+   hash and size), unpacks into a fresh temp dir refusing absolute paths, `..`, any path component starting with
+   `.` (dotfiles), symlinks, hardlinks and device files, and stops reading as soon as the tar entry count exceeds
+   `release.json`'s file count or an entry exceeds its declared size. The entry count must equal the file count and
+   every entry's size must equal its declared size; every file is verified against `release.json`.
+   `wrangler.json`'s `name` must equal the permit's Worker, with `workers_dev = false`, `preview_urls = false`,
+   no routes and no migrations. Routes declared by `release.json` (`routes_declared`) are not refused: routes and custom domains are
+   held by OpenTofu, and the journal's `release` step records them as a note.
+7. **bindings**: `permitted_bindings` checks every binding in `wrangler.json` against the permit and produces the
+   filtered binding sections; any binding not in the permit refuses the run naming it.
+8. **upload**: resolves the permit's credential as `<credentials-dir>/<name>` (checked before upload), then calls
+   the injected `Uploader` with an `UploadRequest` carrying account, worker, the unpacked release directory, main
+   module, compatibility date and flags, the permitted bindings, the assets config section, tag (commit first 12)
+   and message (`<full commit> <run>`, at most 100 characters). The binary currently uses a placeholder uploader
+   that returns `the API uploader is not integrated yet`; tests use a fake. With `--dry-run`, stops after this
+   step with outcome `dry_run`, writes no status, journal upload or state file, and prints the journal to stdout.
+9. **stage**: writes the state file before staging, then with compare-and-swap posts deployment
+   `[{old, 100}, {new, 0}]` so the override header reaches the new version.
+10. **verify**: requests `https://<permit.hosts[0]><identity>` with
+    `Cloudflare-Workers-Version-Overrides: <worker>="<new version id>"` until the body contains the run's full
+    commit OR the new version id. Bounded by the deadline (default 120 s, `--deadline-secs`), waiting through the
+    injectable wait function at intervals 1, 2, 4, 8, 15, 15, ... s. Redirects are not followed; a 3xx is a failure.
+    At the deadline the run deploys `[old 100]` and ends with outcome `stopped` and reason
+    `the new version did not answer within <n> s`. Then the declared checks run once each through the override.
+11. **promote**: direct posts `[{new, 100}]` with compare-and-swap. There is no gradual ring.
+12. **verify_promoted**: the same identity wait WITHOUT the override header (until the body names the new version
+    or commit), deadline then rollback with outcome `rolled_back`, then the declared checks once each without the
+    header.
+13. **journal**: PUTs `delivery-<target>-<run>.json` to the generic package registry BEFORE setting commit status
+    `delivery/<target>`. The state file is removed when the run ends.
 
-   With `--expect-sums <file>`, the file lists `<sha256>  <name>` for `bundle.tar.gz`, `release.json` and
-   `SHA256SUMS` as recorded by the operator's own build. Each fetched file's sha256 must equal its line and all
-   three lines must be present; otherwise the run fails at step `release` with
-   `release bytes differ from the build journal`.
-7. **upload**: runs `<wrangler> versions upload --config wrangler.json --tag <commit[0..12]> --message "<full commit>
-   <run>"` in the unpacked directory with a clean environment (only `PATH`, a temporary `HOME`,
-   `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_SEND_METRICS=false`,
-   `WRANGLER_HIDE_BANNER=true`, `CI=1`, `WRANGLER_OUTPUT_FILE_PATH`). The run is truncated so the whole message is
-   at most 100 characters; the full commit stays. The new version id is read only from the
-   `"type":"version-upload"` ND-JSON line in that output file. With `--dry-run`, adds `--dry-run`, stops after this
-   step with outcome `dry_run`, writes no status and no journal upload, and prints the journal to stdout.
-8. **stage** (with a previous version): posts deployment `[{old, 100}, {new, 0}]` so the override header reaches the
-   new version.
-9. **verify**: with a previous version, sends every check to the new version with
-   `Cloudflare-Workers-Version-Overrides: <worker>="<new version id>"`, retrying each check up to 5 times,
-   3 seconds apart. Without a previous version the stage is skipped and noted: no zero-percent stage is possible, so
-   the new version is deployed first, then verified without the override header (an uploaded version takes no
-   traffic until a deployment names it).
-10. **promote**: direct posts `[{new, 100}]`; gradual `p` posts `[{new, p}, {old, 100-p}]`, verifies three more times
-    without the header, then posts `[{new, 100}]`. A never-deployed Worker is deployed `[{new, 100}]` before its
-    checks; if those checks fail the outcome is `failed_no_previous`.
-11. **after promote**: with a previous version, verifies again without the override header.
-12. **journal**: PUTs `delivery-<target>-<run>.json` to the generic package registry and sets commit status
-    `delivery/<target>`.
+### Compare-and-swap, lock and signals
+
+Before every deployment write (stage, promote, rollback, restore, manual rollback), the run re-reads the
+deployments. The newest must be exactly the deployment this run last wrote (or the snapshot it started from);
+otherwise the run stops with `the Worker changed under this run` and does not write.
+
+SIGTERM/SIGINT are caught with `signal-hook`. At the next step boundary the run rolls back to `[old 100]` and ends
+with outcome `interrupted`. The systemd unit's `TimeoutStopSec` must cover one rollback (including its retries).
+
+A failed rollback is retried 3 times, waiting 1, 4, 10 s. If all fail, the run re-reads the deployments and ends
+with outcome `rollback_failed` and status failure; both status description and journal name the version that
+actually serves.
 
 ### Outcomes
 
 - `delivered`: success; status `success` with `<worker> <new id short> live`.
-- `awaiting_first_activation`: no approval; status `pending` with that description; exit 0.
+- `not_permitted`: no permit entry for repository and target; status `pending` with
+  `awaiting the operator's permit`; journal uploaded, nothing else; exit 0.
 - `dry_run`: dry run stopped after upload; no status and no journal upload; journal printed to stdout; exit 0.
 - `already_live`: the live version's commit equals this run's commit; status `success` with `<worker> already live`;
   nothing uploaded; exit 0.
 - `superseded`: this run's commit is an ancestor of the live commit; status `success` with
   `superseded by <live commit first 12>`; nothing uploaded; exit 0.
-- `stopped`: verification failed before promotion; old version restored at 100%, status `failure`.
+- `stopped`: verification (identity wait or checks) failed before promotion; old version restored at 100%, status
+  `failure`.
 - `rolled_back`: verification failed during or after promotion; old version restored at 100%, status `failure`.
-- `failed_no_previous`: failure with no old version to restore; the journal records that there is nothing to roll
-  back to; status `failure`.
+- `rollback_failed`: rollback failed after its retries; status `failure`, description and journal naming the
+  serving version.
+- `interrupted`: SIGTERM/SIGINT at a step boundary; old version restored at 100%, status `failure`.
 - `failed`: earlier refusal or infrastructure failure after the declaration was read; status `failure`.
 
-The journal is always uploaded and the status set on failures too, except on a dry run.
+The journal is always uploaded before the status is set, on failures too, except on a dry run.
 
 ## Rollback by hand
 
-`cidd rollback --forge <url> --repo <owner/name> --commit <commit of the current version> --target <name> --run <id>
---credentials-dir <dir> --state-dir <dir> --forge-token-file <file>`
+```
+cidd rollback --forge <url> --repo <owner/name> --commit <commit of the current version> --target <name> \
+  --run <id> --to-version <version id> --permit <file> --credentials-dir <dir> --state-dir <dir> \
+  --forge-token-file <file>
+```
 
-Reads the deployments, finds the previous deployment whose version differs from the current 100% version, deploys it
-at 100%, verifies the target's checks without the override header, and journals outcome `rolled_back_by_hand` with
-status success.
+`--to-version` is required. Reads the deployments (accepting a split newest deployment), deploys `[to-version 100]`
+with compare-and-swap, verifies the identity path without the override header answers with that version id or the
+commit in its message, runs the checks once without the header, and journals outcome `rolled_back_by_hand` with
+status success `<worker> <version first 8> live`.
 
 ## Credentials
 
-`credential = "<name>"` is resolved only as the file `<credentials-dir>/<name>` (systemd's
+`credential` is a name in the operator's permit, resolved only as the file `<credentials-dir>/<name>` (systemd's
 `$CREDENTIALS_DIRECTORY` on a host, a temp dir in CI). The file is read into memory and one trailing newline is
 trimmed. Group- or world-accessible files (`mode & 0o077 != 0`) are refused, for both the provider credential and
 the forge token file.
@@ -128,9 +188,13 @@ token only in `Authorization: token`.
 ## What it never does
 
 - It never runs repository code or needs a checkout.
+- It never lets a repository choose the account, Worker, credential, program or approval; the operator's permit
+  decides.
 - It never puts a credential in argv, a log line, a journal, an error string or a URL.
 - It never accepts a credential file readable by group or others.
-- It never accepts a bundle with absolute paths, `..`, symlinks, hardlinks or device files.
-- It never deploys a release whose checksums, metadata, worker name or `wrangler.json` disagree with the declaration.
-- It never overwrites a gradual deployment in progress or verifies only through the override header.
-- It never touches another target: one exclusive lock per target.
+- It never accepts a bundle with absolute paths, `..`, dotfiles, symlinks, hardlinks or device files, or more
+  entries/larger entries than `release.json` declares.
+- It never deploys a release whose checksums, metadata, worker name, bindings or `wrangler.json` disagree with the
+  permit.
+- It never writes a deployment without re-reading and comparing the newest deployment first.
+- It never follows redirects when checking the live target.
