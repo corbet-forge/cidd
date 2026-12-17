@@ -50,6 +50,8 @@ pub enum Error {
     Cloudflare { code: i64, message: String },
     #[error("cloudflare answered HTTP {status}: {body}")]
     CloudflareStatus { status: u16, body: String },
+    #[error("cloudflare: {0}")]
+    CloudflareTransport(String),
     #[error("uploader: {0}")]
     Uploader(String),
 }
