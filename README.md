@@ -188,10 +188,10 @@ Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detai
    check, documented here because it can refuse a very compressible worker that Cloudflare itself would accept).
    It then unpacks into a fresh temp dir refusing absolute paths, `..`, dot-prefixed path components (except the
    component `.well-known` exactly under `assets/`), symlinks, hardlinks and device files. Only regular-file tar
-   entries count against `release.json`'s file list; directory entries are allowed only when each is a sanitized
-   prefix of a listed file, at most `files.len()` of them. Reading stops as soon as a regular entry exceeds its
-   declared size, and the regular-file count must equal the file count. Every file is hashed while streaming and
-   verified against `release.json`.
+   entries count against `release.json`'s file list; directory entries may be empty or outnumber the files, as long
+   as each is a sanitized relative path inside the bundle, and there are at most `files.len() + 1000` of them.
+   Reading stops as soon as a regular entry exceeds its declared size, and the regular-file count must equal the
+   file count. Every file is hashed while streaming and verified against `release.json`.
    `wrangler.json`'s `name` must equal the permit's Worker, with `workers_dev = false`, `preview_urls = false`,
    no routes and no migrations. Routes declared by `release.json` (`routes_declared`) are not refused: routes and custom domains are
    held by OpenTofu, and the journal's `release` step records them as a note.

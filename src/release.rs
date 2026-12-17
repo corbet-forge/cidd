@@ -19,6 +19,8 @@ const MAX_FILE_COUNT: usize = 10_000;
 const MAX_TOTAL_DECLARED_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_FILE_SIZE: u64 = 25 * 1024 * 1024;
 const MAX_MODULES_TOTAL_SIZE: u64 = 10 * 1024 * 1024;
+/// Directory entries may be empty or outnumber the files, so allow this many beyond the file count.
+const MAX_EXTRA_DIRECTORIES: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMeta {
@@ -533,19 +535,11 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path, files: &[FileMeta]) -> Result<()> {
         match kind {
             tar::EntryType::Directory => {
                 dir_count += 1;
-                if dir_count > files.len() {
+                if dir_count > files.len().saturating_add(MAX_EXTRA_DIRECTORIES) {
                     return Err(Error::Release(format!(
-                        "bundle contains more directory entries than release.json's {} files",
-                        files.len()
-                    )));
-                }
-                if !declared
-                    .keys()
-                    .any(|file| file != &sanitized && file.starts_with(&sanitized))
-                {
-                    return Err(Error::Release(format!(
-                        "bundle contains directory entry {} that is not a prefix of any listed file",
-                        sanitized.display()
+                        "bundle contains more directory entries than release.json's {} files plus {} extra directories",
+                        files.len(),
+                        MAX_EXTRA_DIRECTORIES
                     )));
                 }
                 fs::create_dir_all(root.join(&sanitized)).map_err(|e| {
@@ -1314,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_entries_must_be_prefixes_of_listed_files() {
+    fn directory_entries_must_be_sanitized_and_bounded() {
         let wrangler = br#"{"name":"site","workers_dev":false,"preview_urls":false}"#;
         let files: [(&str, &[u8]); 2] = [
             ("wrangler.json", wrangler.as_slice()),
@@ -1324,25 +1318,41 @@ mod tests {
             .iter()
             .map(|(path, data)| (*path, *data, data.len() as u64))
             .collect();
-        let bundle = tar_gz_with_dirs(&["worker"], &files);
+        let bundle = tar_gz_with_dirs(
+            &[
+                "worker",
+                "empty",
+                "assets/docs/v1/guide",
+                "worker",
+                "worker",
+            ],
+            &files,
+        );
         let (release, sums, bundle) = package_entries(bundle, &listed);
-        verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+        let unpacked =
+            verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+        assert!(unpacked.dir.path().join("empty").is_dir());
+        assert!(unpacked.dir.path().join("assets/docs/v1/guide").is_dir());
 
-        let bundle = tar_gz_with_dirs(&["worker", "unlisted"], &files);
+        let bundle = tar_gz_with_dirs(&[".hidden"], &files);
         let (release, sums, bundle) = package_entries(bundle, &listed);
         let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("not a prefix"), "{err}");
+        assert!(err.contains("dotfile"), "{err}");
 
-        let bundle = tar_gz_with_dirs(&["worker", "worker", "worker"], &files);
+        let dirs: Vec<String> = (0..=files.len() + MAX_EXTRA_DIRECTORIES)
+            .map(|index| format!("dir{index}"))
+            .collect();
+        let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let bundle = tar_gz_with_dirs(&dir_refs, &files);
         let (release, sums, bundle) = package_entries(bundle, &listed);
         let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("more directory entries"), "{err}");
+        assert!(err.contains("directory entries"), "{err}");
     }
 
     #[test]
@@ -1489,6 +1499,29 @@ mod tests {
                 .unwrap_or_else(|e| panic!("with_assets={with_assets}: {e}"));
             assert_eq!(unpacked.worker_name, "site");
         }
+    }
+
+    #[test]
+    fn a_cidr_bundle_with_empty_directories_is_accepted_by_cidd() {
+        let dir = cidr_stage(true);
+        fs::create_dir_all(dir.path().join("assets/empty")).unwrap();
+        fs::create_dir_all(dir.path().join("worker/empty/nested")).unwrap();
+        fs::create_dir_all(dir.path().join("assets/docs/v1/guide")).unwrap();
+        fs::write(
+            dir.path().join("assets/docs/v1/guide/index.html"),
+            b"<title>guide</title>",
+        )
+        .unwrap();
+        let (release, sums, bundle, _) = cidr_release_for(dir.path());
+        let unpacked =
+            verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+        assert!(unpacked.dir.path().join("assets/empty").is_dir());
+        assert!(unpacked.dir.path().join("worker/empty/nested").is_dir());
+        assert!(unpacked
+            .dir
+            .path()
+            .join("assets/docs/v1/guide/index.html")
+            .is_file());
     }
 
     #[test]
