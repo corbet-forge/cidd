@@ -234,7 +234,17 @@ pub fn probe(
         runner.fatal = true;
         runner.stopped = true;
     } else {
-        runner.run();
+        // A panic in any step must not skip the delete: catch it, record it, and delete below.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.run()));
+        if outcome.is_err() {
+            runner.fatal = true;
+            runner.stopped = true;
+            runner.record(
+                "panic",
+                false,
+                "a probe step panicked; stopping and deleting the scratch Worker",
+            );
+        }
     }
     if runner.must_delete {
         runner.delete_worker();

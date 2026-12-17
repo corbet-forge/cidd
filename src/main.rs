@@ -164,6 +164,13 @@ fn run_probe(args: ProbeArgs) -> Result<ExitCode> {
         ..Settings::default()
     }));
     let interrupted = install_signals()?;
+    // Named before anything is created: if this process is killed hard (SIGKILL, power), the operator knows
+    // exactly which Worker to delete.
+    eprintln!(
+        "probe: scratch Worker {name} in account {}; if this run is killed before it ends, delete it: \
+         DELETE https://api.cloudflare.com/client/v4/accounts/{}/workers/scripts/{name}?force=true",
+        args.account, args.account
+    );
     let report = probe::probe(http.as_ref(), &token, &args.account, &name, &interrupted);
     for line in report.human_lines() {
         eprintln!("{line}");
