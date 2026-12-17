@@ -876,9 +876,11 @@ where
     validate_run_id(&req.run)?;
     validate_target_name(&req.target)?;
     validate_commit(&req.commit)?;
-    if req.mode == Mode::Operator && req.expect_sums.is_none() {
+    // A package agrees only with itself; the sums must come from a source the repository cannot write,
+    // so they are required in every mode (the binary refuses earlier too).
+    if req.expect_sums.is_none() {
         return Err(Error::Input(
-            "--expect-sums is required unless --mode ci is given".into(),
+            "--expect-sums is required in every mode".into(),
         ));
     }
     let started = journal::now();
@@ -2424,6 +2426,12 @@ mod tests {
             fs::set_permissions(&credential_path, fs::Permissions::from_mode(0o600)).unwrap();
             let api = Arc::new(FakeApi::new(decl));
             seed_release(&api);
+            let sums_path = root.path().join("expected.sums");
+            expect_sums_file(
+                &api,
+                &["release.json", "bundle.tar.gz", "SHA256SUMS"],
+                &sums_path,
+            );
             let http = Arc::new(CheckHttp::new(responder));
             let provider = FakeProvider::new(initial);
             let uploader = FakeUploader::new(NEW_VERSION);
@@ -2437,7 +2445,7 @@ mod tests {
                 credentials_dir,
                 state_dir,
                 dry_run,
-                expect_sums: None,
+                expect_sums: Some(sums_path),
                 mode: Mode::Ci,
                 deadline_secs: 120,
                 interrupt: Some(interrupt.clone()),
@@ -2465,6 +2473,16 @@ mod tests {
         }
 
         fn run(&self, wait: &dyn Fn(Duration)) -> Result<RunResult> {
+            // The default sums stand for the operator's own build: they follow a test's re-seeded release.
+            // A test that sets its own sums file keeps it unchanged.
+            let default_sums = self.root.path().join("expected.sums");
+            if self.req.expect_sums.as_deref() == Some(default_sums.as_path()) {
+                expect_sums_file(
+                    &self.api,
+                    &["release.json", "bundle.tar.gz", "SHA256SUMS"],
+                    &default_sums,
+                );
+            }
             let provider = self.provider.clone();
             let elapsed = Mutex::new(Duration::ZERO);
             let clock = || *elapsed.lock().unwrap();
@@ -3155,6 +3173,7 @@ mod tests {
         );
         let mut fixture = fixture;
         fixture.req.mode = Mode::Operator;
+        fixture.req.expect_sums = None;
         let err = fixture.run(&noop).unwrap_err().to_string();
         assert!(err.contains("--expect-sums"), "{err}");
         assert_eq!(fixture.api.file_calls(), 0);
