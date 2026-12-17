@@ -13,12 +13,13 @@ use crate::upload::{next_boundary, Binding, Multipart, VersionUpload};
 use cidf::http::{Http, Method, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 const PROBE_PREFIX: &str = "cidd-probe-";
@@ -28,6 +29,12 @@ const MODULE_V1: &str = "export default { fetch() { return new Response(\"probe 
 const MODULE_V2: &str = "export default { fetch() { return new Response(\"probe v2\"); } };";
 const ASSETS_HTML: &str = "<!doctype html><title>cidd probe</title><p>probe</p>";
 const ASSETS_RELEASE: &str = "cidd probe assets\n";
+/// Delays before the three retries of DELETE and of the verifying GET.
+const DELETE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(6),
+];
 
 /// One recorded probe step. `detail` never contains the credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +51,15 @@ pub struct ProbeFacts {
     pub annotations_paths: Vec<String>,
     pub version_commit_found: bool,
     pub assets_session: Value,
+    /// Subdomain state reported by the GET before the disabling POST (the default after create).
     pub workers_dev_after_create: Value,
+    /// Subdomain state reported by the GET after the disabling POST.
+    pub workers_dev_after_disable: Value,
+    /// For `deploy_v1` and `stage_zero`: the POST answer, the next GET's newest entry, and
+    /// whether they have the same id, versions as a set, and `created_on` string.
+    pub deployments_representations: Value,
+    /// Cloudflare's error code for a GET of a missing script, at preflight and after delete.
+    pub missing_script_error_codes: Value,
     pub percentages: String,
 }
 
@@ -75,6 +90,12 @@ impl ProbeReport {
                 version_commit_found: false,
                 assets_session: Value::Null,
                 workers_dev_after_create: Value::Null,
+                workers_dev_after_disable: Value::Null,
+                deployments_representations: json!({
+                    "deploy_v1": {"post": null, "get": null, "same_representation": false},
+                    "stage_zero": {"post": null, "get": null, "same_representation": false},
+                }),
+                missing_script_error_codes: json!({"preflight": null, "delete_verify": null}),
                 percentages: String::new(),
             },
             steps: Vec::new(),
@@ -100,7 +121,7 @@ impl ProbeReport {
     pub fn delete_failure_message(&self) -> String {
         format!(
             "!!!!!!!!!! WARNING: DELETE FAILED: scratch Worker {:?} was NOT deleted; delete it by hand: \
-             DELETE {BASE}/accounts/{}/workers/scripts/{}?force=true",
+             DELETE {BASE}/accounts/{}/workers/scripts/{}",
             self.probe,
             cidf::url::encode_path(&self.account),
             cidf::url::encode_path(&self.probe)
@@ -204,12 +225,27 @@ pub fn probe(
     name: &str,
     interrupted: &AtomicBool,
 ) -> ProbeReport {
+    probe_with_wait(http, token, account, name, interrupted, &mut |delay| {
+        std::thread::sleep(delay)
+    })
+}
+
+/// Like [`probe`], with the delay between delete and verification retries supplied by `wait`.
+pub fn probe_with_wait(
+    http: &dyn Http,
+    token: &Secret,
+    account: &str,
+    name: &str,
+    interrupted: &AtomicBool,
+    wait: &mut dyn FnMut(Duration),
+) -> ProbeReport {
     let mut runner = Runner {
         http,
         token,
         account,
         name,
         interrupted,
+        wait,
         report: ProbeReport::new(account, name),
         must_delete: false,
         fatal: false,
@@ -247,18 +283,32 @@ pub fn probe(
         }
     }
     if runner.must_delete {
-        runner.delete_worker();
+        // A panic during the delete itself must still produce a report and the loud exit 3 line.
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.delete_worker()));
+        if outcome.is_err() {
+            runner.fatal = true;
+            runner.stopped = true;
+            runner.report.deleted = false;
+            runner.report.delete_failed = true;
+            runner.record(
+                "delete",
+                false,
+                "panic during delete; scratch Worker may remain; delete it by hand",
+            );
+        }
     }
     runner.report.fatal = runner.fatal;
     runner.report
 }
 
-struct Runner<'a> {
+struct Runner<'a, 'w> {
     http: &'a dyn Http,
     token: &'a Secret,
     account: &'a str,
     name: &'a str,
     interrupted: &'a AtomicBool,
+    wait: &'w mut dyn FnMut(Duration),
     report: ProbeReport,
     must_delete: bool,
     fatal: bool,
@@ -267,7 +317,7 @@ struct Runner<'a> {
     v2: Option<String>,
 }
 
-impl Runner<'_> {
+impl Runner<'_, '_> {
     fn record(&mut self, step: &str, ok: bool, detail: impl AsRef<str>) {
         self.report.steps.push(ProbeStep {
             step: step.to_owned(),
@@ -363,10 +413,18 @@ impl Runner<'_> {
             }
         };
         if answer.status == 404 {
+            let code = serde_json::from_slice::<Value>(&answer.body)
+                .ok()
+                .and_then(|value| error_code(&value));
+            self.report.facts.missing_script_error_codes["preflight"] = json!(code);
             self.record(
                 "preflight",
                 true,
-                format!("Worker {:?} does not exist (HTTP 404)", self.name),
+                format!(
+                    "Worker {:?} does not exist (HTTP 404, Cloudflare error code {})",
+                    self.name,
+                    code.map_or_else(|| "none".to_owned(), |code| code.to_string())
+                ),
             );
             return true;
         }
@@ -393,10 +451,15 @@ impl Runner<'_> {
             return false;
         }
         if has_error_code(&value, 10007) {
+            let code = error_code(&value).unwrap_or(10007);
+            self.report.facts.missing_script_error_codes["preflight"] = json!(code);
             self.record(
                 "preflight",
                 true,
-                format!("Worker {:?} does not exist (Cloudflare 10007)", self.name),
+                format!(
+                    "Worker {:?} does not exist (Cloudflare error code {code})",
+                    self.name
+                ),
             );
             return true;
         }
@@ -473,77 +536,77 @@ impl Runner<'_> {
         true
     }
 
+    fn get_subdomain_state(&self) -> std::result::Result<(Value, String), String> {
+        let url = self.script_url("/subdomain");
+        let request = self.request(Method::Get, url);
+        let answer = self
+            .http
+            .send(&request)
+            .map_err(|error| self.token.redact(&format!("request failed: {error}")))?;
+        let value = parse_json(&answer, self.token)?;
+        if let Some((code, message)) = cloudflare_error(&value, answer.status, self.token) {
+            return Err(format!("GET refused: cloudflare error {code}: {message}"));
+        }
+        let mut state = value
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| value.clone());
+        redact_value(&mut state, self.token);
+        let detail = format!("GET result {state}");
+        Ok((state, detail))
+    }
+
     fn no_subdomain(&mut self) -> bool {
         let url = self.script_url("/subdomain");
+        let (before_ok, before_detail) = match self.get_subdomain_state() {
+            Ok((state, detail)) => {
+                self.report.facts.workers_dev_after_create = state;
+                (true, detail)
+            }
+            Err(error) => (false, format!("before disable: {error}")),
+        };
+        if self.interrupted() {
+            return false;
+        }
+
         let body = json!({"enabled": false, "previews_enabled": false});
         let request = self.request(Method::Post, url.clone()).json(&body);
         let mut post_ok = true;
-        let mut post_detail = String::new();
-        match self.http.send(&request) {
+        let post_detail = match self.http.send(&request) {
             Ok(answer) => match parse_json(&answer, self.token) {
                 Ok(value) => {
                     if let Some((code, message)) =
                         cloudflare_error(&value, answer.status, self.token)
                     {
                         post_ok = false;
-                        post_detail = format!("POST refused: cloudflare error {code}: {message}");
+                        format!("POST refused: cloudflare error {code}: {message}")
+                    } else {
+                        "POST disabled workers.dev and preview URLs".to_owned()
                     }
                 }
                 Err(error) => {
                     post_ok = false;
-                    post_detail = format!("POST answer: {error}");
+                    format!("POST answer: {error}")
                 }
             },
             Err(error) => {
                 post_ok = false;
-                post_detail = format!("POST failed: {}", self.token.redact(&error.to_string()));
+                format!("POST failed: {}", self.token.redact(&error.to_string()))
             }
+        };
+        if self.interrupted() {
+            return false;
         }
 
-        let get_request = self.request(Method::Get, url);
-        let mut get_ok = true;
-        let mut state = Value::Null;
-        let get_detail = match self.http.send(&get_request) {
-            Ok(answer) => match parse_json(&answer, self.token) {
-                Ok(value) => {
-                    if let Some((code, message)) =
-                        cloudflare_error(&value, answer.status, self.token)
-                    {
-                        get_ok = false;
-                        let mut fallback = value;
-                        redact_value(&mut fallback, self.token);
-                        state = fallback;
-                        format!("GET refused: cloudflare error {code}: {message}")
-                    } else {
-                        state = value
-                            .get("result")
-                            .cloned()
-                            .unwrap_or_else(|| value.clone());
-                        redact_value(&mut state, self.token);
-                        format!("GET result {state}")
-                    }
-                }
-                Err(error) => {
-                    get_ok = false;
-                    format!("GET answer: {error}")
-                }
-            },
-            Err(error) => {
-                get_ok = false;
-                format!("GET failed: {}", self.token.redact(&error.to_string()))
+        let (after_ok, after_detail) = match self.get_subdomain_state() {
+            Ok((state, detail)) => {
+                self.report.facts.workers_dev_after_disable = state;
+                (true, format!("after disable: {detail}"))
             }
+            Err(error) => (false, format!("after disable: {error}")),
         };
-        if get_ok {
-            self.report.facts.workers_dev_after_create = state;
-        }
-        let ok = post_ok && get_ok;
-        let detail = if post_ok {
-            format!("POST disabled workers.dev and preview URLs; {get_detail}")
-        } else if get_detail.is_empty() {
-            post_detail
-        } else {
-            format!("{post_detail}; {get_detail}")
-        };
+        let ok = before_ok && post_ok && after_ok;
+        let detail = format!("before disable: {before_detail}; {post_detail}; {after_detail}");
         self.record("no_subdomain", ok, detail);
         if !ok {
             self.fatal = true;
@@ -650,10 +713,13 @@ impl Runner<'_> {
         let capture = CaptureHttp {
             inner: self.http,
             token: self.token,
+            interrupted: self.interrupted,
             state: capture_state.clone(),
         };
         let result = crate::upload::upload_version(&capture, self.token, &req);
-        let session = capture_state.lock().unwrap();
+        let session = capture_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let manifest_entries = session.manifest_entries.unwrap_or(0);
         let buckets_asked = session.buckets_asked.clone();
         let buckets_len = buckets_asked.len();
@@ -676,6 +742,9 @@ impl Runner<'_> {
         drop(session);
         redact_value(&mut assets_session, self.token);
         self.report.facts.assets_session = assets_session;
+        if result.is_err() && self.interrupted() {
+            return false;
+        }
         match result {
             Ok(id) => {
                 self.v2 = Some(id.clone());
@@ -701,6 +770,40 @@ impl Runner<'_> {
         }
     }
 
+    fn get_deployments_envelope(&self) -> std::result::Result<Value, String> {
+        let url = self.script_url("/deployments");
+        let request = self.request(Method::Get, url);
+        let answer = self
+            .http
+            .send(&request)
+            .map_err(|error| self.token.redact(&format!("request failed: {error}")))?;
+        let value = parse_json(&answer, self.token)?;
+        if let Some((code, message)) = cloudflare_error(&value, answer.status, self.token) {
+            return Err(format!("cloudflare error {code}: {message}"));
+        }
+        Ok(value)
+    }
+
+    fn record_deployment_pair(
+        &mut self,
+        name: &str,
+        post: Value,
+        get: Value,
+        get_error: Option<String>,
+        same: bool,
+    ) {
+        let mut pair = json!({
+            "post": post,
+            "get": get,
+            "same_representation": same,
+        });
+        if let Some(error) = get_error {
+            pair["get_error"] = json!(error);
+        }
+        redact_value(&mut pair, self.token);
+        self.report.facts.deployments_representations[name] = pair;
+    }
+
     fn deploy_v1(&mut self) -> bool {
         let v1 = match &self.v1 {
             Some(v1) => v1.clone(),
@@ -709,15 +812,54 @@ impl Runner<'_> {
         let message = self.probe_message();
         match self.post_deploy(&[(v1, 100.0)], &message) {
             Ok(DeployAnswer::Accepted(result)) => {
-                let id = result.get("id").and_then(Value::as_str).unwrap_or("?");
-                self.record(
-                    "deploy_v1",
-                    true,
-                    format!("deployed [v1 100] (deployment {id})"),
-                );
-                true
+                let id = result
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_owned();
+                if self.interrupted() {
+                    self.record_deployment_pair("deploy_v1", result, Value::Null, None, false);
+                    return false;
+                }
+                match self.get_deployments_envelope() {
+                    Ok(envelope) => {
+                        let newest = newest_deployment(&envelope);
+                        let same = same_representation(&result, &newest);
+                        self.record_deployment_pair("deploy_v1", result, newest, None, same);
+                        self.record(
+                            "deploy_v1",
+                            true,
+                            format!(
+                                "deployed [v1 100] (deployment {id}); GET newest same_representation: {same}"
+                            ),
+                        );
+                        true
+                    }
+                    Err(error) => {
+                        self.record_deployment_pair(
+                            "deploy_v1",
+                            result,
+                            Value::Null,
+                            Some(error.clone()),
+                            false,
+                        );
+                        self.record(
+                            "deploy_v1",
+                            false,
+                            format!(
+                                "deployed [v1 100] (deployment {id}); GET /deployments failed: {error}"
+                            ),
+                        );
+                        self.fatal = true;
+                        self.stopped = true;
+                        false
+                    }
+                }
             }
             Ok(DeployAnswer::Refused { code, message }) => {
+                let post =
+                    json!({"success": false, "errors": [{"code": code, "message": message}]});
+                self.record_deployment_pair("deploy_v1", post, Value::Null, None, false);
                 self.record(
                     "deploy_v1",
                     false,
@@ -728,6 +870,8 @@ impl Runner<'_> {
                 false
             }
             Err(error) => {
+                let post = json!({"error": error});
+                self.record_deployment_pair("deploy_v1", post, Value::Null, None, false);
                 self.record("deploy_v1", false, error);
                 self.fatal = true;
                 self.stopped = true;
@@ -741,69 +885,94 @@ impl Runner<'_> {
             return;
         };
         let message = self.probe_message();
-        let zero_versions = vec![(v1.clone(), 100.0), (v2.clone(), 0.0)];
+        let zero_versions = vec![(v1, 100.0), (v2, 0.0)];
         let zero_requested = requested_json(&zero_versions);
         match self.post_deploy(&zero_versions, &message) {
-            Ok(DeployAnswer::Accepted(_)) => {
+            Ok(DeployAnswer::Accepted(result)) => {
                 self.report.facts.zero_percent = json!({
                     "requested": zero_requested,
                     "accepted": true,
                     "error": null,
                 });
-                self.record("stage_zero", true, "accepted [v1 100, v2 0]");
-            }
-            Ok(DeployAnswer::Refused {
-                code,
-                message: error,
-            }) => {
-                self.report.facts.zero_percent = json!({
-                    "requested": zero_requested,
-                    "accepted": false,
-                    "error": {"code": code, "message": error},
-                });
-                self.record(
-                    "stage_zero",
-                    false,
-                    format!("refused [v1 100, v2 0]: cloudflare error {code}: {error}"),
-                );
                 if self.interrupted() {
+                    self.record_deployment_pair("stage_zero", result, Value::Null, None, false);
                     return;
                 }
-                let fallback_versions = vec![(v1, 99.99), (v2, 0.01)];
-                let fallback_requested = requested_json(&fallback_versions);
-                match self.post_deploy(&fallback_versions, &message) {
-                    Ok(DeployAnswer::Accepted(_)) => {
-                        self.report.facts.zero_percent["fallback"] = json!({
-                            "requested": fallback_requested,
-                            "accepted": true,
-                            "error": null,
-                        });
-                        self.record("stage_fallback", true, "accepted [v1 99.99, v2 0.01]");
-                    }
-                    Ok(DeployAnswer::Refused {
-                        code,
-                        message: error,
-                    }) => {
-                        self.report.facts.zero_percent["fallback"] = json!({
-                            "requested": fallback_requested,
-                            "accepted": false,
-                            "error": {"code": code, "message": error},
-                        });
+                match self.get_deployments_envelope() {
+                    Ok(envelope) => {
+                        let newest = newest_deployment(&envelope);
+                        let same = same_representation(&result, &newest);
+                        self.record_deployment_pair("stage_zero", result, newest, None, same);
                         self.record(
-                            "stage_fallback",
-                            false,
+                            "stage_zero",
+                            true,
                             format!(
-                                "refused [v1 99.99, v2 0.01]: cloudflare error {code}: {error}"
+                                "accepted [v1 100, v2 0]; GET newest same_representation: {same}"
                             ),
                         );
                     }
                     Err(error) => {
-                        self.report.facts.zero_percent["fallback"] = json!({
-                            "requested": fallback_requested,
-                            "accepted": false,
-                            "error": {"code": 0, "message": error},
-                        });
-                        self.record("stage_fallback", false, error);
+                        self.record_deployment_pair(
+                            "stage_zero",
+                            result,
+                            Value::Null,
+                            Some(error.clone()),
+                            false,
+                        );
+                        self.record(
+                            "stage_zero",
+                            false,
+                            format!("accepted [v1 100, v2 0]; GET /deployments failed: {error}"),
+                        );
+                        self.fatal = true;
+                        self.stopped = true;
+                    }
+                }
+            }
+            Ok(DeployAnswer::Refused {
+                code,
+                message: refusal,
+            }) => {
+                self.report.facts.zero_percent = json!({
+                    "requested": zero_requested,
+                    "accepted": false,
+                    "error": {"code": code, "message": refusal},
+                });
+                let post = json!({
+                    "success": false,
+                    "errors": [{"code": code, "message": refusal}],
+                });
+                if self.interrupted() {
+                    self.record_deployment_pair("stage_zero", post, Value::Null, None, false);
+                    return;
+                }
+                match self.get_deployments_envelope() {
+                    Ok(envelope) => {
+                        let newest = newest_deployment(&envelope);
+                        self.record_deployment_pair("stage_zero", post, newest, None, false);
+                        self.record(
+                            "stage_zero",
+                            false,
+                            format!(
+                                "refused [v1 100, v2 0]: cloudflare error {code}: {refusal}; continuing without staging"
+                            ),
+                        );
+                    }
+                    Err(get_error) => {
+                        self.record_deployment_pair(
+                            "stage_zero",
+                            post,
+                            Value::Null,
+                            Some(get_error.clone()),
+                            false,
+                        );
+                        self.record(
+                            "stage_zero",
+                            false,
+                            format!(
+                                "refused [v1 100, v2 0]: cloudflare error {code}: {refusal}; GET /deployments failed: {get_error}"
+                            ),
+                        );
                         self.fatal = true;
                         self.stopped = true;
                     }
@@ -815,6 +984,8 @@ impl Runner<'_> {
                     "accepted": false,
                     "error": {"code": 0, "message": error},
                 });
+                let post = json!({"error": error});
+                self.record_deployment_pair("stage_zero", post, Value::Null, None, false);
                 self.record("stage_zero", false, error);
                 self.fatal = true;
                 self.stopped = true;
@@ -973,31 +1144,49 @@ impl Runner<'_> {
             .redact(&format!("HTTP {}: {}", answer.status, answer.excerpt())))
     }
 
-    fn delete_worker(&mut self) {
-        let url = self.script_url("?force=true");
-        let request = self.request(Method::Delete, url);
-        let delete_detail = match self.http.send(&request) {
+    fn delete_once(&self, request: &Request) -> DeleteOutcome {
+        match self.http.send(request) {
+            Ok(answer) if answer.status == 404 => {
+                let code = serde_json::from_slice::<Value>(&answer.body)
+                    .ok()
+                    .and_then(|value| error_code(&value));
+                DeleteOutcome::NotFound(format!(
+                    "DELETE HTTP 404 (Cloudflare error code {})",
+                    code.map_or_else(|| "none".to_owned(), |code| code.to_string())
+                ))
+            }
             Ok(answer) => match parse_json(&answer, self.token) {
                 Ok(value) => match cloudflare_error(&value, answer.status, self.token) {
-                    Some((code, message)) => {
-                        format!(
-                            "DELETE HTTP {}: cloudflare error {code}: {message}",
-                            answer.status
-                        )
-                    }
-                    None => format!("DELETE HTTP {}", answer.status),
+                    Some((code, message)) => DeleteOutcome::Failed(format!(
+                        "DELETE HTTP {}: cloudflare error {code}: {message}",
+                        answer.status
+                    )),
+                    None => DeleteOutcome::Ok(format!("DELETE HTTP {}", answer.status)),
                 },
-                Err(_) if answer.status == 404 => "DELETE HTTP 404".to_owned(),
-                Err(error) => format!("DELETE HTTP {}: {error}", answer.status),
+                Err(error) => {
+                    DeleteOutcome::Failed(format!("DELETE HTTP {}: {error}", answer.status))
+                }
             },
-            Err(error) => format!("DELETE failed: {}", self.token.redact(&error.to_string())),
-        };
+            Err(error) => DeleteOutcome::Failed(format!(
+                "DELETE failed: {}",
+                self.token.redact(&error.to_string())
+            )),
+        }
+    }
 
-        let verify_url = self.script_url("");
-        let get_request = self.request(Method::Get, verify_url);
-        let (deleted, get_detail) = match self.http.send(&get_request) {
-            Ok(answer) if answer.status == 404 => (true, "GET answered HTTP 404 (gone)".to_owned()),
-            Ok(answer) => {
+    fn verify_delete_once(&mut self, request: &Request) -> VerifyOutcome {
+        match self.http.send(request) {
+            Ok(answer) if answer.status == 404 => {
+                let code = serde_json::from_slice::<Value>(&answer.body)
+                    .ok()
+                    .and_then(|value| error_code(&value));
+                self.report.facts.missing_script_error_codes["delete_verify"] = json!(code);
+                VerifyOutcome::Gone(format!(
+                    "GET answered HTTP 404 (gone; Cloudflare error code {})",
+                    code.map_or_else(|| "none".to_owned(), |code| code.to_string())
+                ))
+            }
+            Ok(answer) if (200..300).contains(&answer.status) => {
                 let detail = match parse_json(&answer, self.token) {
                     Ok(value) => match cloudflare_error(&value, answer.status, self.token) {
                         Some((code, message)) => format!(
@@ -1006,19 +1195,91 @@ impl Runner<'_> {
                         ),
                         None => format!("GET answered HTTP {} (still exists)", answer.status),
                     },
-                    Err(error) => format!(
-                        "GET answered HTTP {} (still exists): {error}",
+                    Err(_) => format!(
+                        "GET answered HTTP {} (still exists; script content returned)",
                         answer.status
                     ),
                 };
-                (false, detail)
+                VerifyOutcome::Exists(detail)
             }
-            Err(error) => (
-                false,
-                format!("GET failed: {}", self.token.redact(&error.to_string())),
-            ),
-        };
-        self.record("delete", deleted, format!("{delete_detail}; {get_detail}"));
+            Ok(answer) => {
+                let detail = match parse_json(&answer, self.token) {
+                    Ok(value) => match cloudflare_error(&value, answer.status, self.token) {
+                        Some((code, message)) => format!(
+                            "GET HTTP {}: cloudflare error {code}: {message}",
+                            answer.status
+                        ),
+                        None => format!("GET HTTP {}: unexpected answer", answer.status),
+                    },
+                    Err(error) => format!("GET HTTP {}: {error}", answer.status),
+                };
+                VerifyOutcome::Failed(detail)
+            }
+            Err(error) => VerifyOutcome::Failed(format!(
+                "GET failed: {}",
+                self.token.redact(&error.to_string())
+            )),
+        }
+    }
+
+    fn delete_worker(&mut self) {
+        let url = self.script_url("");
+        let mut delete_details = Vec::new();
+        for attempt in 0..=DELETE_RETRY_DELAYS.len() {
+            if attempt > 0 {
+                let delay = DELETE_RETRY_DELAYS[attempt - 1];
+                (self.wait)(delay);
+                delete_details.push(format!("retry after {}s", delay.as_secs()));
+            }
+            let request = self.request(Method::Delete, url.clone());
+            match self.delete_once(&request) {
+                DeleteOutcome::Ok(detail) => {
+                    delete_details.push(detail);
+                    break;
+                }
+                DeleteOutcome::NotFound(detail) => {
+                    delete_details.push(detail);
+                    break;
+                }
+                DeleteOutcome::Failed(detail) => {
+                    delete_details.push(detail);
+                }
+            }
+        }
+
+        let verify_url = self.script_url("");
+        let mut get_details = Vec::new();
+        let mut deleted = false;
+        for attempt in 0..=DELETE_RETRY_DELAYS.len() {
+            if attempt > 0 {
+                let delay = DELETE_RETRY_DELAYS[attempt - 1];
+                (self.wait)(delay);
+                get_details.push(format!("retry after {}s", delay.as_secs()));
+            }
+            let request = self.request(Method::Get, verify_url.clone());
+            match self.verify_delete_once(&request) {
+                VerifyOutcome::Gone(detail) => {
+                    get_details.push(detail);
+                    deleted = true;
+                    break;
+                }
+                VerifyOutcome::Exists(detail) => {
+                    get_details.push(detail);
+                    break;
+                }
+                VerifyOutcome::Failed(detail) => {
+                    get_details.push(detail);
+                }
+            }
+        }
+
+        let delete_detail = delete_details.join("; ");
+        let get_detail = get_details.join("; ");
+        self.record(
+            "delete",
+            deleted,
+            format!("DELETE {delete_detail}; {get_detail}"),
+        );
         if deleted {
             self.report.deleted = true;
         } else {
@@ -1035,6 +1296,92 @@ impl Runner<'_> {
 enum DeployAnswer {
     Accepted(Value),
     Refused { code: i64, message: String },
+}
+
+enum DeleteOutcome {
+    Ok(String),
+    NotFound(String),
+    Failed(String),
+}
+
+enum VerifyOutcome {
+    Gone(String),
+    Exists(String),
+    Failed(String),
+}
+
+fn error_code(value: &Value) -> Option<i64> {
+    value
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_i64)
+}
+
+fn newest_deployment(envelope: &Value) -> Value {
+    envelope
+        .get("result")
+        .and_then(|result| result.get("deployments"))
+        .and_then(Value::as_array)
+        .and_then(|deployments| deployments.first())
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn same_representation(post: &Value, get: &Value) -> bool {
+    let post_versions = versions_as_set(post.get("versions"));
+    let get_versions = versions_as_set(get.get("versions"));
+    post_versions.is_some()
+        && post_versions == get_versions
+        && post.get("id") == get.get("id")
+        && post.get("created_on") == get.get("created_on")
+}
+
+fn versions_as_set(value: Option<&Value>) -> Option<BTreeSet<String>> {
+    let items = value?.as_array()?;
+    let mut set = BTreeSet::new();
+    for item in items {
+        let object = item.as_object()?;
+        object.get("version_id")?;
+        set.insert(canonical_json(item));
+    }
+    Some(set)
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number
+            .as_f64()
+            .map(|number| number.to_string())
+            .unwrap_or_else(|| number.to_string()),
+        Value::String(text) => serde_json::to_string(text).unwrap_or_else(|_| format!("{text:?}")),
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Object(object) => {
+            let mut keys: Vec<&String> = object.keys().collect();
+            keys.sort();
+            let entries: Vec<String> = keys
+                .into_iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_else(|_| format!("{key:?}")),
+                        canonical_json(&object[key])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", entries.join(","))
+        }
+    }
 }
 
 fn requested_json(versions: &[(String, f64)]) -> Value {
@@ -1170,11 +1517,19 @@ struct CaptureState {
 struct CaptureHttp<'a> {
     inner: &'a dyn Http,
     token: &'a Secret,
+    interrupted: &'a AtomicBool,
     state: Arc<Mutex<CaptureState>>,
 }
 
 impl Http for CaptureHttp<'_> {
     fn send(&self, request: &Request) -> cidf::Result<Response> {
+        // Check the interrupt flag between upload_version's requests (session, bucket, version).
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err(cidf::Error::Transport {
+                kind: cidf::TransportKind::Connect,
+                detail: "interrupted before request".into(),
+            });
+        }
         let is_session =
             request.method == Method::Post && request.url.ends_with("/assets-upload-session");
         let is_upload =
@@ -1266,6 +1621,7 @@ impl Http for CaptureHttp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cidf::TransportKind;
     use std::sync::atomic::AtomicUsize;
 
     type Responder = Box<dyn FnMut(&Request) -> (u16, Value) + Send>;
@@ -1289,15 +1645,27 @@ mod tests {
         }
 
         fn requests(&self) -> Vec<Request> {
-            self.seen.lock().unwrap().clone()
+            self.seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
         }
     }
 
     impl Http for FakeHttp {
         fn send(&self, request: &Request) -> cidf::Result<Response> {
-            self.seen.lock().unwrap().push(request.clone());
+            self.seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(request.clone());
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let (status, value) = (self.responder.lock().unwrap())(request);
+            let (status, value) = {
+                let mut responder = self
+                    .responder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                (responder)(request)
+            };
             Ok(Response {
                 status,
                 headers: vec![("content-type".into(), "application/json".into())],
@@ -1336,10 +1704,32 @@ mod tests {
             .map(|(_, value)| value.as_str())
     }
 
+    fn normalize_versions(versions: &Value) -> Value {
+        Value::Array(
+            versions
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|version| {
+                    let percentage = version["percentage"].as_f64().unwrap_or(0.0);
+                    let percentage = if percentage.fract() == 0.0 {
+                        json!(percentage as i64)
+                    } else {
+                        json!(percentage)
+                    };
+                    json!({
+                        "version_id": version["version_id"].clone(),
+                        "percentage": percentage,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     fn happy_responder(
         script_name: &'static str,
         annotation_result: Value,
-        deployments_result: Value,
     ) -> impl FnMut(&Request) -> (u16, Value) + Send + 'static {
         let script_base = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{script_name}");
         let script_subdomain = format!("{script_base}/subdomain");
@@ -1347,11 +1737,13 @@ mod tests {
         let session_url = format!("{script_base}/assets-upload-session");
         let versions_prefix = format!("{script_base}/versions/");
         let deployments_url = format!("{script_base}/deployments");
-        let delete_url = format!("{script_base}?force=true");
+        let delete_url = script_base.clone();
         let asset_upload_url =
             format!("{BASE}/accounts/{ACCOUNT}/workers/assets/upload?base64=true");
         let mut version_count = 0usize;
         let mut deployed = 0usize;
+        let mut subdomain_disabled = false;
+        let mut latest_deployment: Option<Value> = None;
         move |request| {
             let url = request.url.as_str();
             if request.method == Method::Get && url == script_base {
@@ -1363,12 +1755,19 @@ mod tests {
             if request.method == Method::Post && url == script_subdomain {
                 let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
                 assert_eq!(body, json!({"enabled": false, "previews_enabled": false}));
+                subdomain_disabled = true;
                 return (200, json!({"success": true, "result": {"enabled": false}}));
             }
             if request.method == Method::Get && url == script_subdomain {
+                if subdomain_disabled {
+                    return (
+                        200,
+                        json!({"success": true, "result": {"enabled": false, "previews_enabled": false}}),
+                    );
+                }
                 return (
                     200,
-                    json!({"success": true, "result": {"enabled": false, "previews_enabled": false}}),
+                    json!({"success": true, "result": {"enabled": true, "previews_enabled": true}}),
                 );
             }
             if request.method == Method::Post && url == session_url {
@@ -1392,16 +1791,25 @@ mod tests {
             }
             if request.method == Method::Post && url == deployments_url {
                 deployed += 1;
-                return (
-                    200,
-                    json!({"success": true, "result": {"id": format!("d{deployed}"), "strategy": "percentage"}}),
-                );
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let deployment = json!({
+                    "id": format!("d{deployed}"),
+                    "created_on": "2026-12-17T00:00:00Z",
+                    "strategy": "percentage",
+                    "versions": normalize_versions(&body["versions"]),
+                });
+                latest_deployment = Some(deployment.clone());
+                return (200, json!({"success": true, "result": deployment}));
             }
             if request.method == Method::Get && url.starts_with(&versions_prefix) {
                 return (200, json!({"success": true, "result": annotation_result}));
             }
             if request.method == Method::Get && url == deployments_url {
-                return (200, deployments_result.clone());
+                let deployments: Vec<Value> = latest_deployment.iter().cloned().collect();
+                return (
+                    200,
+                    json!({"success": true, "result": {"deployments": deployments}}),
+                );
             }
             if request.method == Method::Delete && url == delete_url {
                 return (200, json!({"success": true, "result": {"id": script_name}}));
@@ -1419,21 +1827,6 @@ mod tests {
                     "workers/message": format!("probe {NAME}"),
                 }
             }
-        })
-    }
-
-    fn standard_deployments_result() -> Value {
-        json!({
-            "success": true,
-            "result": {"deployments": [{
-                "id": "d2",
-                "created_on": "2026-12-17T00:00:00Z",
-                "strategy": "percentage",
-                "versions": [
-                    {"version_id": "v1", "percentage": 100},
-                    {"version_id": "v2", "percentage": 0}
-                ]
-            }]}
         })
     }
 
@@ -1485,15 +1878,62 @@ mod tests {
     }
 
     #[test]
+    fn same_representation_compares_id_created_on_and_versions_as_a_set() {
+        let post = json!({
+            "id": "d2",
+            "created_on": "2026-12-17T00:00:00Z",
+            "versions": [
+                {"version_id": "v1", "percentage": 100},
+                {"version_id": "v2", "percentage": 0}
+            ]
+        });
+        let reordered = json!({
+            "id": "d2",
+            "created_on": "2026-12-17T00:00:00Z",
+            "versions": [
+                {"version_id": "v2", "percentage": 0.0},
+                {"version_id": "v1", "percentage": 100.0}
+            ]
+        });
+        assert!(same_representation(&post, &reordered));
+        let different_created_on = json!({
+            "id": "d2",
+            "created_on": "2026-12-17T00:00:00.123Z",
+            "versions": post["versions"]
+        });
+        assert!(!same_representation(&post, &different_created_on));
+        let different_id = json!({
+            "id": "d3",
+            "created_on": "2026-12-17T00:00:00Z",
+            "versions": post["versions"]
+        });
+        assert!(!same_representation(&post, &different_id));
+        let different_versions = json!({
+            "id": "d2",
+            "created_on": "2026-12-17T00:00:00Z",
+            "versions": [
+                {"version_id": "v1", "percentage": 100},
+                {"version_id": "v2", "percentage": 0.01}
+            ]
+        });
+        assert!(!same_representation(&post, &different_versions));
+    }
+
+    #[test]
     fn happy_sequence_requests_in_order_names_only_probe_worker_and_records_all_facts() {
-        let http = FakeHttp::new(happy_responder(
-            NAME,
-            standard_annotation_result(),
-            standard_deployments_result(),
-        ));
+        let http = FakeHttp::new(happy_responder(NAME, standard_annotation_result()));
         let token = Secret::new(TOKEN);
         let interrupted = AtomicBool::new(false);
-        let report = probe(http.as_ref(), &token, ACCOUNT, NAME, &interrupted);
+        let mut waits = Vec::new();
+        let report = probe_with_wait(
+            http.as_ref(),
+            &token,
+            ACCOUNT,
+            NAME,
+            &interrupted,
+            &mut |delay| waits.push(delay),
+        );
+        assert!(waits.is_empty());
         assert_eq!(report.exit_code(), 0);
         assert!(report.deleted);
         assert!(!report.delete_failed);
@@ -1504,26 +1944,35 @@ mod tests {
         let asset_upload = format!("{BASE}/accounts/{ACCOUNT}/workers/assets/upload?base64=true");
         let versions_url = format!("{script_base}/versions?bindings_inherit=strict");
         let deployments_url = format!("{script_base}/deployments");
+        let subdomain_url = format!("{script_base}/subdomain");
         let expected = vec![
             (Method::Get, script_base.clone()),
             (Method::Put, script_base.clone()),
-            (Method::Post, format!("{script_base}/subdomain")),
-            (Method::Get, format!("{script_base}/subdomain")),
+            (Method::Get, subdomain_url.clone()),
+            (Method::Post, subdomain_url.clone()),
+            (Method::Get, subdomain_url.clone()),
             (Method::Post, versions_url.clone()),
             (Method::Post, session_url.clone()),
             (Method::Post, asset_upload.clone()),
             (Method::Post, versions_url.clone()),
             (Method::Post, deployments_url.clone()),
+            (Method::Get, deployments_url.clone()),
             (Method::Post, deployments_url.clone()),
+            (Method::Get, deployments_url.clone()),
             (Method::Get, format!("{script_base}/versions/v2")),
             (Method::Get, deployments_url.clone()),
-            (Method::Delete, format!("{script_base}?force=true")),
+            (Method::Delete, script_base.clone()),
             (Method::Get, script_base.clone()),
         ];
         assert_eq!(requests.len(), expected.len());
         for (request, (method, url)) in requests.iter().zip(expected.iter()) {
             assert_eq!(request.method, *method, "{}", request.url);
             assert_eq!(&request.url, url);
+            assert!(
+                !request.url.contains("force=true"),
+                "DELETE must not use force=true: {}",
+                request.url
+            );
             let allowed = request.url.contains(&format!("/workers/scripts/{NAME}"))
                 || request.url == asset_upload;
             assert!(allowed, "unexpected URL {}", request.url);
@@ -1544,6 +1993,10 @@ mod tests {
 
         assert_eq!(
             report.facts.workers_dev_after_create,
+            json!({"enabled": true, "previews_enabled": true})
+        );
+        assert_eq!(
+            report.facts.workers_dev_after_disable,
             json!({"enabled": false, "previews_enabled": false})
         );
         assert_eq!(report.facts.zero_percent["accepted"], true);
@@ -1562,6 +2015,21 @@ mod tests {
             ]
         );
         assert_eq!(report.facts.percentages, "integer");
+        for name in ["deploy_v1", "stage_zero"] {
+            let pair = &report.facts.deployments_representations[name];
+            assert_eq!(pair["same_representation"], true, "{name}: {pair}");
+            assert!(pair["post"].is_object(), "{name}: {pair}");
+            assert!(pair["get"].is_object(), "{name}: {pair}");
+            assert_eq!(pair["post"]["id"], pair["get"]["id"], "{name}");
+        }
+        assert_eq!(
+            report.facts.missing_script_error_codes["preflight"],
+            json!(10007)
+        );
+        assert_eq!(
+            report.facts.missing_script_error_codes["delete_verify"],
+            json!(10007)
+        );
 
         let json_line = serde_json::to_string(&report).unwrap();
         let parsed: Value = serde_json::from_str(&json_line).unwrap();
@@ -1573,6 +2041,9 @@ mod tests {
         assert!(parsed["facts"]["version_commit_found"].is_boolean());
         assert!(parsed["facts"]["assets_session"].is_object());
         assert!(parsed["facts"]["workers_dev_after_create"].is_object());
+        assert!(parsed["facts"]["workers_dev_after_disable"].is_object());
+        assert!(parsed["facts"]["deployments_representations"].is_object());
+        assert!(parsed["facts"]["missing_script_error_codes"].is_object());
         assert_eq!(parsed["facts"]["percentages"], "integer");
         assert!(parsed["steps"].is_array());
         assert_eq!(parsed["deleted"], true);
@@ -1584,29 +2055,18 @@ mod tests {
             text.push('\n');
             text.push_str(&line);
         }
+        text.push_str(&report.delete_failure_message());
         assert!(!text.contains(TOKEN), "token appeared in output");
     }
 
     #[test]
-    fn zero_percent_refused_falls_back_to_fraction_and_still_deletes_with_exit_zero() {
+    fn zero_percent_refused_is_recorded_and_probe_continues_without_staging() {
         let script_base = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
         let deployments_url = format!("{script_base}/deployments");
         let deployments_url_in = deployments_url.clone();
-        let mut base = happy_responder(
-            NAME,
-            standard_annotation_result(),
-            standard_deployments_result(),
-        );
-        let mut version_count = 0usize;
-        let mut script_gets = 0usize;
+        let mut base = happy_responder(NAME, standard_annotation_result());
         let http = FakeHttp::new(move |request| {
             let url = request.url.as_str();
-            if request.method == Method::Get && url == script_base {
-                script_gets += 1;
-                if script_gets == 1 {
-                    return not_found();
-                }
-            }
             if request.method == Method::Post && url == deployments_url_in {
                 let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
                 let versions = body["versions"].as_array().unwrap();
@@ -1622,72 +2082,84 @@ mod tests {
                         }),
                     );
                 }
-                return (
-                    200,
-                    json!({"success": true, "result": {"id": "dep", "strategy": "percentage"}}),
-                );
-            }
-            if request.method == Method::Post
-                && url == format!("{script_base}/versions?bindings_inherit=strict")
-            {
-                version_count += 1;
-                return (
-                    200,
-                    json!({"success": true, "result": {"id": format!("v{version_count}")}}),
-                );
-            }
-            if request.method == Method::Post && url.ends_with("/assets-upload-session") {
-                let hashes = manifest_hashes(request);
-                return (
-                    200,
-                    json!({"success": true, "result": {"jwt": "session-jwt", "buckets": [hashes]}}),
-                );
-            }
-            if request.method == Method::Post && url.contains("/workers/assets/upload") {
-                return (
-                    200,
-                    json!({"success": true, "result": {"jwt": "completion-jwt"}}),
-                );
-            }
-            if request.method == Method::Delete && url == format!("{script_base}?force=true") {
-                return (200, json!({"success": true, "result": {"id": NAME}}));
+                return base(request);
             }
             base(request)
         });
         let token = Secret::new(TOKEN);
         let interrupted = AtomicBool::new(false);
-        let report = probe(http.as_ref(), &token, ACCOUNT, NAME, &interrupted);
+        let mut waits = Vec::new();
+        let report = probe_with_wait(
+            http.as_ref(),
+            &token,
+            ACCOUNT,
+            NAME,
+            &interrupted,
+            &mut |delay| waits.push(delay),
+        );
+        assert!(waits.is_empty());
         assert_eq!(report.exit_code(), 0);
         assert!(report.deleted);
         assert_eq!(report.facts.zero_percent["accepted"], false);
         assert_eq!(report.facts.zero_percent["error"]["code"], 10042);
+        assert!(report.facts.zero_percent.get("fallback").is_none());
         let error_text = report.facts.zero_percent["error"]["message"]
             .as_str()
             .unwrap();
         assert!(error_text.contains("[redacted]"), "{error_text}");
         assert!(!error_text.contains(TOKEN), "{error_text}");
-        assert_eq!(report.facts.zero_percent["fallback"]["accepted"], true);
         assert_eq!(
-            report.facts.zero_percent["fallback"]["requested"][1]["percentage"],
-            json!(0.01)
+            report.facts.deployments_representations["stage_zero"]["same_representation"],
+            false
         );
+        assert_eq!(
+            report.facts.deployments_representations["stage_zero"]["post"]["errors"][0]["code"],
+            10042
+        );
+        let stage_zero_step = report
+            .steps
+            .iter()
+            .find(|step| step.step == "stage_zero")
+            .unwrap();
+        assert!(!stage_zero_step.ok);
+        assert!(
+            stage_zero_step
+                .detail
+                .contains("continuing without staging"),
+            "{}",
+            stage_zero_step.detail
+        );
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| step.step == "annotations" && step.ok));
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| step.step == "deployments_shape" && step.ok));
 
         let requests = http.requests();
         let deploy_posts: Vec<&Request> = requests
             .iter()
             .filter(|request| request.method == Method::Post && request.url == deployments_url)
             .collect();
-        assert_eq!(deploy_posts.len(), 3, "deploy_v1, zero stage, fallback");
-        let fallback_body: Value =
-            serde_json::from_slice(deploy_posts[2].body.as_deref().unwrap()).unwrap();
-        assert_eq!(fallback_body["versions"][0]["percentage"], json!(99.99));
-        assert_eq!(fallback_body["versions"][1]["percentage"], json!(0.01));
+        assert_eq!(deploy_posts.len(), 2, "deploy_v1 and zero stage only");
+        for request in deploy_posts {
+            let body = serde_json::from_slice::<Value>(request.body.as_deref().unwrap()).unwrap();
+            let versions = body["versions"].as_array().unwrap();
+            assert!(
+                versions.iter().all(|version| {
+                    let percentage = version["percentage"].as_f64().unwrap();
+                    percentage != 99.99 && percentage != 0.01
+                }),
+                "probe must not stage at 99.99/0.01: {body}"
+            );
+        }
+        assert!(!requests
+            .iter()
+            .any(|request| request.url.contains("force=true")));
+        assert_eq!(requests[requests.len() - 2].method, Method::Delete);
         assert_eq!(requests.last().unwrap().method, Method::Get);
-        assert_eq!(
-            requests[requests.len() - 2].method,
-            Method::Delete,
-            "delete is second to last, then verify GET"
-        );
 
         let mut text = serde_json::to_string(&report).unwrap();
         for line in report.human_lines() {
@@ -1699,11 +2171,7 @@ mod tests {
     #[test]
     fn upload_failure_still_deletes_and_exits_two() {
         let script_base = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
-        let mut base = happy_responder(
-            NAME,
-            standard_annotation_result(),
-            standard_deployments_result(),
-        );
+        let mut base = happy_responder(NAME, standard_annotation_result());
         let http = FakeHttp::new(move |request| {
             let url = request.url.as_str();
             if request.method == Method::Post && url.ends_with("/assets-upload-session") {
@@ -1712,14 +2180,23 @@ mod tests {
                     json!({"success": false, "errors": [{"code": 10099, "message": "session failed"}]}),
                 );
             }
-            if request.method == Method::Delete && url == format!("{script_base}?force=true") {
+            if request.method == Method::Delete && url == script_base {
                 return (200, json!({"success": true, "result": {"id": NAME}}));
             }
             base(request)
         });
         let token = Secret::new(TOKEN);
         let interrupted = AtomicBool::new(false);
-        let report = probe(http.as_ref(), &token, ACCOUNT, NAME, &interrupted);
+        let mut waits = Vec::new();
+        let report = probe_with_wait(
+            http.as_ref(),
+            &token,
+            ACCOUNT,
+            NAME,
+            &interrupted,
+            &mut |delay| waits.push(delay),
+        );
+        assert!(waits.is_empty());
         assert_eq!(report.exit_code(), 2);
         assert!(report.deleted);
         assert!(report
@@ -1736,18 +2213,16 @@ mod tests {
             .unwrap()
             .url
             .ends_with(&format!("/workers/scripts/{NAME}")));
+        assert!(!requests
+            .iter()
+            .any(|request| request.url.contains("force=true")));
     }
 
     #[test]
     fn delete_failure_exits_three_and_names_the_worker_loudly() {
         let script_base = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
-        let mut base = happy_responder(
-            NAME,
-            standard_annotation_result(),
-            standard_deployments_result(),
-        );
+        let mut base = happy_responder(NAME, standard_annotation_result());
         let mut script_gets = 0usize;
-        let delete_url = format!("{script_base}?force=true");
         let http = FakeHttp::new(move |request| {
             let url = request.url.as_str();
             if request.method == Method::Get && url == script_base {
@@ -1756,7 +2231,7 @@ mod tests {
                     return (200, json!({"success": true, "result": {"id": NAME}}));
                 }
             }
-            if request.method == Method::Delete && url == delete_url {
+            if request.method == Method::Delete && url == script_base {
                 return (
                     500,
                     json!({"success": false, "errors": [{"code": 10000, "message": "delete failed"}]}),
@@ -1766,10 +2241,32 @@ mod tests {
         });
         let token = Secret::new(TOKEN);
         let interrupted = AtomicBool::new(false);
-        let report = probe(http.as_ref(), &token, ACCOUNT, NAME, &interrupted);
+        let mut waits = Vec::new();
+        let report = probe_with_wait(
+            http.as_ref(),
+            &token,
+            ACCOUNT,
+            NAME,
+            &interrupted,
+            &mut |delay| waits.push(delay),
+        );
         assert_eq!(report.exit_code(), 3);
         assert!(!report.deleted);
         assert!(report.delete_failed);
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+                Duration::from_secs(6),
+            ]
+        );
+        let requests = http.requests();
+        let deletes = requests
+            .iter()
+            .filter(|request| request.method == Method::Delete)
+            .count();
+        assert_eq!(deletes, 4, "initial DELETE plus three retries");
         let delete_step = report.steps.last().unwrap();
         assert_eq!(delete_step.step, "delete");
         assert!(!delete_step.ok);
@@ -1777,6 +2274,7 @@ mod tests {
         assert!(loud.contains(NAME), "{loud}");
         assert!(loud.contains("NOT deleted"), "{loud}");
         assert!(loud.contains("delete it by hand"), "{loud}");
+        assert!(!loud.contains("force=true"), "{loud}");
         assert!(!loud.contains(TOKEN));
     }
 
@@ -1808,23 +2306,16 @@ mod tests {
 
     #[test]
     fn interrupt_after_create_stops_facts_but_still_deletes() {
-        use std::sync::atomic::AtomicBool as AtomicBoolAlias;
         let script_base = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
-        let mut base = happy_responder(
-            NAME,
-            standard_annotation_result(),
-            standard_deployments_result(),
-        );
-        let interrupt_flag = Arc::new(AtomicBoolAlias::new(false));
+        let mut base = happy_responder(NAME, standard_annotation_result());
+        let interrupt_flag = Arc::new(AtomicBool::new(false));
         let flag = interrupt_flag.clone();
         let http = FakeHttp::new(move |request| {
             if request.method == Method::Put {
                 flag.store(true, Ordering::SeqCst);
                 return (200, json!({"success": true, "result": {"id": NAME}}));
             }
-            if request.method == Method::Delete
-                && request.url == format!("{script_base}?force=true")
-            {
+            if request.method == Method::Delete && request.url == script_base {
                 return (200, json!({"success": true, "result": {"id": NAME}}));
             }
             base(request)
@@ -1840,14 +2331,18 @@ mod tests {
         let requests = http.requests();
         assert_eq!(requests[requests.len() - 2].method, Method::Delete);
         assert_eq!(requests.last().unwrap().method, Method::Get);
-        assert!(!http
-            .requests()
+        assert!(!requests
+            .iter()
+            .any(|request| request.url.contains("force=true")));
+        assert!(!requests
             .iter()
             .any(|request| request.url.ends_with("/deployments")));
     }
 
     #[test]
     fn fractional_deployment_shape_is_reported_as_fraction() {
+        let script_base = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
+        let deployments_url = format!("{script_base}/deployments");
         let deployments = json!({
             "success": true,
             "result": {"deployments": [{
@@ -1860,11 +2355,14 @@ mod tests {
                 ]
             }]}
         });
-        let http = FakeHttp::new(happy_responder(
-            NAME,
-            standard_annotation_result(),
-            deployments,
-        ));
+        let mut base = happy_responder(NAME, standard_annotation_result());
+        let deployments_in = deployments_url.clone();
+        let http = FakeHttp::new(move |request| {
+            if request.method == Method::Get && request.url == deployments_in {
+                return (200, deployments.clone());
+            }
+            base(request)
+        });
         let token = Secret::new(TOKEN);
         let interrupted = AtomicBool::new(false);
         let report = probe(http.as_ref(), &token, ACCOUNT, NAME, &interrupted);
@@ -1882,5 +2380,631 @@ mod tests {
         assert_eq!(report.exit_code(), 2);
         assert!(!report.deleted);
         assert!(http.requests().is_empty());
+    }
+
+    // ---- Ported reviewer fake and scenarios ------------------------------------------------
+
+    /// The happy sequence, by index (17 requests after the extra GETs and plain DELETE).
+    const STEPS: [&str; 17] = [
+        "GET script (preflight)",
+        "PUT script (create)",
+        "GET subdomain (before disable)",
+        "POST subdomain (disable)",
+        "GET subdomain (after disable)",
+        "POST versions (v1)",
+        "POST assets-upload-session",
+        "POST assets upload (bucket)",
+        "POST versions (v2)",
+        "POST deployments (v1 100)",
+        "GET deployments (after v1)",
+        "POST deployments (v1 100, v2 0)",
+        "GET deployments (after zero stage)",
+        "GET versions/v2",
+        "GET deployments (shape)",
+        "DELETE script",
+        "GET script (verify)",
+    ];
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fail {
+        /// The request never reached Cloudflare (connect refused).
+        Transport,
+        /// Cloudflare applied the request, but the answer was lost (timeout).
+        AppliedThenTimeout,
+        /// HTTP 500 with a Cloudflare error envelope.
+        Http500,
+        /// HTTP 502 with an HTML body.
+        NotJson,
+        /// The code handling this request panics.
+        Panic,
+    }
+
+    #[derive(Default)]
+    struct State {
+        calls: usize,
+        exists: bool,
+        created_by_someone_else: bool,
+        versions: usize,
+        deployed: usize,
+        subdomain_disabled: bool,
+        latest_deployment: Option<Value>,
+        log: Vec<(Method, String, Option<Vec<u8>>)>,
+    }
+
+    struct FakeCf {
+        state: Mutex<State>,
+        fail_at: Option<(usize, Fail)>,
+        interrupt_at: Option<usize>,
+        flag: Arc<AtomicBool>,
+        /// Someone else creates the same name between the probe's preflight GET and its PUT.
+        foreign_create_before_put: bool,
+        /// DELETE answers 404 without deleting the Worker that still exists.
+        delete_returns_404_while_exists: bool,
+        /// Every DELETE fails transport-level.
+        always_fail_delete: bool,
+        /// Every GET script after a DELETE attempt fails transport-level.
+        always_fail_verify_get: bool,
+    }
+
+    fn err(code: i64, message: &str) -> (u16, String) {
+        (
+            if code == 10007 { 404 } else { 400 },
+            json!({"success": false, "errors": [{"code": code, "message": message}]}).to_string(),
+        )
+    }
+
+    fn ok(result: Value) -> (u16, String) {
+        (200, json!({"success": true, "result": result}).to_string())
+    }
+
+    impl FakeCf {
+        fn new(fail_at: Option<(usize, Fail)>, interrupt_at: Option<usize>) -> Self {
+            Self {
+                state: Mutex::new(State::default()),
+                fail_at,
+                interrupt_at,
+                flag: Arc::new(AtomicBool::new(false)),
+                foreign_create_before_put: false,
+                delete_returns_404_while_exists: false,
+                always_fail_delete: false,
+                always_fail_verify_get: false,
+            }
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(|error| error.into_inner())
+        }
+
+        /// Cloudflare's behaviour for one request, applied to the world.
+        fn apply(&self, request: &Request) -> (u16, String) {
+            let script = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
+            let url = request.url.as_str();
+            let mut s = self.lock();
+            match (request.method, url) {
+                (Method::Get, u) if u == script => {
+                    if s.exists {
+                        // The real endpoint answers the script content, not JSON.
+                        (200, "export default { fetch() {} }".to_owned())
+                    } else {
+                        err(10007, "This Worker does not exist on your account.")
+                    }
+                }
+                (Method::Put, u) if u == script => {
+                    s.exists = true;
+                    ok(json!({"id": NAME}))
+                }
+                (Method::Delete, u) if u == script => {
+                    if s.exists {
+                        if self.delete_returns_404_while_exists {
+                            err(10007, "This Worker does not exist on your account.")
+                        } else {
+                            s.exists = false;
+                            ok(Value::Null)
+                        }
+                    } else {
+                        err(10007, "This Worker does not exist on your account.")
+                    }
+                }
+                (_, u) if !s.exists && u.starts_with(&script) => {
+                    err(10007, "This Worker does not exist on your account.")
+                }
+                (Method::Get, u) if u == format!("{script}/subdomain") => {
+                    if s.subdomain_disabled {
+                        ok(json!({"enabled": false, "previews_enabled": false}))
+                    } else {
+                        ok(json!({"enabled": true, "previews_enabled": true}))
+                    }
+                }
+                (Method::Post, u) if u == format!("{script}/subdomain") => {
+                    let body: Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                    assert_eq!(body, json!({"enabled": false, "previews_enabled": false}));
+                    s.subdomain_disabled = true;
+                    ok(json!({"enabled": false, "previews_enabled": false}))
+                }
+                (Method::Post, u) if u == format!("{script}/versions?bindings_inherit=strict") => {
+                    s.versions += 1;
+                    ok(json!({"id": format!("v{}", s.versions)}))
+                }
+                (Method::Post, u) if u == format!("{script}/assets-upload-session") => {
+                    let body: Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                    let hashes: Vec<Value> = body["manifest"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .map(|value| value["hash"].clone())
+                        .collect();
+                    ok(json!({"jwt": "session-jwt", "buckets": [hashes]}))
+                }
+                (Method::Post, u)
+                    if u == format!(
+                        "{BASE}/accounts/{ACCOUNT}/workers/assets/upload?base64=true"
+                    ) =>
+                {
+                    (
+                        201,
+                        json!({"success": true, "result": {"jwt": "completion-jwt"}}).to_string(),
+                    )
+                }
+                (Method::Post, u) if u == format!("{script}/deployments") => {
+                    let body: Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                    s.deployed += 1;
+                    let deployment = json!({
+                        "id": format!("dep{}", s.deployed),
+                        "created_on": "2026-12-17T00:00:00Z",
+                        "strategy": "percentage",
+                        "versions": normalize_versions(&body["versions"]),
+                    });
+                    s.latest_deployment = Some(deployment.clone());
+                    ok(deployment)
+                }
+                (Method::Get, u) if u == format!("{script}/deployments") => {
+                    let deployments: Vec<Value> = s.latest_deployment.iter().cloned().collect();
+                    ok(json!({"deployments": deployments}))
+                }
+                (Method::Get, u) if u.starts_with(&format!("{script}/versions/")) => ok(json!({
+                    "id": "v2",
+                    "metadata": {"annotations": {"workers/tag": "probe", "workers/message": format!("probe {NAME}")}}
+                })),
+                _ => (
+                    404,
+                    json!({"success": false, "errors": [{"code": 7003, "message": "No route"}]})
+                        .to_string(),
+                ),
+            }
+        }
+    }
+
+    impl Http for FakeCf {
+        fn send(&self, request: &Request) -> cidf::Result<Response> {
+            let index = {
+                let mut s = self.lock();
+                s.log
+                    .push((request.method, request.url.clone(), request.body.clone()));
+                let index = s.calls;
+                s.calls += 1;
+                index
+            };
+            if self.interrupt_at == Some(index) {
+                self.flag.store(true, Ordering::SeqCst);
+            }
+            if self.foreign_create_before_put && request.method == Method::Put {
+                let mut s = self.lock();
+                s.exists = true;
+                s.created_by_someone_else = true;
+            }
+            let script_url = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
+            let transport_error = || cidf::Error::Transport {
+                kind: TransportKind::Connect,
+                detail: "connection refused".into(),
+            };
+            if self.always_fail_delete && request.method == Method::Delete {
+                return Err(transport_error());
+            }
+            if self.always_fail_verify_get
+                && request.method == Method::Get
+                && request.url == script_url
+                && self
+                    .lock()
+                    .log
+                    .iter()
+                    .any(|(method, _, _)| *method == Method::Delete)
+            {
+                return Err(transport_error());
+            }
+            let respond = |(status, body): (u16, String)| Response {
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: body.into_bytes(),
+                url: request.url.clone(),
+            };
+            match self.fail_at {
+                Some((at, mode)) if at == index => match mode {
+                    Fail::Transport => Err(transport_error()),
+                    Fail::AppliedThenTimeout => {
+                        let _ = self.apply(request);
+                        Err(cidf::Error::Transport {
+                            kind: TransportKind::Timeout,
+                            detail: "timed out".into(),
+                        })
+                    }
+                    Fail::Http500 => Ok(respond((
+                        500,
+                        json!({"success": false, "errors": [{"code": 10013, "message": "internal"}]})
+                            .to_string(),
+                    ))),
+                    Fail::NotJson => Ok(respond((502, "<html>bad gateway</html>".into()))),
+                    Fail::Panic => panic!("review: simulated panic at request {index}"),
+                },
+                _ => Ok(respond(self.apply(request))),
+            }
+        }
+    }
+
+    struct ReviewOutcome {
+        exists_at_end: bool,
+        exit: u8,
+        delete_failed: bool,
+        deleted: bool,
+        calls: usize,
+        output: String,
+        log: Vec<(Method, String, Option<Vec<u8>>)>,
+        waits: Vec<Duration>,
+    }
+
+    fn run_review(fake: &FakeCf) -> ReviewOutcome {
+        let token = Secret::new(TOKEN);
+        let mut waits = Vec::new();
+        let report = probe_with_wait(fake, &token, ACCOUNT, NAME, &fake.flag, &mut |delay| {
+            waits.push(delay)
+        });
+        let s = fake.lock();
+        let mut output = serde_json::to_string(&report).unwrap();
+        output.push('\n');
+        output.push_str(&report.human_lines().join("\n"));
+        output.push('\n');
+        output.push_str(&report.delete_failure_message());
+        ReviewOutcome {
+            exists_at_end: s.exists,
+            exit: report.exit_code(),
+            delete_failed: report.delete_failed,
+            deleted: report.deleted,
+            calls: s.calls,
+            output,
+            log: s.log.clone(),
+            waits,
+        }
+    }
+
+    fn assert_never_touches_anything_else(outcome: &ReviewOutcome, label: &str) {
+        let script = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
+        let upload = format!("{BASE}/accounts/{ACCOUNT}/workers/assets/upload?base64=true");
+        for (method, url, body) in &outcome.log {
+            let allowed = url == &script
+                || url.starts_with(&format!("{script}/"))
+                || url.starts_with(&format!("{script}?"))
+                || url == &upload;
+            assert!(
+                allowed,
+                "{label}: request outside the scratch Worker: {method:?} {url}"
+            );
+            assert!(
+                !url.contains("force=true"),
+                "{label}: force delete used: {url}"
+            );
+            assert!(
+                !url.contains("/routes") && !url.contains("/domains"),
+                "{label}: {url}"
+            );
+            if url.ends_with("/subdomain") && *method == Method::Post {
+                let value: Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    value,
+                    json!({"enabled": false, "previews_enabled": false}),
+                    "{label}"
+                );
+            }
+        }
+        assert!(!outcome.output.contains(TOKEN), "{label}: token in output");
+    }
+
+    /// The dangerous direction: the Worker is left behind and the report does not say so. The other
+    /// direction (the report says "not deleted" although it is gone) is a false alarm and is returned.
+    fn assert_invariant(outcome: &ReviewOutcome, label: &str) -> bool {
+        assert!(
+            !outcome.exists_at_end || outcome.delete_failed,
+            "{label}: Worker left behind silently (exit {}, deleted {}, calls {})",
+            outcome.exit,
+            outcome.deleted,
+            outcome.calls
+        );
+        if outcome.exists_at_end {
+            assert_eq!(outcome.exit, 3, "{label}: leftover must exit 3 loud");
+        }
+        assert_never_touches_anything_else(outcome, label);
+        !outcome.exists_at_end && outcome.delete_failed
+    }
+
+    /// Run the probe, catching a panic that escapes it.
+    fn run_catching(fake: &FakeCf) -> Result<ReviewOutcome, String> {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_review(fake)));
+        result.map_err(|_| {
+            let s = fake.lock();
+            format!(
+                "PANIC ESCAPED probe(): no report, no JSON line, no loud message; Worker exists at end: {}",
+                s.exists
+            )
+        })
+    }
+
+    #[test]
+    fn reviewer_happy_path_deletes() {
+        let fake = FakeCf::new(None, None);
+        let outcome = run_review(&fake);
+        assert_eq!(outcome.calls, STEPS.len(), "happy sequence length");
+        assert!(!outcome.exists_at_end);
+        assert_eq!(outcome.exit, 0);
+        assert!(outcome.waits.is_empty());
+        assert_invariant(&outcome, "happy");
+    }
+
+    #[test]
+    fn reviewer_every_failure_at_every_step_leaves_nothing_or_says_so() {
+        let mut table = Vec::new();
+        for (index, step) in STEPS.iter().enumerate() {
+            for mode in [
+                Fail::Transport,
+                Fail::AppliedThenTimeout,
+                Fail::Http500,
+                Fail::NotJson,
+                Fail::Panic,
+            ] {
+                let fake = FakeCf::new(Some((index, mode)), None);
+                let label = format!("fail {mode:?} at #{index} {step}");
+                match run_catching(&fake) {
+                    Ok(outcome) => {
+                        let false_alarm = assert_invariant(&outcome, &label);
+                        table.push(format!(
+                            "{label}: exit {} exists_at_end {} delete_failed {}{}",
+                            outcome.exit,
+                            outcome.exists_at_end,
+                            outcome.delete_failed,
+                            if false_alarm { "  (false alarm)" } else { "" }
+                        ));
+                    }
+                    Err(message) => table.push(format!("{label}: {message}")),
+                }
+            }
+        }
+        eprintln!("{}", table.join("\n"));
+    }
+
+    #[test]
+    fn reviewer_interrupt_at_every_step_leaves_nothing() {
+        let mut table = Vec::new();
+        for (index, step) in STEPS.iter().enumerate() {
+            let fake = FakeCf::new(None, Some(index));
+            let outcome = run_review(&fake);
+            let label = format!("interrupt at #{index} {step}");
+            assert_invariant(&outcome, &label);
+            assert!(
+                !outcome.exists_at_end,
+                "{label}: an interrupt must never leave the Worker"
+            );
+            table.push(format!(
+                "{label}: exit {} calls {} exists_at_end {}",
+                outcome.exit, outcome.calls, outcome.exists_at_end
+            ));
+        }
+        eprintln!("{}", table.join("\n"));
+    }
+
+    #[test]
+    fn reviewer_interrupt_combined_with_failure_at_every_step() {
+        for (index, step) in STEPS.iter().enumerate() {
+            for mode in [Fail::Transport, Fail::AppliedThenTimeout, Fail::Http500] {
+                let fake = FakeCf::new(Some((index, mode)), Some(index));
+                let outcome = run_review(&fake);
+                let label = format!("interrupt+{mode:?} at #{index} {step}");
+                if assert_invariant(&outcome, &label) {
+                    eprintln!("{label}: false alarm (gone, but reported as not deleted)");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interrupt_inside_upload_v2_stops_between_requests() {
+        for (index, label) in [
+            (6usize, "session"),
+            (7usize, "bucket upload"),
+            (8usize, "version upload"),
+        ] {
+            let fake = FakeCf::new(None, Some(index));
+            let outcome = run_review(&fake);
+            let step_label = format!("interrupt at upload_v2 {label} (#{index})");
+            assert_invariant(&outcome, &step_label);
+            assert!(!outcome.exists_at_end, "{step_label}");
+            let version_posts = outcome
+                .log
+                .iter()
+                .filter(|(method, url, _)| {
+                    *method == Method::Post && url.ends_with("/versions?bindings_inherit=strict")
+                })
+                .count();
+            let bucket_posts = outcome
+                .log
+                .iter()
+                .filter(|(method, url, _)| {
+                    *method == Method::Post && url.contains("/workers/assets/upload")
+                })
+                .count();
+            match label {
+                "session" => {
+                    assert_eq!(version_posts, 1, "v2 version request must not be sent");
+                    assert_eq!(bucket_posts, 0, "bucket upload must not be sent");
+                }
+                "bucket upload" => {
+                    assert_eq!(version_posts, 1, "v2 version request must not be sent");
+                    assert_eq!(bucket_posts, 1);
+                }
+                "version upload" => {
+                    assert_eq!(version_posts, 2);
+                    assert!(
+                        !outcome
+                            .log
+                            .iter()
+                            .any(|(method, url, _)| *method == Method::Post
+                                && url.ends_with("/deployments")),
+                        "deploy must not follow an interrupt during upload_v2"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn delete_is_retried_after_a_transient_failure() {
+        let fake = FakeCf::new(Some((15, Fail::Transport)), None);
+        let outcome = run_review(&fake);
+        assert!(!outcome.exists_at_end);
+        assert_eq!(outcome.exit, 0);
+        let deletes = outcome
+            .log
+            .iter()
+            .filter(|(method, _, _)| *method == Method::Delete)
+            .count();
+        assert_eq!(deletes, 2, "one failed DELETE, one successful retry");
+        assert_eq!(outcome.waits, vec![Duration::from_secs(1)]);
+        assert_invariant(&outcome, "delete transient");
+    }
+
+    #[test]
+    fn delete_retries_three_times_then_reports_loudly() {
+        let mut fake = FakeCf::new(None, None);
+        fake.always_fail_delete = true;
+        let outcome = run_review(&fake);
+        assert!(outcome.exists_at_end);
+        assert_eq!(outcome.exit, 3);
+        assert!(outcome.delete_failed);
+        let deletes = outcome
+            .log
+            .iter()
+            .filter(|(method, _, _)| *method == Method::Delete)
+            .count();
+        assert_eq!(deletes, 4, "initial DELETE plus three retries");
+        assert_eq!(
+            outcome.waits,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+                Duration::from_secs(6),
+            ]
+        );
+        assert!(outcome.output.contains("NOT deleted"));
+        assert!(outcome.output.contains("delete it by hand"));
+        assert!(!outcome.output.contains("force=true"));
+        assert_invariant(&outcome, "delete always fails");
+    }
+
+    #[test]
+    fn verify_get_failure_is_retried_and_not_a_false_alarm() {
+        let fake = FakeCf::new(Some((16, Fail::Transport)), None);
+        let outcome = run_review(&fake);
+        assert!(!outcome.exists_at_end);
+        assert_eq!(outcome.exit, 0);
+        assert!(outcome.deleted);
+        assert!(!outcome.delete_failed);
+        assert_eq!(outcome.waits, vec![Duration::from_secs(1)]);
+        assert_invariant(&outcome, "verify get transient");
+    }
+
+    #[test]
+    fn verify_get_failure_after_all_retries_is_loud() {
+        let mut fake = FakeCf::new(None, None);
+        fake.always_fail_verify_get = true;
+        let outcome = run_review(&fake);
+        assert!(!outcome.exists_at_end);
+        assert_eq!(outcome.exit, 3);
+        assert!(outcome.delete_failed);
+        assert_eq!(
+            outcome.waits,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+                Duration::from_secs(6),
+            ]
+        );
+        let gets = outcome
+            .log
+            .iter()
+            .filter(|(method, url, _)| {
+                *method == Method::Get && url.ends_with(&format!("/scripts/{NAME}"))
+            })
+            .count();
+        assert_eq!(gets, 5, "preflight plus four verify GETs");
+        assert!(outcome.output.contains("NOT deleted"));
+    }
+
+    #[test]
+    fn delete_404_counts_deleted_only_when_verify_get_also_answers_404() {
+        let mut fake = FakeCf::new(None, None);
+        fake.delete_returns_404_while_exists = true;
+        let outcome = run_review(&fake);
+        assert!(outcome.exists_at_end);
+        assert_eq!(outcome.exit, 3);
+        assert!(outcome.delete_failed);
+        assert!(!outcome.deleted);
+        let deletes = outcome
+            .log
+            .iter()
+            .filter(|(method, _, _)| *method == Method::Delete)
+            .count();
+        assert_eq!(deletes, 1, "a 404 DELETE is not retried");
+        assert!(outcome.output.contains("NOT deleted"));
+        assert_invariant(&outcome, "delete 404 but worker exists");
+
+        let fake = FakeCf::new(Some((15, Fail::AppliedThenTimeout)), None);
+        let outcome = run_review(&fake);
+        assert!(!outcome.exists_at_end);
+        assert_eq!(outcome.exit, 0);
+        assert!(outcome.deleted);
+        assert!(!outcome.delete_failed);
+        assert_invariant(&outcome, "delete applied then timeout");
+    }
+
+    #[test]
+    fn name_race_deletes_plain_without_force() {
+        let mut fake = FakeCf::new(None, None);
+        fake.foreign_create_before_put = true;
+        let outcome = run_review(&fake);
+        let s = fake.lock();
+        assert!(s.created_by_someone_else);
+        assert!(
+            outcome
+                .log
+                .iter()
+                .any(|(method, _, _)| *method == Method::Put),
+            "the probe PUT over the foreign Worker"
+        );
+        let script = format!("{BASE}/accounts/{ACCOUNT}/workers/scripts/{NAME}");
+        assert!(
+            outcome
+                .log
+                .iter()
+                .any(|(method, url, _)| *method == Method::Delete && url == &script),
+            "the probe deleted the foreign Worker with a plain DELETE"
+        );
+        assert!(
+            !outcome
+                .log
+                .iter()
+                .any(|(_, url, _)| url.contains("force=true")),
+            "force=true must never be used"
+        );
+        assert!(!outcome.output.contains("force=true"));
     }
 }
