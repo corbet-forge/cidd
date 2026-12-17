@@ -1251,7 +1251,11 @@ mod tests {
     fn root_headers_and_redirects_go_into_the_assets_config_not_the_manifest() {
         let work = tempfile::tempdir().unwrap();
         write_file(work.path(), "assets/index.html", b"<h1>hi</h1>");
-        write_file(work.path(), "assets/_headers", b"/*\n  X-Frame-Options: DENY\n");
+        write_file(
+            work.path(),
+            "assets/_headers",
+            b"/*\n  X-Frame-Options: DENY\n",
+        );
         write_file(work.path(), "assets/_redirects", b"/old /new 301\n");
         write_file(work.path(), "assets/docs/_headers", b"kept as an asset");
         let seen_manifest = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
@@ -1260,7 +1264,10 @@ mod tests {
             if request.url.ends_with("/assets-upload-session") {
                 let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
                 *seen.lock().unwrap() = body["manifest"].clone();
-                (200, json!({"success": true, "result": {"jwt": "j", "buckets": []}}))
+                (
+                    200,
+                    json!({"success": true, "result": {"jwt": "j", "buckets": []}}),
+                )
             } else {
                 (200, json!({"success": true, "result": {"id": "v"}}))
             }
