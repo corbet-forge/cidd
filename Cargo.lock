@@ -169,6 +169,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf.git?rev=cb3781acbdc1686d46df8313833b8bb940ca61f0#cb3781acbdc1686d46df8313833b8bb940ca61f0"
 dependencies = [
  "getrandom 0.3.4",
  "rustls",
