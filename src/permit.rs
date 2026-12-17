@@ -1,0 +1,614 @@
+//! The operator's permit: an operator-owned JSON file naming where a repository's target may be released,
+//! with which credential, what a release may bind, and which hosts checks may call.
+//!
+//! Nothing in a repository can add to or change a permit.
+
+use crate::decl::is_name;
+use crate::{Error, Result};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permit {
+    pub schema: u32,
+    #[serde(default)]
+    pub targets: Vec<PermitTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermitTarget {
+    pub repository: String,
+    pub target: String,
+    pub program: String,
+    pub account: String,
+    pub worker: String,
+    pub credential: String,
+    pub bindings: Bindings,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bindings {
+    #[serde(default)]
+    pub plain_text: bool,
+    #[serde(default)]
+    pub json: bool,
+    #[serde(default)]
+    pub assets: bool,
+    #[serde(default)]
+    pub version_metadata: bool,
+    #[serde(default)]
+    pub ai: bool,
+    #[serde(default)]
+    pub d1: Vec<String>,
+    #[serde(default)]
+    pub kv: Vec<String>,
+    #[serde(default)]
+    pub r2: Vec<String>,
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub queues: Vec<String>,
+    #[serde(default)]
+    pub analytics_engine: Vec<String>,
+    #[serde(default)]
+    pub durable_objects: Vec<DurableObjectPermit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableObjectPermit {
+    pub class_name: String,
+    #[serde(default)]
+    pub script_name: Option<String>,
+}
+
+/// A permit target or its bindings can be passed to [`permitted_bindings`].
+pub trait HasBindings {
+    fn bindings(&self) -> &Bindings;
+}
+
+impl HasBindings for PermitTarget {
+    fn bindings(&self) -> &Bindings {
+        &self.bindings
+    }
+}
+
+impl HasBindings for Bindings {
+    fn bindings(&self) -> &Bindings {
+        self
+    }
+}
+
+impl Permit {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let permit: Permit = serde_json::from_slice(bytes)
+            .map_err(|e| Error::Permit(format!("permit does not parse: {e}")))?;
+        permit.validate()?;
+        Ok(permit)
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let bytes = fs::read(path)
+            .map_err(|e| Error::Permit(format!("cannot read permit {}: {e}", path.display())))?;
+        Self::parse(&bytes)
+    }
+
+    /// The permit entry for a repository and target, or `None` when the target is not activated.
+    pub fn find(&self, repository: &str, target: &str) -> Option<&PermitTarget> {
+        self.targets
+            .iter()
+            .find(|entry| entry.repository == repository && entry.target == target)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.schema != 1 {
+            return Err(Error::Permit(format!(
+                "unsupported permit schema {} (only 1 is supported)",
+                self.schema
+            )));
+        }
+        let mut seen = HashSet::new();
+        for entry in &self.targets {
+            validate_repository(&entry.repository)?;
+            if !is_name(&entry.target) {
+                return Err(Error::Permit(format!(
+                    "permit target {:?} must match [a-z0-9-]+",
+                    entry.target
+                )));
+            }
+            if !is_name(&entry.program) {
+                return Err(Error::Permit(format!(
+                    "permit target {}: program {:?} must match [a-z0-9-]+",
+                    entry.target, entry.program
+                )));
+            }
+            if !is_account(&entry.account) {
+                return Err(Error::Permit(format!(
+                    "permit target {}: account {:?} must be 32 hex characters",
+                    entry.target, entry.account
+                )));
+            }
+            if !is_worker_name(&entry.worker) {
+                return Err(Error::Permit(format!(
+                    "permit target {}: worker {:?} must match ^[a-z][a-z0-9-]{{0,62}}$",
+                    entry.target, entry.worker
+                )));
+            }
+            if !is_name(&entry.credential) {
+                return Err(Error::Permit(format!(
+                    "permit target {}: credential {:?} must match [a-z0-9-]+",
+                    entry.target, entry.credential
+                )));
+            }
+            if entry.hosts.is_empty() {
+                return Err(Error::Permit(format!(
+                    "permit target {}: at least one host is required",
+                    entry.target
+                )));
+            }
+            for host in &entry.hosts {
+                if !is_host(host) {
+                    return Err(Error::Permit(format!(
+                        "permit target {}: host {:?} is not a valid host name",
+                        entry.target, host
+                    )));
+                }
+            }
+            for (label, list) in [
+                ("d1", &entry.bindings.d1),
+                ("kv", &entry.bindings.kv),
+                ("r2", &entry.bindings.r2),
+                ("services", &entry.bindings.services),
+                ("queues", &entry.bindings.queues),
+                ("analytics_engine", &entry.bindings.analytics_engine),
+            ] {
+                if list.iter().any(|item| item.trim().is_empty()) {
+                    return Err(Error::Permit(format!(
+                        "permit target {}: bindings.{label} contains an empty id",
+                        entry.target
+                    )));
+                }
+            }
+            for object in &entry.bindings.durable_objects {
+                if object.class_name.trim().is_empty() {
+                    return Err(Error::Permit(format!(
+                        "permit target {}: durable_objects class_name must not be empty",
+                        entry.target
+                    )));
+                }
+                if let Some(script) = &object.script_name {
+                    if !is_worker_name(script) {
+                        return Err(Error::Permit(format!(
+                            "permit target {}: durable_objects script_name {:?} must match ^[a-z][a-z0-9-]{{0,62}}$",
+                            entry.target, script
+                        )));
+                    }
+                }
+            }
+            let key = format!("{}:{}", entry.repository, entry.target);
+            if !seen.insert(key.clone()) {
+                return Err(Error::Permit(format!("permit lists {key} more than once")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A Worker name: it starts with a letter because it is an RFC 8941 dictionary key in the version override
+/// header, and is at most 63 characters.
+pub fn is_worker_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    let rest = &value[1..];
+    rest.len() <= 62
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn is_account(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_repository(value: &str) -> Result<()> {
+    let mut parts = value.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || owner.is_empty()
+        || name.is_empty()
+        || !valid_repo_part(owner)
+        || !valid_repo_part(name)
+    {
+        return Err(Error::Permit(format!(
+            "permit repository {value:?} must be owner/name"
+        )));
+    }
+    Ok(())
+}
+
+fn valid_repo_part(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_host(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// Validate every binding section in the flattened `wrangler.json` against the permit and return only the
+/// permitted binding sections. Any binding not in the permit refuses the run naming it.
+pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Value> {
+    let bindings = permit.bindings();
+    let object = flat
+        .as_object()
+        .ok_or_else(|| Error::Release("wrangler.json must be a JSON object".into()))?;
+    let mut out = Map::new();
+    for (key, value) in object {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "name"
+            | "main"
+            | "no_bundle"
+            | "base_dir"
+            | "find_additional_modules"
+            | "compatibility_date"
+            | "compatibility_flags"
+            | "workers_dev"
+            | "preview_urls"
+            | "route"
+            | "routes"
+            | "assets" => {}
+            "vars" => {
+                let vars = value
+                    .as_object()
+                    .ok_or_else(|| Error::Release("wrangler.json vars must be an object".into()))?;
+                for (name, var) in vars {
+                    if var.is_string() {
+                        if !bindings.plain_text {
+                            return Err(Error::Release(format!(
+                                "wrangler.json binding {name:?} (plain text) is not permitted"
+                            )));
+                        }
+                    } else if !bindings.json {
+                        return Err(Error::Release(format!(
+                            "wrangler.json binding {name:?} (json) is not permitted"
+                        )));
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            }
+            "plain_text" => {
+                require(bindings.plain_text, "plain_text")?;
+                out.insert(key.clone(), value.clone());
+            }
+            "json" => {
+                require(bindings.json, "json")?;
+                out.insert(key.clone(), value.clone());
+            }
+            "version_metadata" => {
+                require(bindings.version_metadata, "version_metadata")?;
+                out.insert(key.clone(), value.clone());
+            }
+            "ai" => {
+                require(bindings.ai, "ai")?;
+                out.insert(key.clone(), value.clone());
+            }
+            "d1_databases" | "d1" => {
+                let items = as_binding_array(key, value)?;
+                for item in items {
+                    let id = string_field(item, &["database_id", "id"]).ok_or_else(|| {
+                        Error::Release(format!("wrangler.json {} binding has no database id", key))
+                    })?;
+                    if !bindings.d1.iter().any(|allowed| allowed == id) {
+                        return Err(Error::Release(format!(
+                            "wrangler.json d1 binding {:?} is not permitted",
+                            id
+                        )));
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            }
+            "kv_namespaces" | "kv" => {
+                let items = as_binding_array(key, value)?;
+                for item in items {
+                    let id = string_field(item, &["id", "namespace_id"]).ok_or_else(|| {
+                        Error::Release(format!("wrangler.json {} binding has no id", key))
+                    })?;
+                    if !bindings.kv.iter().any(|allowed| allowed == id) {
+                        return Err(Error::Release(format!(
+                            "wrangler.json kv binding {:?} is not permitted",
+                            id
+                        )));
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            }
+            "r2_buckets" | "r2" => {
+                let items = as_binding_array(key, value)?;
+                for item in items {
+                    let id = string_field(item, &["bucket_name", "bucket", "name"]).ok_or_else(
+                        || Error::Release(format!("wrangler.json {} binding has no bucket", key)),
+                    )?;
+                    if !bindings.r2.iter().any(|allowed| allowed == id) {
+                        return Err(Error::Release(format!(
+                            "wrangler.json r2 binding {:?} is not permitted",
+                            id
+                        )));
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            }
+            "services" => {
+                let items = as_binding_array(key, value)?;
+                for item in items {
+                    let service = string_field(item, &["service", "name", "script_name"])
+                        .ok_or_else(|| {
+                            Error::Release("wrangler.json services binding has no service".into())
+                        })?;
+                    if !bindings.services.iter().any(|allowed| allowed == service) {
+                        return Err(Error::Release(format!(
+                            "wrangler.json service binding {:?} is not permitted",
+                            service
+                        )));
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            }
+            "queues" => {
+                let mut items = Vec::new();
+                match value {
+                    Value::Array(list) => items.extend(list.iter()),
+                    Value::Object(map) => {
+                        for field in ["producers", "consumers"] {
+                            if let Some(list) = map.get(field) {
+                                let list = list.as_array().ok_or_else(|| {
+                                    Error::Release(format!(
+                                        "wrangler.json queues.{field} must be a list"
+                                    ))
+                                })?;
+                                items.extend(list.iter());
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(Error::Release(
+                            "wrangler.json queues must be a list or an object".into(),
+                        ))
+                    }
+                }
+                for item in items {
+                    let queue =
+                        string_field(item, &["queue", "queue_name", "name"]).ok_or_else(|| {
+                            Error::Release("wrangler.json queue binding has no queue".into())
+                        })?;
+                    if !bindings.queues.iter().any(|allowed| allowed == queue) {
+                        return Err(Error::Release(format!(
+                            "wrangler.json queue binding {:?} is not permitted",
+                            queue
+                        )));
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            }
+            "analytics_engine_datasets" | "analytics_engine" => {
+                let items = as_binding_array(key, value)?;
+                for item in items {
+                    let dataset = string_field(item, &["dataset", "name"]).ok_or_else(|| {
+                        Error::Release(format!("wrangler.json {} binding has no dataset", key))
+                    })?;
+                    if !bindings
+                        .analytics_engine
+                        .iter()
+                        .any(|allowed| allowed == dataset)
+                    {
+                        return Err(Error::Release(format!(
+                            "wrangler.json analytics_engine binding {:?} is not permitted",
+                            dataset
+                        )));
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            }
+            "durable_objects" => {
+                let list = match value {
+                    Value::Array(list) => list.as_slice(),
+                    Value::Object(map) => map
+                        .get("bindings")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            Error::Release(
+                                "wrangler.json durable_objects.bindings must be a list".into(),
+                            )
+                        })?
+                        .as_slice(),
+                    _ => {
+                        return Err(Error::Release(
+                            "wrangler.json durable_objects must be a list or an object".into(),
+                        ))
+                    }
+                };
+                for item in list {
+                    let class_name =
+                        item.get("class_name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                Error::Release(
+                                    "wrangler.json durable_objects binding has no class_name"
+                                        .into(),
+                                )
+                            })?;
+                    let script_name = item
+                        .get("script_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let allowed = bindings.durable_objects.iter().any(|allowed| {
+                        allowed.class_name == class_name && allowed.script_name == script_name
+                    });
+                    if !allowed {
+                        return Err(Error::Release(format!(
+                            "wrangler.json durable_objects binding {:?} is not permitted",
+                            class_name
+                        )));
+                    }
+                }
+                out.insert(key.clone(), value.clone());
+            }
+            other => {
+                return Err(Error::Release(format!(
+                    "wrangler.json key {other:?} is not an allowed field or permitted binding"
+                )));
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn require(ok: bool, name: &str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Release(format!(
+            "wrangler.json binding {name:?} is not permitted"
+        )))
+    }
+}
+
+fn as_binding_array<'a>(key: &str, value: &'a Value) -> Result<&'a [Value]> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| Error::Release(format!("wrangler.json {key} must be a list")))
+}
+
+fn string_field<'a>(item: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names
+        .iter()
+        .find_map(|name| item.get(*name).and_then(Value::as_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const PERMIT: &str = r#"{
+      "schema": 1,
+      "targets": [{
+        "repository": "owner/repo",
+        "target": "site",
+        "program": "site",
+        "account": "0123456789abcdef0123456789abcdef",
+        "worker": "site",
+        "credential": "cloudflare-deploy",
+        "bindings": {
+          "plain_text": true, "json": true, "assets": true, "version_metadata": true, "ai": false,
+          "d1": ["db-1"], "kv": ["kv-1"], "r2": ["bucket-1"], "services": ["api"],
+          "queues": ["jobs"], "analytics_engine": ["metrics"],
+          "durable_objects": [{"class_name": "Room", "script_name": null}]
+        },
+        "hosts": ["site.example.com"]
+      }]
+    }"#;
+
+    #[test]
+    fn parses_a_valid_permit_and_finds_targets() {
+        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
+        let entry = permit.find("owner/repo", "site").unwrap();
+        assert_eq!(entry.worker, "site");
+        assert_eq!(entry.bindings.kv, vec!["kv-1"]);
+        assert!(permit.find("owner/repo", "other").is_none());
+        assert!(permit.find("owner/other", "site").is_none());
+    }
+
+    #[test]
+    fn refuses_unknown_permit_keys() {
+        for extra in [
+            r#","checks":[]"#,
+            r#","migrations":[]"#,
+            r#","approved":true"#,
+        ] {
+            let text = PERMIT.replacen('}', extra, 1);
+            let err = Permit::parse(text.as_bytes()).unwrap_err().to_string();
+            assert!(err.contains("unknown field"), "{extra}: {err}");
+        }
+        let inner = PERMIT.replace(r#""ai": false"#, r#""ai": false, "secrets": []"#);
+        assert!(Permit::parse(inner.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn refuses_invalid_worker_and_account() {
+        let bad_worker = PERMIT.replace(r#""worker": "site""#, r#""worker": "2fa-api""#);
+        assert!(Permit::parse(bad_worker.as_bytes()).is_err());
+        let long_worker = PERMIT.replace(
+            r#""worker": "site""#,
+            &format!(r#""worker": "{}""#, "a".repeat(64)),
+        );
+        assert!(Permit::parse(long_worker.as_bytes()).is_err());
+        let bad_account = PERMIT.replace("0123456789abcdef0123456789abcdef", "not-an-account");
+        assert!(Permit::parse(bad_account.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn permitted_bindings_accepts_and_filters() {
+        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
+        let entry = permit.find("owner/repo", "site").unwrap();
+        let flat = json!({
+            "name": "site",
+            "main": "worker/index.js",
+            "workers_dev": false,
+            "vars": {"PUBLIC": "hello"},
+            "kv_namespaces": [{"binding": "KV", "id": "kv-1"}],
+            "d1_databases": [{"binding": "DB", "database_id": "db-1"}],
+            "durable_objects": {"bindings": [{"name": "ROOM", "class_name": "Room"}]},
+            "assets": {"directory": "assets", "binding": "ASSETS"}
+        });
+        let out = permitted_bindings(&flat, entry).unwrap();
+        assert_eq!(out["vars"]["PUBLIC"], "hello");
+        assert_eq!(out["kv_namespaces"][0]["id"], "kv-1");
+        assert_eq!(out["d1_databases"][0]["database_id"], "db-1");
+        assert!(out.get("name").is_none());
+        assert!(out.get("assets").is_none());
+    }
+
+    #[test]
+    fn permitted_bindings_refuses_a_binding_not_in_the_permit() {
+        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
+        let entry = permit.find("owner/repo", "site").unwrap();
+        let flat = json!({"kv_namespaces": [{"binding": "KV", "id": "kv-other"}]});
+        let err = permitted_bindings(&flat, entry).unwrap_err().to_string();
+        assert!(
+            err.contains("kv-other") && err.contains("not permitted"),
+            "{err}"
+        );
+
+        let ai = json!({"ai": {"binding": "AI"}});
+        let err = permitted_bindings(&ai, entry).unwrap_err().to_string();
+        assert!(err.contains("ai") && err.contains("not permitted"), "{err}");
+
+        let doo = json!({"durable_objects": {"bindings": [{"class_name": "Other"}]}});
+        assert!(permitted_bindings(&doo, entry).is_err());
+    }
+}

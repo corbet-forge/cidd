@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Version {
     pub version_id: String,
-    pub percentage: u8,
+    pub percentage: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Deployment {
     pub id: String,
     pub created_on: String,
@@ -27,14 +27,14 @@ pub trait Provider: Send + Sync {
     /// Deployments of the Worker, newest first. An empty list means the Worker has never been deployed.
     fn deployments(&self, account: &str, worker: &str) -> Result<Vec<Deployment>>;
 
-    /// Post one deployment in the `percentage` strategy.
+    /// Post one deployment in the `percentage` strategy and return the deployment that was written.
     fn deploy(
         &self,
         account: &str,
         worker: &str,
-        versions: &[(String, u8)],
+        versions: &[(String, f64)],
         message: &str,
-    ) -> Result<()>;
+    ) -> Result<Deployment>;
 
     /// The 40-hex commit recorded in a version's `workers/message` annotation, or `None` for a hand-deployed
     /// version.
@@ -96,9 +96,9 @@ impl Provider for Cloudflare {
         &self,
         account: &str,
         worker: &str,
-        versions: &[(String, u8)],
+        versions: &[(String, f64)],
         message: &str,
-    ) -> Result<()> {
+    ) -> Result<Deployment> {
         let list: Vec<Value> = versions
             .iter()
             .map(|(id, percentage)| json!({"version_id": id, "percentage": percentage}))
@@ -112,7 +112,48 @@ impl Provider for Cloudflare {
         let answer = self.http.send(&request)?;
         let value = parse_json(&answer)?;
         check_success(&value, answer.status)?;
-        Ok(())
+        let result = value.get("result").unwrap_or(&Value::Null);
+        let parsed_versions = result
+            .get("versions")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| {
+                        Some(Version {
+                            version_id: v.get("version_id")?.as_str()?.to_owned(),
+                            percentage: v.get("percentage")?.as_f64()?,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| {
+                versions
+                    .iter()
+                    .map(|(id, percentage)| Version {
+                        version_id: id.clone(),
+                        percentage: *percentage,
+                    })
+                    .collect()
+            });
+        Ok(Deployment {
+            id: result
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            created_on: result
+                .get("created_on")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            strategy: result
+                .get("strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("percentage")
+                .to_owned(),
+            versions: parsed_versions,
+        })
     }
 
     fn version_commit(
@@ -130,11 +171,16 @@ impl Provider for Cloudflare {
         let answer = self.http.send(&self.request_url(Method::Get, url))?;
         let value = parse_json(&answer)?;
         check_success(&value, answer.status)?;
-        let message = value
-            .get("result")
+        let result = value.get("result");
+        let message = result
             .and_then(|result| result.get("metadata"))
             .and_then(|metadata| metadata.get("annotations"))
             .and_then(|annotations| annotations.get("workers/message"))
+            .or_else(|| {
+                result
+                    .and_then(|result| result.get("annotations"))
+                    .and_then(|annotations| annotations.get("workers/message"))
+            })
             .and_then(Value::as_str);
         let Some(first) = message.and_then(|m| m.split_whitespace().next()) else {
             return Ok(None);
@@ -214,16 +260,18 @@ fn parse_deployments(value: &Value) -> Result<Vec<Deployment>> {
                         body: "version has no version_id".into(),
                     })?
                     .to_owned();
-                let pct = v.get("percentage").and_then(Value::as_u64).ok_or_else(|| {
+                let percentage = v.get("percentage").and_then(Value::as_f64).ok_or_else(|| {
                     Error::CloudflareStatus {
                         status: 200,
                         body: "version has no percentage".into(),
                     }
                 })?;
-                let percentage = u8::try_from(pct).map_err(|_| Error::CloudflareStatus {
-                    status: 200,
-                    body: format!("percentage {pct} is out of range"),
-                })?;
+                if !(0.0..=100.0).contains(&percentage) {
+                    return Err(Error::CloudflareStatus {
+                        status: 200,
+                        body: format!("percentage {percentage} is out of range"),
+                    });
+                }
                 Ok(Version {
                     version_id,
                     percentage,
@@ -307,7 +355,7 @@ mod tests {
         cf.deploy(
             "0123456789abcdef0123456789abcdef",
             "site",
-            &[("new".into(), 100)],
+            &[("new".into(), 100.0)],
             "run-1",
         )
         .unwrap();
@@ -332,7 +380,7 @@ mod tests {
         let body: Value = serde_json::from_slice(seen[1].body.as_ref().unwrap()).unwrap();
         assert_eq!(body["strategy"], "percentage");
         assert_eq!(body["versions"][0]["version_id"], "new");
-        assert_eq!(body["versions"][0]["percentage"], 100);
+        assert_eq!(body["versions"][0]["percentage"], 100.0);
         assert_eq!(body["annotations"]["workers/message"], "run-1");
     }
 
@@ -360,13 +408,30 @@ mod tests {
             .deploy(
                 "0123456789abcdef0123456789abcdef",
                 "site",
-                &[("new".into(), 100)],
+                &[("new".into(), 100.0)],
                 "run",
             )
             .unwrap_err()
             .to_string();
         assert!(err.contains("10042"), "{err}");
         assert!(err.contains("bad deployment"), "{err}");
+    }
+
+    #[test]
+    fn reads_fractional_percentages() {
+        let http = Arc::new(FakeHttp::new(vec![(
+            200,
+            json!({"success": true, "result": {"deployments": [{
+                "id": "dep1", "created_on": "2026-12-17T00:00:00Z", "strategy": "percentage",
+                "versions": [{"version_id": "old", "percentage": 99.5}, {"version_id": "new", "percentage": 0.5}]
+            }]}}),
+        )]));
+        let cf = Cloudflare::new(http, Secret::new("t"));
+        let deployments = cf
+            .deployments("0123456789abcdef0123456789abcdef", "site")
+            .unwrap();
+        assert_eq!(deployments[0].versions[0].percentage, 99.5);
+        assert_eq!(deployments[0].versions[1].percentage, 0.5);
     }
 
     #[test]
@@ -390,6 +455,12 @@ mod tests {
                 200,
                 json!({"success": true, "result": {"id": "v3", "metadata": {"annotations": {}}}}),
             ),
+            (
+                200,
+                json!({"success": true, "result": {"id": "v4", "annotations": {
+                    "workers/message": format!("{commit} top-level")
+                }}}),
+            ),
         ]));
         let cf = Cloudflare::new(http.clone(), Secret::new("cf-token-value"));
         assert_eq!(
@@ -398,6 +469,10 @@ mod tests {
         );
         assert_eq!(cf.version_commit(account, "site", "v2").unwrap(), None);
         assert_eq!(cf.version_commit(account, "site", "v3").unwrap(), None);
+        assert_eq!(
+            cf.version_commit(account, "site", "v4").unwrap(),
+            Some(commit.to_owned())
+        );
         let seen = http.seen.lock().unwrap();
         assert_eq!(seen[0].method, Method::Get);
         assert_eq!(

@@ -1,8 +1,11 @@
-//! The declaration `.ci/delivery.toml` read from the forge at the commit.
+//! The declaration `.ci/delivery.toml` read from the forge at the commit. It only says what the
+//! product owns; where and how to release is in the operator's permit.
 
 use crate::{Error, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
+
+pub const DEFAULT_IDENTITY: &str = "/__release.txt";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declaration {
@@ -15,34 +18,8 @@ pub struct Target {
     pub name: String,
     pub driver: String,
     pub program: String,
-    pub account: String,
-    pub worker: String,
-    pub credential: String,
-    pub ring: Ring,
-    pub approved: Option<Approved>,
+    pub identity: String,
     pub checks: Vec<Check>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ring {
-    Direct,
-    Gradual(u8),
-}
-
-impl Ring {
-    pub fn gradual_percent(self) -> Option<u8> {
-        match self {
-            Ring::Direct => None,
-            Ring::Gradual(p) => Some(p),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Approved {
-    pub by: String,
-    pub on: String,
-    pub register: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,35 +43,10 @@ struct RawTarget {
     name: String,
     driver: String,
     program: String,
-    account: String,
-    worker: String,
-    credential: String,
-    ring: RawRing,
     #[serde(default)]
-    approved: Option<RawApproved>,
+    identity: Option<String>,
     #[serde(rename = "check", default)]
     checks: Vec<RawCheck>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawRing {
-    Word(String),
-    Gradual(RawGradual),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawGradual {
-    gradual: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawApproved {
-    by: String,
-    on: String,
-    register: String,
 }
 
 #[derive(Deserialize)]
@@ -133,11 +85,7 @@ impl Declaration {
                     target.name
                 )));
             }
-            for (label, value) in [
-                ("program", &target.program),
-                ("worker", &target.worker),
-                ("credential", &target.credential),
-            ] {
+            for (label, value) in [("driver", &target.driver), ("program", &target.program)] {
                 if !is_name(value) {
                     return Err(Error::Declaration(format!(
                         "target {}: {} {:?} must match [a-z0-9-]+",
@@ -145,53 +93,15 @@ impl Declaration {
                     )));
                 }
             }
-            if !is_account(&target.account) {
+            let identity = target
+                .identity
+                .unwrap_or_else(|| DEFAULT_IDENTITY.to_owned());
+            if !is_identity_path(&identity) {
                 return Err(Error::Declaration(format!(
-                    "target {}: account {:?} must be 32 hex characters",
-                    target.name, target.account
+                    "target {}: identity {:?} must be an absolute path without whitespace or a host",
+                    target.name, identity
                 )));
             }
-            let ring = match target.ring {
-                RawRing::Word(word) => {
-                    if word == "direct" {
-                        Ring::Direct
-                    } else {
-                        return Err(Error::Declaration(format!(
-                            "target {}: ring {:?} must be \"direct\" or {{ gradual = 1..=99 }}",
-                            target.name, word
-                        )));
-                    }
-                }
-                RawRing::Gradual(g) => {
-                    if (1..=99).contains(&g.gradual) {
-                        Ring::Gradual(g.gradual as u8)
-                    } else {
-                        return Err(Error::Declaration(format!(
-                            "target {}: gradual percent {} must be between 1 and 99",
-                            target.name, g.gradual
-                        )));
-                    }
-                }
-            };
-            let approved = match target.approved {
-                Some(a) => {
-                    if a.by.trim().is_empty()
-                        || a.on.trim().is_empty()
-                        || a.register.trim().is_empty()
-                    {
-                        return Err(Error::Declaration(format!(
-                            "target {}: approved.by, approved.on and approved.register must not be empty",
-                            target.name
-                        )));
-                    }
-                    Some(Approved {
-                        by: a.by,
-                        on: a.on,
-                        register: a.register,
-                    })
-                }
-                None => None,
-            };
             if target.checks.is_empty() {
                 return Err(Error::Declaration(format!(
                     "target {}: at least one [[target.check]] is required",
@@ -216,11 +126,7 @@ impl Declaration {
                 name: target.name,
                 driver: target.driver,
                 program: target.program,
-                account: target.account,
-                worker: target.worker,
-                credential: target.credential,
-                ring,
-                approved,
+                identity,
                 checks,
             });
         }
@@ -238,26 +144,54 @@ impl Declaration {
     }
 }
 
-fn is_name(value: &str) -> bool {
+pub fn is_name(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn is_account(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+fn is_identity_path(value: &str) -> bool {
+    value.starts_with('/')
+        && !value.starts_with("//")
+        && !value.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
 }
 
-fn is_https_url(value: &str) -> bool {
+pub fn is_https_url(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("https://") else {
         return false;
     };
     if rest.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority_of(rest);
     !authority.is_empty() && !authority.contains('@')
+}
+
+/// The host of an https URL (the authority without a port), lower case.
+pub fn https_url_host(value: &str) -> Option<String> {
+    if !is_https_url(value) {
+        return None;
+    }
+    let rest = value.strip_prefix("https://")?;
+    let authority = authority_of(rest);
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        return Some(authority[..=end].to_ascii_lowercase());
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn authority_of(rest: &str) -> &str {
+    rest.split(['/', '?', '#']).next().unwrap_or("")
 }
 
 #[cfg(test)]
@@ -271,11 +205,6 @@ schema = 1
 name = "site"
 driver = "cloudflare-worker"
 program = "site"
-account = "0123456789abcdef0123456789abcdef"
-worker = "site"
-credential = "cloudflare-deploy"
-ring = "direct"
-approved = { by = "owner", on = "2026-12-17", register = "decisions/2026-12-17.md#site" }
 
 [[target.check]]
 url = "https://site.example.com/"
@@ -284,49 +213,43 @@ contains = "<title>"
 "#;
 
     #[test]
-    fn parses_a_valid_declaration() {
+    fn parses_a_valid_declaration_with_default_identity() {
         let decl = Declaration::parse(VALID.as_bytes()).unwrap();
         assert_eq!(decl.schema, 1);
         let t = decl.target("site").unwrap();
         assert_eq!(t.driver, "cloudflare-worker");
-        assert_eq!(t.ring, Ring::Direct);
-        assert!(t.approved.is_some());
+        assert_eq!(t.identity, DEFAULT_IDENTITY);
         assert_eq!(t.checks.len(), 1);
         assert_eq!(t.checks[0].expect, 200);
     }
 
     #[test]
-    fn parses_gradual_ring_and_missing_approval() {
-        let text = VALID
-            .replace("ring = \"direct\"", "ring = { gradual = 10 }")
-            .replace(
-                "approved = { by = \"owner\", on = \"2026-12-17\", register = \"decisions/2026-12-17.md#site\" }",
-                "",
-            );
+    fn parses_custom_identity() {
+        let text = VALID.replace(
+            "program = \"site\"",
+            "program = \"site\"\nidentity = \"/version\"",
+        );
         let decl = Declaration::parse(text.as_bytes()).unwrap();
-        let t = decl.target("site").unwrap();
-        assert_eq!(t.ring, Ring::Gradual(10));
-        assert!(t.approved.is_none());
+        assert_eq!(decl.target("site").unwrap().identity, "/version");
     }
 
     #[test]
-    fn refuses_unknown_key() {
-        let text = format!("{VALID}\nextra = true\n");
-        let err = Declaration::parse(text.as_bytes()).unwrap_err().to_string();
-        assert!(err.contains("unknown field"), "{err}");
-
-        let inside = VALID.replace("worker = \"site\"", "worker = \"site\"\nunknown = 1");
-        assert!(Declaration::parse(inside.as_bytes()).is_err());
+    fn refuses_unknown_key_including_operator_fields() {
+        for line in [
+            "extra = true",
+            "account = \"0123456789abcdef0123456789abcdef\"",
+            "worker = \"site\"",
+            "credential = \"cloudflare-deploy\"",
+            "approved = { by = \"owner\", on = \"2026-12-17\", register = \"x\" }",
+            "ring = \"direct\"",
+        ] {
+            let text = VALID.replace("program = \"site\"", &format!("program = \"site\"\n{line}"));
+            let err = Declaration::parse(text.as_bytes()).unwrap_err().to_string();
+            assert!(err.contains("unknown field"), "{line}: {err}");
+        }
 
         let check = VALID.replace("expect = 200", "expect = 200\nsurprise = 1");
         assert!(Declaration::parse(check.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn refuses_bad_account() {
-        let text = VALID.replace("0123456789abcdef0123456789abcdef", "abc");
-        let err = Declaration::parse(text.as_bytes()).unwrap_err().to_string();
-        assert!(err.contains("32 hex"), "{err}");
     }
 
     #[test]
@@ -334,6 +257,16 @@ contains = "<title>"
         let text = VALID.replace("https://site.example.com/", "http://site.example.com/");
         let err = Declaration::parse(text.as_bytes()).unwrap_err().to_string();
         assert!(err.contains("https"), "{err}");
+    }
+
+    #[test]
+    fn extracts_url_host() {
+        assert_eq!(
+            https_url_host("https://Site.Example.com:443/path").as_deref(),
+            Some("site.example.com")
+        );
+        assert_eq!(https_url_host("http://site.example.com/"), None);
+        assert_eq!(https_url_host("https://user@site.example.com/"), None);
     }
 
     #[test]

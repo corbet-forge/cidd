@@ -26,6 +26,8 @@ pub struct Release {
     pub has_main: bool,
     pub wrangler_version: String,
     pub files: Vec<FileMeta>,
+    /// The parsed, flattened `wrangler.json` from the bundle.
+    pub wrangler: Value,
     /// A note describing the routes `release.json` declares (held by OpenTofu, not deployed here).
     pub routes_declared: Option<String>,
     pub dir: tempfile::TempDir,
@@ -249,9 +251,9 @@ pub fn verify_and_unpack(
         .prefix("cidd-release-")
         .tempdir()
         .map_err(|e| Error::Release(format!("cannot make a temporary directory: {e}")))?;
-    unpack_tar_gz(bundle_bytes, dir.path())?;
+    unpack_tar_gz(bundle_bytes, dir.path(), &files)?;
     verify_unpacked(dir.path(), &files)?;
-    verify_wrangler_json(dir.path(), expected_worker)?;
+    let wrangler = verify_wrangler_json(dir.path(), expected_worker)?;
 
     Ok(Release {
         schema: schema as u32,
@@ -262,6 +264,7 @@ pub fn verify_and_unpack(
         has_main,
         wrangler_version: wrangler_version.to_owned(),
         files,
+        wrangler,
         routes_declared,
         dir,
     })
@@ -412,8 +415,21 @@ fn sanitize_path(path: &Path) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(part) => out.push(part),
-            Component::CurDir => {}
+            Component::Normal(part) => {
+                if part.as_encoded_bytes().starts_with(b".") {
+                    return Err(Error::Release(format!(
+                        "refusing dotfile path component: {}",
+                        path.display()
+                    )));
+                }
+                out.push(part);
+            }
+            Component::CurDir => {
+                return Err(Error::Release(format!(
+                    "refusing dotfile path component: {}",
+                    path.display()
+                )))
+            }
             Component::ParentDir => {
                 return Err(Error::Release(format!(
                     "refusing path with '..': {}",
@@ -437,13 +453,18 @@ fn sanitize_path(path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn unpack_tar_gz(bytes: &[u8], root: &Path) -> Result<()> {
+fn unpack_tar_gz(bytes: &[u8], root: &Path, files: &[FileMeta]) -> Result<()> {
+    let declared: BTreeMap<PathBuf, u64> = files
+        .iter()
+        .map(|file| sanitize_path(Path::new(&file.path)).map(|path| (path, file.size)))
+        .collect::<Result<_>>()?;
     let decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
         .entries()
         .map_err(|e| Error::Release(format!("cannot read bundle.tar.gz: {e}")))?;
     let mut seen_files = BTreeSet::new();
+    let mut entry_count = 0usize;
     for entry in entries {
         let mut entry = entry.map_err(|e| Error::Release(format!("cannot read tar entry: {e}")))?;
         let path = entry
@@ -451,6 +472,13 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path) -> Result<()> {
             .map_err(|e| Error::Release(format!("cannot read tar path: {e}")))?
             .into_owned();
         let sanitized = sanitize_path(&path)?;
+        entry_count += 1;
+        if entry_count > files.len() {
+            return Err(Error::Release(format!(
+                "bundle contains more entries than release.json's {} files",
+                files.len()
+            )));
+        }
         let kind = entry.header().entry_type();
         match kind {
             tar::EntryType::Directory => {
@@ -468,6 +496,21 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path) -> Result<()> {
                         sanitized.display()
                     )));
                 }
+                let declared_size = declared.get(&sanitized).copied().ok_or_else(|| {
+                    Error::Release(format!(
+                        "bundle contains unlisted file {}",
+                        sanitized.display()
+                    ))
+                })?;
+                let header_size = entry.header().size().map_err(|e| {
+                    Error::Release(format!("cannot read size of {}: {e}", sanitized.display()))
+                })?;
+                if header_size != declared_size {
+                    return Err(Error::Release(format!(
+                        "tar entry {} size {header_size} does not match release.json size {declared_size}",
+                        sanitized.display()
+                    )));
+                }
                 let target = root.join(&sanitized);
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|e| {
@@ -477,9 +520,23 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path) -> Result<()> {
                 let mut file = File::create(&target).map_err(|e| {
                     Error::Release(format!("cannot create {}: {e}", target.display()))
                 })?;
-                io::copy(&mut entry, &mut file).map_err(|e| {
+                let limit = declared_size.saturating_add(1);
+                let mut limited = std::io::Read::take(&mut entry, limit);
+                let copied = io::copy(&mut limited, &mut file).map_err(|e| {
                     Error::Release(format!("cannot unpack {}: {e}", sanitized.display()))
                 })?;
+                if copied > declared_size {
+                    return Err(Error::Release(format!(
+                        "tar entry {} exceeds its declared size {declared_size}",
+                        sanitized.display()
+                    )));
+                }
+                if copied != declared_size {
+                    return Err(Error::Release(format!(
+                        "tar entry {} size {copied} does not match release.json size {declared_size}",
+                        sanitized.display()
+                    )));
+                }
             }
             other => {
                 return Err(Error::Release(format!(
@@ -489,6 +546,12 @@ fn unpack_tar_gz(bytes: &[u8], root: &Path) -> Result<()> {
                 )));
             }
         }
+    }
+    if entry_count != files.len() {
+        return Err(Error::Release(format!(
+            "bundle has {entry_count} entries but release.json lists {} files",
+            files.len()
+        )));
     }
     Ok(())
 }
@@ -576,12 +639,15 @@ fn collect_files(root: &Path, at: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn verify_wrangler_json(root: &Path, expected_worker: &str) -> Result<()> {
+fn verify_wrangler_json(root: &Path, expected_worker: &str) -> Result<Value> {
     let path = root.join("wrangler.json");
     let bytes = fs::read(&path)
         .map_err(|e| Error::Release(format!("bundle has no readable wrangler.json: {e}")))?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| Error::Release(format!("wrangler.json is not JSON: {e}")))?;
+    if !value.is_object() {
+        return Err(Error::Release("wrangler.json is not a JSON object".into()));
+    }
     match value.get("name").and_then(Value::as_str) {
         Some(name) if name == expected_worker => {}
         Some(name) => {
@@ -618,7 +684,16 @@ fn verify_wrangler_json(root: &Path, expected_worker: &str) -> Result<()> {
             ));
         }
     }
-    Ok(())
+    if let Some(migrations) = value.get("migrations") {
+        let empty =
+            migrations.is_null() || migrations.as_array().is_some_and(|list| list.is_empty());
+        if !empty {
+            return Err(Error::Release(
+                "wrangler.json must declare no migrations".into(),
+            ));
+        }
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -825,7 +900,8 @@ mod tests {
             "schema": 1, "kind": "worker", "program": "site", "commit": commit(),
             "worker_name": "site", "has_main": true, "wrangler_version": "4",
             "bundle": {"file": "bundle.tar.gz", "sha256": sha256_hex(&bundle), "size": bundle.len()},
-            "files": [], "routes_declared": false, "migrations": [],
+            "files": [{"path": "link", "sha256": sha256_hex(b""), "size": 0}],
+            "routes_declared": false, "migrations": [],
         })
         .to_string()
         .into_bytes();
@@ -931,5 +1007,97 @@ mod tests {
         let unpacked =
             verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
         assert!(unpacked.routes_declared.is_none());
+    }
+
+    #[test]
+    fn dotfile_paths_are_refused() {
+        for path in [".env", "worker/.wrangler/config.json"] {
+            let entry = (path, b"secret".as_slice());
+            let mut entries = good_entries();
+            entries.push(entry);
+            let (release, sums, bundle) = package(&entries, "site");
+            let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("dotfile"), "{path}: {err}");
+        }
+    }
+
+    fn manual_package(
+        entries: &[(&str, &[u8])],
+        declared: &[(&str, &[u8], u64)],
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let bundle = tar_gz(entries);
+        let files: Vec<Value> = declared
+            .iter()
+            .map(|(path, data, size)| {
+                json!({
+                    "path": path,
+                    "sha256": sha256_hex(data),
+                    "size": size,
+                })
+            })
+            .collect();
+        let release = json!({
+            "schema": 1, "kind": "worker", "program": "site", "commit": commit(),
+            "worker_name": "site", "has_main": true, "wrangler_version": "4",
+            "bundle": {"file": "bundle.tar.gz", "sha256": sha256_hex(&bundle), "size": bundle.len()},
+            "files": files, "routes_declared": false, "migrations": [],
+        })
+        .to_string()
+        .into_bytes();
+        let sums = format!(
+            "{}  release.json\n{}  bundle.tar.gz\n",
+            sha256_hex(&release),
+            sha256_hex(&bundle)
+        )
+        .into_bytes();
+        (release, sums, bundle)
+    }
+
+    #[test]
+    fn extra_tar_entries_beyond_release_file_count_are_refused() {
+        let entries = [
+            ("wrangler.json", good_entries()[0].1),
+            ("worker/index.js", b"x".as_slice()),
+            ("worker/extra.js", b"y".as_slice()),
+        ];
+        let declared = [
+            (
+                "wrangler.json",
+                good_entries()[0].1,
+                good_entries()[0].1.len() as u64,
+            ),
+            ("worker/index.js", b"x".as_slice(), 1),
+        ];
+        let (release, sums, bundle) = manual_package(&entries, &declared);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("more entries"), "{err}");
+    }
+
+    #[test]
+    fn tar_entry_size_must_match_declared_size() {
+        let entries = [
+            ("wrangler.json", good_entries()[0].1),
+            ("worker/index.js", b"xxxx".as_slice()),
+        ];
+        let declared = [
+            (
+                "wrangler.json",
+                good_entries()[0].1,
+                good_entries()[0].1.len() as u64,
+            ),
+            ("worker/index.js", b"xxxx".as_slice(), 2),
+        ];
+        let (release, sums, bundle) = manual_package(&entries, &declared);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("does not match release.json size"), "{err}");
     }
 }

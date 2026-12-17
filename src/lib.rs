@@ -1,17 +1,20 @@
 //! `cidd` delivers a published release to its target, proves it, records it and can roll it back.
 //!
 //! The crate is built as a library plus the `cidd` binary. The delivery logic works over small traits
-//! (`cidf::Api`, [`cloudflare::Provider`] and `cidf::http::Http`) so every test runs against fakes without a
-//! network or a real worker.
+//! (`cidf::Api`, [`cloudflare::Provider`], [`uploader::Uploader`] and `cidf::http::Http`) so every test runs
+//! against fakes without a network or a real worker.
 
 pub mod checks;
 pub mod cloudflare;
 pub mod decl;
 pub mod deliver;
 pub mod journal;
+pub mod permit;
 pub mod release;
 pub mod secret;
-pub mod wrangler;
+pub mod uploader;
+
+pub use uploader::{UploadRequest, Uploader};
 
 /// The one error type of the library.
 #[derive(Debug, thiserror::Error)]
@@ -26,6 +29,8 @@ pub enum Error {
     Input(String),
     #[error("declaration: {0}")]
     Declaration(String),
+    #[error("permit: {0}")]
+    Permit(String),
     #[error("secret: {0}")]
     Secret(String),
     #[error("lock: {0}")]
@@ -42,8 +47,8 @@ pub enum Error {
     Cloudflare { code: i64, message: String },
     #[error("cloudflare answered HTTP {status}: {body}")]
     CloudflareStatus { status: u16, body: String },
-    #[error("wrangler: {0}")]
-    Wrangler(String),
+    #[error("uploader: {0}")]
+    Uploader(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
