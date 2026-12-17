@@ -1,0 +1,31 @@
+[package]
+name = "cidd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Deliver a published release to its target, prove it, record it, roll back"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "cidd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cidd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", branch = "main" }
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+fs2 = "0.4"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+toml = "0.8"
