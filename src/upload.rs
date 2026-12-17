@@ -31,6 +31,9 @@ const BASE: &str = "https://api.cloudflare.com/client/v4";
 /// wrangler lines 15276-15278 and 62821: maximum size of one static asset file.
 const MAX_ASSET_SIZE: u64 = 26_214_400;
 
+/// Cloudflare's compressed code limit is 10 MiB; refuse any single module over that size.
+const MAX_MODULE_SIZE: u64 = 10 * 1024 * 1024;
+
 /// For `wrangler versions upload`, `keepSecrets` is always true (line 71795) and `keepVars` defaults
 /// to false (line 106576 with the `--keep-vars` default at lines 123099-123103). Lines 63576-63588
 /// turn those into `keep_bindings`, with `keepBindings` undefined for this command:
@@ -191,6 +194,12 @@ fn collect_modules(worker_dir: &Path) -> Result<Vec<ModuleFile>> {
     for relative in files {
         let name = path_to_slash(&relative)?;
         let path = worker_dir.join(&relative);
+        let size = fs::symlink_metadata(&path)?.len();
+        if size > MAX_MODULE_SIZE {
+            return Err(Error::Input(format!(
+                "module {name} is {size} bytes, over the {MAX_MODULE_SIZE} byte limit"
+            )));
+        }
         let content_type = module_content_type(&path);
         modules.push(ModuleFile {
             name,
@@ -283,7 +292,7 @@ fn build_asset_manifest(dir: &Path) -> Result<AssetManifest> {
                     relative.display()
                 ))
             })?;
-            if name.starts_with('.') {
+            if name.starts_with('.') && !crate::release::allowed_dot_component(name, true) {
                 return Err(Error::Input(format!(
                     "refusing asset with a dot-prefixed path component: {}",
                     relative.display()
@@ -1620,5 +1629,86 @@ mod tests {
             }
         }
         assert!(!String::from_utf8_lossy(request.body.as_deref().unwrap()).contains(api_token));
+    }
+
+    #[test]
+    fn dot_well_known_assets_are_accepted() {
+        let work = tempfile::tempdir().unwrap();
+        write_file(
+            work.path(),
+            "assets/.well-known/security.txt",
+            b"Contact: x",
+        );
+        let session = json!({
+            "success": true,
+            "result": {"jwt": "completion", "buckets": []}
+        });
+        let version = json!({
+            "success": true,
+            "result": {"id": "version-well-known"}
+        });
+        let http = FakeHttp::new(move |request| {
+            if request.url.ends_with("/assets-upload-session") {
+                let body = String::from_utf8_lossy(request.body.as_deref().unwrap()).into_owned();
+                assert!(body.contains("/.well-known/security.txt"), "{body}");
+                (200, session.clone())
+            } else if request.url.contains("/versions?bindings_inherit=strict") {
+                (200, version.clone())
+            } else {
+                panic!("unexpected request {}", request.url);
+            }
+        });
+        let token = Secret::new("api-token-well-known");
+        let flags: Vec<String> = Vec::new();
+        let bindings: Vec<Binding> = Vec::new();
+        let req = VersionUpload {
+            account: "acct123",
+            script: "site",
+            dir: work.path(),
+            main_module: None,
+            compatibility_date: "2026-12-01",
+            compatibility_flags: &flags,
+            bindings: &bindings,
+            assets_config: None,
+            tag: "tag",
+            message: "message",
+        };
+        upload_version(http.as_ref(), &token, &req).unwrap();
+        assert_eq!(http.requests().len(), 2);
+    }
+
+    #[test]
+    fn oversize_module_is_refused_without_requests() {
+        let work = tempfile::tempdir().unwrap();
+        write_file(work.path(), "worker/big.js", b"");
+        let big = work.path().join("worker/big.js");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(MAX_MODULE_SIZE + 1).unwrap();
+        drop(file);
+
+        let http = FakeHttp::new(|_| panic!("no HTTP request expected"));
+        let token = Secret::new("api-token-module-oversize");
+        let flags: Vec<String> = Vec::new();
+        let bindings: Vec<Binding> = Vec::new();
+        let req = VersionUpload {
+            account: "acct123",
+            script: "site",
+            dir: work.path(),
+            main_module: Some("big.js"),
+            compatibility_date: "2026-12-01",
+            compatibility_flags: &flags,
+            bindings: &bindings,
+            assets_config: None,
+            tag: "tag",
+            message: "message",
+        };
+        let error = upload_version(http.as_ref(), &token, &req)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("big.js"), "{error}");
+        assert!(error.contains("10485760"), "{error}");
+        assert!(error.contains("limit"), "{error}");
+        assert!(!error.contains("api-token-module-oversize"), "{error}");
+        assert!(http.requests().is_empty());
     }
 }
