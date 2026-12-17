@@ -4,6 +4,7 @@
 //! (`cidf::Api`, [`cloudflare::Provider`] and `cidf::http::Http`) so every test runs against fakes without a
 //! network or a real worker.
 
+pub mod check;
 pub mod checks;
 pub mod cloudflare;
 pub mod decl;
