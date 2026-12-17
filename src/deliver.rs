@@ -15,10 +15,11 @@ use cidf::{Api, PackageFile, RepoId};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How strict the run is about `--expect-sums`: the operator mode requires it, CI makes it optional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,6 +126,9 @@ struct RunState {
 
 enum CasOutcome {
     Deployed,
+    /// The write's answer was lost, but re-reading the list showed the requested deployment as the
+    /// newest one; `head` was updated to it.
+    Applied,
     Mismatch,
     Failed(String),
 }
@@ -140,12 +144,14 @@ struct Runner<'a> {
     uploader: Option<&'a dyn Uploader>,
     deadline: Duration,
     wait: &'a dyn Fn(Duration),
+    clock: &'a dyn Fn() -> Duration,
     provider: Option<Box<dyn Provider>>,
     journal: Journal,
     _lock: TargetLock,
     head: Option<Deployment>,
     state_path: PathBuf,
     state_active: bool,
+    state_confirmed: bool,
     state_old: Option<String>,
     state_new: Option<String>,
     interrupt: Arc<AtomicBool>,
@@ -184,10 +190,38 @@ impl<'a> Runner<'a> {
             step: step.to_owned(),
         };
         let bytes = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
-        if let Some(parent) = self.state_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let parent = self
+            .state_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let file_name = self
+            .state_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "state path has no file name".to_owned())?;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".{file_name}.{}.{unique}.tmp", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &self.state_path)?;
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
         }
-        fs::write(&self.state_path, bytes).map_err(|e| e.to_string())?;
         self.state_active = true;
         Ok(())
     }
@@ -203,7 +237,10 @@ impl<'a> Runner<'a> {
         new: Option<String>,
         status: Option<(StatusState, String)>,
     ) -> Result<RunResult> {
-        self.remove_state();
+        let keep_state = self.state_active && !self.state_confirmed && outcome != "delivered";
+        if !keep_state {
+            self.remove_state();
+        }
         self.journal.finish(outcome, old, new);
         let ok = matches!(
             outcome,
@@ -248,7 +285,7 @@ impl<'a> Runner<'a> {
         )
     }
 
-    fn cas_deploy(&mut self, versions: &[(String, f64)], _step: &str) -> CasOutcome {
+    fn cas_deploy(&mut self, versions: &[(String, f64)]) -> CasOutcome {
         let Some(expected) = self.head.clone() else {
             return CasOutcome::Mismatch;
         };
@@ -260,7 +297,7 @@ impl<'a> Runner<'a> {
             Err(e) => return CasOutcome::Failed(e.to_string()),
         };
         match current.first() {
-            Some(newest) if newest == &expected => {}
+            Some(newest) if same_deployment_id(newest, &expected) => {}
             _ => return CasOutcome::Mismatch,
         }
         match self.provider().deploy(
@@ -269,31 +306,67 @@ impl<'a> Runner<'a> {
             versions,
             self.run,
         ) {
-            Ok(deployment) => {
-                let deployment = if deployment.id.is_empty()
-                    || deployment.created_on.is_empty()
-                    || deployment.versions.is_empty()
+            Ok(answer) => {
+                if !answer.id.is_empty() {
+                    self.head = Some(answer);
+                    return CasOutcome::Deployed;
+                }
+                match self
+                    .provider()
+                    .deployments(&self.permit.account, &self.permit.worker)
                 {
-                    match self
-                        .provider()
-                        .deployments(&self.permit.account, &self.permit.worker)
-                    {
-                        Ok(list) => list.into_iter().next().unwrap_or(deployment),
-                        Err(_) => deployment,
-                    }
-                } else {
-                    deployment
-                };
-                self.head = Some(deployment);
-                CasOutcome::Deployed
+                    Ok(list) => match list.first() {
+                        Some(newest) if same_version_set(&newest.versions, versions) => {
+                            self.head = Some(newest.clone());
+                            CasOutcome::Deployed
+                        }
+                        _ => CasOutcome::Failed(
+                            "the deployment answer had no id and the deployments list does not show the requested versions"
+                                .into(),
+                        ),
+                    },
+                    Err(e) => CasOutcome::Failed(format!(
+                        "the deployment answer had no id and the deployments list could not be read: {e}"
+                    )),
+                }
             }
-            Err(e) => CasOutcome::Failed(e.to_string()),
+            Err(e) => {
+                let message = e.to_string();
+                if let Ok(list) = self
+                    .provider()
+                    .deployments(&self.permit.account, &self.permit.worker)
+                {
+                    if let Some(newest) = list.first() {
+                        if !same_deployment_id(newest, &expected)
+                            && same_version_set(&newest.versions, versions)
+                        {
+                            self.head = Some(newest.clone());
+                            return CasOutcome::Applied;
+                        }
+                    }
+                }
+                CasOutcome::Failed(message)
+            }
         }
     }
 
     fn cas_mismatch(&mut self, old: Option<String>, new: Option<String>) -> Result<RunResult> {
         self.fail("cas", "the Worker changed under this run");
         self.failure("failed", old, new, "the Worker changed under this run")
+    }
+
+    fn state_conflict(&mut self, detail: String) -> Result<RunResult> {
+        self.fail("restore", detail);
+        let description = format!(
+            "state_conflict: the unfinished-run state file {} requires an operator decision",
+            self.state_path.display()
+        );
+        self.finish(
+            "state_conflict",
+            None,
+            None,
+            Some((StatusState::Failure, description)),
+        )
     }
 
     fn serving_now(&mut self) -> String {
@@ -319,23 +392,31 @@ impl<'a> Runner<'a> {
         let retry_delays = [1u64, 4, 10];
         let mut last_error = String::from("deploy failed");
         let mut deployed = false;
+        let mut secret_changed = false;
         for attempt in 0..=retry_delays.len() {
             if attempt > 0 {
                 (self.wait)(Duration::from_secs(retry_delays[attempt - 1]));
             }
-            match self.cas_deploy(&[(old.to_owned(), 100.0)], "rollback") {
-                CasOutcome::Deployed => {
+            match self.cas_deploy(&[(old.to_owned(), 100.0)]) {
+                CasOutcome::Deployed | CasOutcome::Applied => {
                     deployed = true;
                     break;
                 }
                 CasOutcome::Mismatch => {
                     last_error = "the Worker changed under this run".into();
-                    break;
                 }
-                CasOutcome::Failed(error) => last_error = error,
+                CasOutcome::Failed(error) => {
+                    if is_secret_changed_refusal(&error) {
+                        secret_changed = true;
+                        last_error = error;
+                        break;
+                    }
+                    last_error = error;
+                }
             }
         }
         if deployed {
+            self.state_confirmed = true;
             self.ok("rollback", format!("deployed {old} at 100%"));
             let description = reason.unwrap_or_else(|| outcome.to_owned());
             return self.finish(
@@ -346,17 +427,32 @@ impl<'a> Runner<'a> {
             );
         }
         let serving = self.serving_now();
-        self.fail(
-            "rollback",
-            format!("rollback to {old} failed after 3 retries ({last_error}); serving {serving}"),
-        );
-        let description = format!("rollback_failed: {serving} is serving");
+        let detail = if secret_changed {
+            format!(
+                "rollback to {old} refused because a secret changed since {old} was deployed; an operator must decide (cidd does not force the rollback); serving {serving}"
+            )
+        } else {
+            format!("rollback to {old} failed after 3 retries ({last_error}); serving {serving}")
+        };
+        self.fail("rollback", detail);
+        let description = if secret_changed {
+            format!(
+                "rollback_failed: a secret changed since {old} was deployed, an operator must decide; {serving} is serving"
+            )
+        } else {
+            format!("rollback_failed: {serving} is serving")
+        };
         self.finish(
             "rollback_failed",
             Some(old.to_owned()),
             Some(new.to_owned()),
             Some((StatusState::Failure, description)),
         )
+    }
+
+    fn interrupted_rollback(&mut self, old: &str, new: &str) -> Result<RunResult> {
+        self.fail("interrupt", "interrupted by SIGTERM/SIGINT");
+        self.rollback_after_failure(old, new, "interrupted", None)
     }
 
     fn interrupt_if_requested(
@@ -468,6 +564,51 @@ fn not_permitted(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn early_failure(
+    deps: &Dependencies<'_>,
+    repo: &RepoId,
+    commit: &str,
+    target_name: &str,
+    worker: &str,
+    program: &str,
+    run: &str,
+    started: String,
+    lock_step: Option<Step>,
+    failed_step: &str,
+    detail: String,
+) -> Result<RunResult> {
+    let mut journal = Journal::new(
+        repo.to_string(),
+        commit.to_owned(),
+        target_name.to_owned(),
+        worker.to_owned(),
+        run.to_owned(),
+        "cloudflare-worker",
+        started,
+    );
+    if let Some(step) = lock_step {
+        journal.steps.push(step);
+    }
+    journal.steps.push(Step::failed(failed_step, detail));
+    journal.finish("failed", None, None);
+    publish_journal(
+        deps,
+        repo,
+        commit,
+        target_name,
+        program,
+        run,
+        &journal,
+        Some((StatusState::Failure, "failed".to_owned())),
+    )?;
+    Ok(RunResult {
+        journal,
+        ok: false,
+        dry_run: false,
+    })
+}
+
 pub fn validate_run_id(value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 64
@@ -504,7 +645,10 @@ pub fn validate_commit(value: &str) -> Result<()> {
 }
 
 fn is_commit(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn short_version(id: &str) -> String {
@@ -557,10 +701,30 @@ fn describe_deployment(deployment: &Deployment) -> String {
     parts.join(", ")
 }
 
-fn is_old_at_100(deployment: &Deployment, old: &str) -> bool {
-    deployment.versions.len() == 1
-        && deployment.versions[0].version_id == old
-        && deployment.versions[0].percentage == 100.0
+fn same_deployment_id(a: &Deployment, b: &Deployment) -> bool {
+    !a.id.is_empty() && a.id == b.id
+}
+
+fn same_version_set(actual: &[crate::cloudflare::Version], requested: &[(String, f64)]) -> bool {
+    let mut actual: Vec<(String, u64)> = actual
+        .iter()
+        .map(|v| (v.version_id.clone(), v.percentage.to_bits()))
+        .collect();
+    let mut requested: Vec<(String, u64)> = requested
+        .iter()
+        .map(|(id, percentage)| (id.clone(), percentage.to_bits()))
+        .collect();
+    actual.sort();
+    actual.dedup();
+    requested.sort();
+    requested.dedup();
+    actual == requested
+}
+
+fn is_secret_changed_refusal(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("10220")
+        || (lower.contains("secret") && (lower.contains("changed") || lower.contains("modified")))
 }
 
 fn identity_url(permit: &PermitTarget, target: &Target) -> String {
@@ -692,6 +856,23 @@ pub fn deliver<F>(
 where
     F: FnOnce(&PermitTarget) -> Result<Box<dyn Provider>>,
 {
+    let start = Instant::now();
+    let clock = || start.elapsed();
+    deliver_with_clock(req, deps, make_provider, uploader, wait, &clock)
+}
+
+/// Deliver one release using an injected elapsed-time clock (tests use a virtual clock).
+pub fn deliver_with_clock<'a, F>(
+    req: &'a DeliverRequest,
+    deps: &'a Dependencies<'a>,
+    make_provider: F,
+    uploader: &'a dyn Uploader,
+    wait: &'a dyn Fn(Duration),
+    clock: &'a dyn Fn() -> Duration,
+) -> Result<RunResult>
+where
+    F: FnOnce(&PermitTarget) -> Result<Box<dyn Provider>>,
+{
     validate_run_id(&req.run)?;
     validate_target_name(&req.target)?;
     validate_commit(&req.commit)?;
@@ -709,12 +890,83 @@ where
     let lock_path = req
         .state_dir
         .join(format!("{}__{}.lock", permit.account, permit.worker));
-    let lock = acquire_lock(&lock_path)?;
-    let lock_step = Step::ok("lock", format!("exclusive lock {}", lock_path.display()));
+    let lock = match acquire_lock(&lock_path) {
+        Ok(lock) => lock,
+        Err(e) => {
+            return early_failure(
+                deps,
+                &req.repo,
+                &req.commit,
+                &req.target,
+                &permit.worker,
+                &permit.program,
+                &req.run,
+                started,
+                None,
+                "lock",
+                e.to_string(),
+            );
+        }
+    };
+    let lock_step = Step::ok(
+        "lock",
+        format!("exclusive lock for Worker {}", permit.worker),
+    );
 
-    let raw = read_declaration(deps, &req.repo, &req.commit)?;
-    let declaration = decl::Declaration::parse(&raw)?;
-    let target = declaration.target(&req.target)?.clone();
+    let raw = match read_declaration(deps, &req.repo, &req.commit) {
+        Ok(raw) => raw,
+        Err(e) => {
+            return early_failure(
+                deps,
+                &req.repo,
+                &req.commit,
+                &req.target,
+                &permit.worker,
+                &permit.program,
+                &req.run,
+                started.clone(),
+                Some(lock_step.clone()),
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
+    let declaration = match decl::Declaration::parse(&raw) {
+        Ok(declaration) => declaration,
+        Err(e) => {
+            return early_failure(
+                deps,
+                &req.repo,
+                &req.commit,
+                &req.target,
+                &permit.worker,
+                &permit.program,
+                &req.run,
+                started.clone(),
+                Some(lock_step.clone()),
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
+    let target = match declaration.target(&req.target) {
+        Ok(target) => target.clone(),
+        Err(e) => {
+            return early_failure(
+                deps,
+                &req.repo,
+                &req.commit,
+                &req.target,
+                &permit.worker,
+                &permit.program,
+                &req.run,
+                started.clone(),
+                Some(lock_step.clone()),
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
 
     let mut journal = Journal::new(
         repository.clone(),
@@ -746,12 +998,14 @@ where
         uploader: Some(uploader),
         deadline: Duration::from_secs(req.deadline_secs),
         wait,
+        clock,
         provider: None,
         journal,
         _lock: lock,
         head: None,
         state_path,
         state_active: false,
+        state_confirmed: false,
         state_old: None,
         state_new: None,
         interrupt,
@@ -799,46 +1053,55 @@ where
         {
             Ok(state) => state,
             Err(e) => {
-                r.fail("restore", format!("cannot read unfinished run state: {e}"));
+                let path = r.state_path.display().to_string();
+                return r.state_conflict(format!(
+                    "cannot read unfinished run state file {path}: {e}; an operator must decide (remove or repair the file)"
+                ));
+            }
+        };
+        let newest_contains_new = deployments.first().is_some_and(|deployment| {
+            deployment
+                .versions
+                .iter()
+                .any(|version| version.version_id == state.new)
+        });
+        if !newest_contains_new {
+            let path = r.state_path.display().to_string();
+            let newest = deployments
+                .first()
+                .map(describe_deployment)
+                .unwrap_or_else(|| "unknown".into());
+            return r.state_conflict(format!(
+                "unfinished run state file {path} says the unfinished run {} left {} in place, but the newest deployment ({newest}) does not contain {}; an operator must decide (remove the state file or resolve the deployment)",
+                state.run, state.new, state.new
+            ));
+        }
+        r.head = deployments.first().cloned();
+        match r.cas_deploy(&[(state.old.clone(), 100.0)]) {
+            CasOutcome::Deployed | CasOutcome::Applied => {
+                r.ok(
+                    "restore",
+                    format!(
+                        "restored {} at 100% from unfinished run {}",
+                        state.old, state.run
+                    ),
+                );
+            }
+            CasOutcome::Mismatch => {
+                return r.cas_mismatch(Some(state.old), Some(state.new));
+            }
+            CasOutcome::Failed(e) => {
+                r.fail("restore", e);
+                return r.failure("failed", Some(state.old), Some(state.new), "failed");
+            }
+        }
+        deployments = match r.provider().deployments(&permit.account, &permit.worker) {
+            Ok(deployments) => deployments,
+            Err(e) => {
+                r.fail("current", e.to_string());
                 return r.failure("failed", None, None, "failed");
             }
         };
-        r.head = deployments.first().cloned();
-        let already = deployments
-            .first()
-            .is_some_and(|deployment| is_old_at_100(deployment, &state.old));
-        if !already {
-            match r.cas_deploy(&[(state.old.clone(), 100.0)], "restore") {
-                CasOutcome::Deployed => {
-                    r.ok(
-                        "restore",
-                        format!(
-                            "restored {} at 100% from unfinished run {}",
-                            state.old, state.run
-                        ),
-                    );
-                }
-                CasOutcome::Mismatch => {
-                    return r.cas_mismatch(Some(state.old), Some(state.new));
-                }
-                CasOutcome::Failed(e) => {
-                    r.fail("restore", e);
-                    return r.failure("failed", Some(state.old), Some(state.new), "failed");
-                }
-            }
-            deployments = match r.provider().deployments(&permit.account, &permit.worker) {
-                Ok(deployments) => deployments,
-                Err(e) => {
-                    r.fail("current", e.to_string());
-                    return r.failure("failed", None, None, "failed");
-                }
-            };
-        } else {
-            r.ok(
-                "restore",
-                format!("unfinished run {} left {} at 100%", state.run, state.old),
-            );
-        }
         let _ = fs::remove_file(&r.state_path);
     }
 
@@ -1006,8 +1269,24 @@ where
     if req.dry_run {
         return r.finish("dry_run", Some(old), Some(new_version), None);
     }
-    if let Some(result) = r.interrupt_if_requested(Some(&old), Some(&new_version)) {
-        return result;
+    if r.interrupt.load(Ordering::SeqCst) {
+        r.fail("interrupt", "interrupted by SIGTERM/SIGINT");
+        return r.finish(
+            "interrupted",
+            Some(old),
+            Some(new_version),
+            Some((StatusState::Failure, "interrupted".into())),
+        );
+    }
+    let pending = NewStatus {
+        state: StatusState::Pending,
+        context: journal::status_context(&target.name),
+        description: format!("delivering {}", uploader::version_tag(&req.commit)),
+        target_url: None,
+    };
+    if let Err(e) = deps.api.set_status(&req.repo, &req.commit, &pending) {
+        r.fail("status", e.to_string());
+        return r.failure("failed", Some(old), Some(new_version), "failed");
     }
 
     r.state_old = Some(old.clone());
@@ -1017,11 +1296,17 @@ where
         return r.failure("failed", Some(old), Some(new_version), "failed");
     }
 
-    match r.cas_deploy(&[(old.clone(), 100.0), (new_version.clone(), 0.0)], "stage") {
+    match r.cas_deploy(&[(old.clone(), 100.0), (new_version.clone(), 0.0)]) {
         CasOutcome::Deployed => {
             r.ok(
                 "stage",
                 format!("staged {old} at 100% and {new_version} at 0%"),
+            );
+        }
+        CasOutcome::Applied => {
+            r.ok(
+                "stage",
+                format!("staged {old} at 100% and {new_version} at 0% (answer lost; confirmed by the deployments list)"),
             );
         }
         CasOutcome::Mismatch => {
@@ -1039,24 +1324,45 @@ where
     r.update_state("verify");
     let url = identity_url(&permit, &target);
     let needles = [req.commit.as_str(), new_version.as_str()];
-    if let Err(e) = checks::wait_for_identity(
+    let clock = r.clock;
+    let wait_fn = r.wait;
+    let interrupt_flag = r.interrupt.clone();
+    let verify_start = clock();
+    let wait_result = checks::wait_for_identity(
         deps.http,
         &url,
         &permit.worker,
         Some(&new_version),
         &needles,
         r.deadline,
-        wait,
-    ) {
+        wait_fn,
+        clock,
+        Some(interrupt_flag.as_ref()),
+    );
+    if let Err(e) = wait_result {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return r.interrupted_rollback(&old, &new_version);
+        }
         r.fail("verify", e.clone());
         return r.rollback_after_failure(&old, &new_version, "stopped", Some(e));
     }
-    if let Err(e) = checks::verify_checks(
+    let remaining = r
+        .deadline
+        .saturating_sub(clock().saturating_sub(verify_start));
+    let checks_result = checks::verify_checks(
         deps.http,
         &target.checks,
         &permit.worker,
         Some(&new_version),
-    ) {
+        remaining,
+        wait_fn,
+        clock,
+        Some(interrupt_flag.as_ref()),
+    );
+    if let Err(e) = checks_result {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return r.interrupted_rollback(&old, &new_version);
+        }
         r.fail("verify", e.to_string());
         return r.rollback_after_failure(&old, &new_version, "stopped", None);
     }
@@ -1069,9 +1375,18 @@ where
     }
 
     r.update_state("promote");
-    match r.cas_deploy(&[(new_version.clone(), 100.0)], "promote") {
+    match r.cas_deploy(&[(new_version.clone(), 100.0)]) {
         CasOutcome::Deployed => {
             r.ok("promote", format!("deployed {new_version} at 100%"));
+        }
+        CasOutcome::Applied => {
+            r.fail(
+                "promote",
+                format!(
+                    "the promote answer was lost although the deployments list shows {new_version} at 100%; rolling back"
+                ),
+            );
+            return r.rollback_after_failure(&old, &new_version, "rolled_back", None);
         }
         CasOutcome::Mismatch => {
             return r.cas_mismatch(Some(old), Some(new_version));
@@ -1086,19 +1401,42 @@ where
     }
 
     r.update_state("verify_promoted");
-    if let Err(e) = checks::wait_for_identity(
+    let verify_start = clock();
+    let wait_result = checks::wait_for_identity(
         deps.http,
         &url,
         &permit.worker,
         None,
         &needles,
         r.deadline,
-        wait,
-    ) {
+        wait_fn,
+        clock,
+        Some(interrupt_flag.as_ref()),
+    );
+    if let Err(e) = wait_result {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return r.interrupted_rollback(&old, &new_version);
+        }
         r.fail("verify_promoted", e);
         return r.rollback_after_failure(&old, &new_version, "rolled_back", None);
     }
-    if let Err(e) = checks::verify_checks(deps.http, &target.checks, &permit.worker, None) {
+    let remaining = r
+        .deadline
+        .saturating_sub(clock().saturating_sub(verify_start));
+    let checks_result = checks::verify_checks(
+        deps.http,
+        &target.checks,
+        &permit.worker,
+        None,
+        remaining,
+        wait_fn,
+        clock,
+        Some(interrupt_flag.as_ref()),
+    );
+    if let Err(e) = checks_result {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return r.interrupted_rollback(&old, &new_version);
+        }
         r.fail("verify_promoted", e.to_string());
         return r.rollback_after_failure(&old, &new_version, "rolled_back", None);
     }
@@ -1131,6 +1469,22 @@ pub fn rollback<F>(
 where
     F: FnOnce(&PermitTarget) -> Result<Box<dyn Provider>>,
 {
+    let start = Instant::now();
+    let clock = || start.elapsed();
+    rollback_with_clock(req, deps, make_provider, wait, &clock)
+}
+
+/// Roll back by hand using an injected elapsed-time clock.
+pub fn rollback_with_clock<'a, F>(
+    req: &'a RollbackRequest,
+    deps: &'a Dependencies<'a>,
+    make_provider: F,
+    wait: &'a dyn Fn(Duration),
+    clock: &'a dyn Fn() -> Duration,
+) -> Result<RunResult>
+where
+    F: FnOnce(&PermitTarget) -> Result<Box<dyn Provider>>,
+{
     validate_run_id(&req.run)?;
     validate_target_name(&req.target)?;
     validate_commit(&req.commit)?;
@@ -1153,12 +1507,83 @@ where
     let lock_path = req
         .state_dir
         .join(format!("{}__{}.lock", permit.account, permit.worker));
-    let lock = acquire_lock(&lock_path)?;
-    let lock_step = Step::ok("lock", format!("exclusive lock {}", lock_path.display()));
+    let lock = match acquire_lock(&lock_path) {
+        Ok(lock) => lock,
+        Err(e) => {
+            return early_failure(
+                deps,
+                &req.repo,
+                &req.commit,
+                &req.target,
+                &permit.worker,
+                &permit.program,
+                &req.run,
+                started,
+                None,
+                "lock",
+                e.to_string(),
+            );
+        }
+    };
+    let lock_step = Step::ok(
+        "lock",
+        format!("exclusive lock for Worker {}", permit.worker),
+    );
 
-    let raw = read_declaration(deps, &req.repo, &req.commit)?;
-    let declaration = decl::Declaration::parse(&raw)?;
-    let target = declaration.target(&req.target)?.clone();
+    let raw = match read_declaration(deps, &req.repo, &req.commit) {
+        Ok(raw) => raw,
+        Err(e) => {
+            return early_failure(
+                deps,
+                &req.repo,
+                &req.commit,
+                &req.target,
+                &permit.worker,
+                &permit.program,
+                &req.run,
+                started.clone(),
+                Some(lock_step.clone()),
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
+    let declaration = match decl::Declaration::parse(&raw) {
+        Ok(declaration) => declaration,
+        Err(e) => {
+            return early_failure(
+                deps,
+                &req.repo,
+                &req.commit,
+                &req.target,
+                &permit.worker,
+                &permit.program,
+                &req.run,
+                started.clone(),
+                Some(lock_step.clone()),
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
+    let target = match declaration.target(&req.target) {
+        Ok(target) => target.clone(),
+        Err(e) => {
+            return early_failure(
+                deps,
+                &req.repo,
+                &req.commit,
+                &req.target,
+                &permit.worker,
+                &permit.program,
+                &req.run,
+                started.clone(),
+                Some(lock_step.clone()),
+                "declaration",
+                e.to_string(),
+            );
+        }
+    };
 
     let mut journal = Journal::new(
         repository,
@@ -1190,12 +1615,14 @@ where
         uploader: None,
         deadline: Duration::from_secs(req.deadline_secs),
         wait,
+        clock,
         provider: None,
         journal,
         _lock: lock,
         head: None,
         state_path,
         state_active: false,
+        state_confirmed: false,
         state_old: None,
         state_new: None,
         interrupt,
@@ -1239,9 +1666,18 @@ where
     r.head = Some(newest.clone());
     r.ok("current", format!("current deployment {current}"));
 
-    match r.cas_deploy(&[(req.to_version.clone(), 100.0)], "rollback") {
+    match r.cas_deploy(&[(req.to_version.clone(), 100.0)]) {
         CasOutcome::Deployed => {
             r.ok("rollback", format!("deployed {} at 100%", req.to_version));
+        }
+        CasOutcome::Applied => {
+            r.ok(
+                "rollback",
+                format!(
+                    "deployed {} at 100% (answer lost; confirmed by the deployments list)",
+                    req.to_version
+                ),
+            );
         }
         CasOutcome::Mismatch => {
             return r.cas_mismatch(Some(current), Some(req.to_version.clone()));
@@ -1267,15 +1703,22 @@ where
         needles.push(commit.as_str());
     }
     let url = identity_url(&permit, &target);
-    if let Err(e) = checks::wait_for_identity(
+    let clock = r.clock;
+    let wait_fn = r.wait;
+    let interrupt_flag = r.interrupt.clone();
+    let verify_start = clock();
+    let wait_result = checks::wait_for_identity(
         deps.http,
         &url,
         &permit.worker,
         None,
         &needles,
         r.deadline,
-        wait,
-    ) {
+        wait_fn,
+        clock,
+        Some(interrupt_flag.as_ref()),
+    );
+    if let Err(e) = wait_result {
         r.fail("verify", e);
         return r.failure(
             "failed",
@@ -1284,7 +1727,19 @@ where
             "failed",
         );
     }
-    if let Err(e) = checks::verify_checks(deps.http, &target.checks, &permit.worker, None) {
+    let remaining = r
+        .deadline
+        .saturating_sub(clock().saturating_sub(verify_start));
+    if let Err(e) = checks::verify_checks(
+        deps.http,
+        &target.checks,
+        &permit.worker,
+        None,
+        remaining,
+        wait_fn,
+        clock,
+        Some(interrupt_flag.as_ref()),
+    ) {
         r.fail("verify", e.to_string());
         return r.failure(
             "failed",
@@ -1300,6 +1755,34 @@ where
             req.to_version
         ),
     );
+
+    match fs::remove_file(&r.state_path) {
+        Ok(()) => r.ok(
+            "state",
+            format!(
+                "cleared unfinished-run state file {} after the confirmed rollback",
+                r.state_path.display()
+            ),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            r.ok("state", "no unfinished-run state file to clear");
+        }
+        Err(e) => {
+            r.fail(
+                "state",
+                format!(
+                    "cannot clear unfinished-run state file {}: {e}",
+                    r.state_path.display()
+                ),
+            );
+            return r.failure(
+                "failed",
+                Some(current),
+                Some(req.to_version.clone()),
+                "failed",
+            );
+        }
+    }
 
     let description = format!("{} {} live", permit.worker, short_version(&req.to_version));
     r.finish(
@@ -1406,7 +1889,7 @@ mod tests {
 
     struct FakeApi {
         forge: Forge,
-        declaration: Vec<u8>,
+        declaration: Mutex<Option<Vec<u8>>>,
         statuses: Mutex<Vec<NewStatus>>,
         files: Mutex<HashMap<String, Vec<u8>>>,
         gets: Mutex<Vec<String>>,
@@ -1421,7 +1904,7 @@ mod tests {
         fn new(declaration: &str) -> Self {
             Self {
                 forge: Forge::new(Kind::Forgejo, "https://forge.example").unwrap(),
-                declaration: declaration.as_bytes().to_vec(),
+                declaration: Mutex::new(Some(declaration.as_bytes().to_vec())),
                 statuses: Mutex::new(Vec::new()),
                 files: Mutex::new(HashMap::new()),
                 gets: Mutex::new(Vec::new()),
@@ -1467,6 +1950,12 @@ mod tests {
         fn fail_compare_404(&self) {
             *self.compare_404.lock().unwrap() = true;
         }
+        fn remove_declaration(&self) {
+            *self.declaration.lock().unwrap() = None;
+        }
+        fn set_declaration(&self, text: &str) {
+            *self.declaration.lock().unwrap() = Some(text.as_bytes().to_vec());
+        }
     }
 
     impl Api for FakeApi {
@@ -1477,7 +1966,7 @@ mod tests {
         fn file(&self, _repo: &RepoId, path: &str, _rev: &str) -> cidf::Result<Option<Vec<u8>>> {
             assert_eq!(path, ".ci/delivery.toml");
             *self.file_calls.lock().unwrap() += 1;
-            Ok(Some(self.declaration.clone()))
+            Ok(self.declaration.lock().unwrap().clone())
         }
 
         fn set_status(
@@ -1548,6 +2037,11 @@ mod tests {
         calls: Arc<Mutex<Vec<DeployCall>>>,
         commits: Arc<Mutex<HashMap<String, String>>>,
         fail_versions: Arc<Mutex<Vec<VersionList>>>,
+        fail_secret_versions: Arc<Mutex<Vec<VersionList>>>,
+        lost_answer_versions: Arc<Mutex<Vec<VersionList>>>,
+        idless_answer_versions: Arc<Mutex<Vec<VersionList>>>,
+        sort_list_versions: Arc<Mutex<bool>>,
+        fraction_list_created_on: Arc<Mutex<bool>>,
         external_after_deploy: Arc<Mutex<Option<VersionList>>>,
         interrupt_after_deploy: Arc<Mutex<Option<Arc<AtomicBool>>>>,
         next_id: Arc<Mutex<usize>>,
@@ -1560,10 +2054,21 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 commits: Arc::new(Mutex::new(HashMap::new())),
                 fail_versions: Arc::new(Mutex::new(Vec::new())),
+                fail_secret_versions: Arc::new(Mutex::new(Vec::new())),
+                lost_answer_versions: Arc::new(Mutex::new(Vec::new())),
+                idless_answer_versions: Arc::new(Mutex::new(Vec::new())),
+                sort_list_versions: Arc::new(Mutex::new(false)),
+                fraction_list_created_on: Arc::new(Mutex::new(false)),
                 external_after_deploy: Arc::new(Mutex::new(None)),
                 interrupt_after_deploy: Arc::new(Mutex::new(None)),
                 next_id: Arc::new(Mutex::new(0)),
             }
+        }
+        fn pattern(versions: &[(&str, f64)]) -> VersionList {
+            versions
+                .iter()
+                .map(|(id, p)| ((*id).to_owned(), *p))
+                .collect()
         }
         fn calls(&self) -> Vec<VersionList> {
             self.calls
@@ -1580,20 +2085,37 @@ mod tests {
                 .insert(version_id.to_owned(), commit.to_owned());
         }
         fn set_fail_versions(&self, versions: &[(&str, f64)]) {
-            self.fail_versions.lock().unwrap().push(
-                versions
-                    .iter()
-                    .map(|(id, p)| ((*id).to_owned(), *p))
-                    .collect(),
-            );
+            self.fail_versions
+                .lock()
+                .unwrap()
+                .push(Self::pattern(versions));
+        }
+        fn set_fail_secret_versions(&self, versions: &[(&str, f64)]) {
+            self.fail_secret_versions
+                .lock()
+                .unwrap()
+                .push(Self::pattern(versions));
+        }
+        fn set_lost_answer_versions(&self, versions: &[(&str, f64)]) {
+            self.lost_answer_versions
+                .lock()
+                .unwrap()
+                .push(Self::pattern(versions));
+        }
+        fn set_idless_answer_versions(&self, versions: &[(&str, f64)]) {
+            self.idless_answer_versions
+                .lock()
+                .unwrap()
+                .push(Self::pattern(versions));
+        }
+        fn sort_list_versions_by_percentage(&self) {
+            *self.sort_list_versions.lock().unwrap() = true;
+        }
+        fn fraction_list_created_on(&self) {
+            *self.fraction_list_created_on.lock().unwrap() = true;
         }
         fn external_after_next(&self, versions: &[(&str, f64)]) {
-            *self.external_after_deploy.lock().unwrap() = Some(
-                versions
-                    .iter()
-                    .map(|(id, p)| ((*id).to_owned(), *p))
-                    .collect(),
-            );
+            *self.external_after_deploy.lock().unwrap() = Some(Self::pattern(versions));
         }
         fn interrupt_after_next(&self, flag: Arc<AtomicBool>) {
             *self.interrupt_after_deploy.lock().unwrap() = Some(flag);
@@ -1602,7 +2124,20 @@ mod tests {
 
     impl Provider for FakeProvider {
         fn deployments(&self, _account: &str, _worker: &str) -> Result<Vec<Deployment>> {
-            Ok(self.deployments.lock().unwrap().clone())
+            let mut list = self.deployments.lock().unwrap().clone();
+            for deployment in &mut list {
+                if *self.sort_list_versions.lock().unwrap() {
+                    deployment.versions.sort_by(|a, b| {
+                        a.percentage
+                            .partial_cmp(&b.percentage)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                }
+                if *self.fraction_list_created_on.lock().unwrap() {
+                    deployment.created_on = deployment.created_on.replace('Z', ".123456Z");
+                }
+            }
+            Ok(list)
         }
 
         fn deploy(
@@ -1616,6 +2151,18 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((versions.to_vec(), message.to_owned()));
+            if self
+                .fail_secret_versions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|pattern| pattern == versions)
+            {
+                return Err(Error::Cloudflare {
+                    code: 10220,
+                    message: "The following secrets have changed: API_TOKEN".into(),
+                });
+            }
             if self
                 .fail_versions
                 .lock()
@@ -1653,6 +2200,26 @@ mod tests {
             }
             if let Some(flag) = self.interrupt_after_deploy.lock().unwrap().take() {
                 flag.store(true, Ordering::SeqCst);
+            }
+            if self
+                .lost_answer_versions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|pattern| pattern == versions)
+            {
+                return Err(Error::Http("request failed: timed out".into()));
+            }
+            if self
+                .idless_answer_versions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|pattern| pattern == versions)
+            {
+                let mut idless = written;
+                idless.id.clear();
+                return Ok(idless);
             }
             Ok(written)
         }
@@ -1799,6 +2366,7 @@ mod tests {
         calls: Arc<Mutex<Vec<UploadRequest>>>,
         fail: Option<String>,
         version: String,
+        interrupt_after: Option<Arc<AtomicBool>>,
     }
 
     impl FakeUploader {
@@ -1807,6 +2375,7 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 fail: None,
                 version: version.to_owned(),
+                interrupt_after: None,
             }
         }
         fn calls(&self) -> Vec<UploadRequest> {
@@ -1817,6 +2386,9 @@ mod tests {
     impl Uploader for FakeUploader {
         fn upload(&self, req: &UploadRequest) -> Result<String> {
             self.calls.lock().unwrap().push(req.clone());
+            if let Some(flag) = &self.interrupt_after {
+                flag.store(true, Ordering::SeqCst);
+            }
             match &self.fail {
                 Some(message) => Err(Error::Uploader(message.clone())),
                 None => Ok(self.version.clone()),
@@ -1894,12 +2466,19 @@ mod tests {
 
         fn run(&self, wait: &dyn Fn(Duration)) -> Result<RunResult> {
             let provider = self.provider.clone();
-            deliver(
+            let elapsed = Mutex::new(Duration::ZERO);
+            let clock = || *elapsed.lock().unwrap();
+            let timed_wait = |duration: Duration| {
+                *elapsed.lock().unwrap() += duration;
+                wait(duration);
+            };
+            deliver_with_clock(
                 &self.req,
                 &self.deps(),
                 move |_permit| Ok(Box::new(provider.clone()) as Box<dyn Provider>),
                 &self.uploader,
-                wait,
+                &timed_wait,
+                &clock,
             )
         }
     }
@@ -1960,16 +2539,22 @@ mod tests {
         assert_eq!(calls[1], vec![(NEW_VERSION.to_owned(), 100.0)]);
 
         let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Success);
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].state, StatusState::Pending);
         assert_eq!(statuses[0].context, "delivery/site");
-        assert_eq!(statuses[0].description, "site new-vers live");
+        assert_eq!(
+            statuses[0].description,
+            format!("delivering {}", &COMMIT[..12])
+        );
+        assert_eq!(statuses[1].state, StatusState::Success);
+        assert_eq!(statuses[1].context, "delivery/site");
+        assert_eq!(statuses[1].description, "site new-vers live");
         let events = fixture.api.events();
         let put_pos = events
             .iter()
             .position(|e| e == "put:delivery-site-run-42.json")
             .unwrap();
-        let status_pos = events.iter().position(|e| e == "status").unwrap();
+        let status_pos = events.iter().rposition(|e| e == "status").unwrap();
         assert!(
             put_pos < status_pos,
             "journal must be uploaded before status"
@@ -2189,8 +2774,8 @@ mod tests {
         assert!(!result.ok);
         assert_eq!(result.journal.outcome, "stopped");
         let waits = waits.into_inner();
-        assert_eq!(waits.len(), 11, "{waits:?}");
         assert_eq!(waits.iter().sum::<Duration>(), Duration::from_secs(120));
+        assert!(waits.iter().all(|delay| *delay <= Duration::from_secs(1)));
         let reason = "the new version did not answer within 120 s";
         let verify = result
             .journal
@@ -2201,9 +2786,10 @@ mod tests {
         assert!(!verify.ok);
         assert!(verify.detail.contains(reason), "{}", verify.detail);
         let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-        assert_eq!(statuses[0].description, reason);
+        assert_eq!(statuses.len(), 2);
+        let last = statuses.last().unwrap();
+        assert_eq!(last.state, StatusState::Failure);
+        assert_eq!(last.description, reason);
         let calls = fixture.provider.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(
@@ -2245,10 +2831,9 @@ mod tests {
         let result = fixture.run(&wait).unwrap();
         assert!(result.ok);
         assert_eq!(result.journal.outcome, "delivered");
-        assert_eq!(
-            waits.into_inner(),
-            vec![Duration::from_secs(1), Duration::from_secs(2)]
-        );
+        let waits = waits.into_inner();
+        assert_eq!(waits.iter().sum::<Duration>(), Duration::from_secs(3));
+        assert!(waits.iter().all(|delay| *delay <= Duration::from_secs(1)));
         let calls = fixture.provider.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1], vec![(NEW_VERSION.to_owned(), 100.0)]);
@@ -2290,9 +2875,9 @@ mod tests {
         assert_eq!(calls[1], vec![(NEW_VERSION.to_owned(), 100.0)]);
         assert_eq!(calls[2], vec![(OLD_VERSION.to_owned(), 100.0)]);
         let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-        assert_eq!(statuses[0].description, "rolled_back");
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses.last().unwrap().state, StatusState::Failure);
+        assert_eq!(statuses.last().unwrap().description, "rolled_back");
         let promoted = result
             .journal
             .steps
@@ -2341,13 +2926,13 @@ mod tests {
         let calls = fixture.provider.calls();
         assert_eq!(calls.len(), 6, "{calls:?}");
         let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert_eq!(statuses.len(), 2);
+        let last = statuses.last().unwrap();
+        assert_eq!(last.state, StatusState::Failure);
         assert!(
-            statuses[0].description.contains(NEW_VERSION)
-                && statuses[0].description.contains("serving"),
+            last.description.contains(NEW_VERSION) && last.description.contains("serving"),
             "{}",
-            statuses[0].description
+            last.description
         );
         let rollback = result
             .journal
@@ -2363,7 +2948,7 @@ mod tests {
             "{}",
             rollback.detail
         );
-        assert!(!fixture.state_file().exists());
+        assert!(fixture.state_file().exists());
     }
 
     #[test]
@@ -2403,10 +2988,11 @@ mod tests {
         assert!(!cas.ok);
         assert_eq!(cas.detail, "the Worker changed under this run");
         let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-        assert_eq!(statuses[0].description, "the Worker changed under this run");
-        assert!(!fixture.state_file().exists());
+        assert_eq!(statuses.len(), 2);
+        let last = statuses.last().unwrap();
+        assert_eq!(last.state, StatusState::Failure);
+        assert_eq!(last.description, "the Worker changed under this run");
+        assert!(fixture.state_file().exists());
     }
 
     #[test]
@@ -2481,9 +3067,9 @@ mod tests {
         );
         assert_eq!(calls[1], vec![(OLD_VERSION.to_owned(), 100.0)]);
         let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-        assert_eq!(statuses[0].description, "interrupted");
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses.last().unwrap().state, StatusState::Failure);
+        assert_eq!(statuses.last().unwrap().description, "interrupted");
         assert!(result
             .journal
             .steps
@@ -2638,9 +3224,9 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1], vec![(OLD_VERSION.to_owned(), 100.0)]);
         let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-        assert_eq!(statuses[0].description, "stopped");
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses.last().unwrap().state, StatusState::Failure);
+        assert_eq!(statuses.last().unwrap().description, "stopped");
         assert_eq!(journal_puts(&fixture.api).len(), 1);
     }
 
@@ -3012,6 +3598,15 @@ mod tests {
         );
         let commit_of_target = "a".repeat(40);
         fixture.provider.set_commit(OLD_VERSION, &commit_of_target);
+        fs::write(
+            fixture.state_file(),
+            serde_json::to_vec(&json!({
+                "run": "unfinished", "repository": "owner/repo", "commit": COMMIT,
+                "old": "older", "new": NEW_VERSION, "step": "verify_promoted"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let req = RollbackRequest {
             repo: fixture.req.repo.clone(),
             commit: COMMIT.to_owned(),
@@ -3049,5 +3644,359 @@ mod tests {
             .iter()
             .all(|request| has_override(request).is_none()));
         assert_eq!(journal_puts(&fixture.api).len(), 1);
+        assert!(!fixture.state_file().exists());
+        let state = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "state")
+            .unwrap();
+        assert!(state.ok);
+        assert!(
+            state.detail.contains("cleared") && state.detail.contains("state file"),
+            "{}",
+            state.detail
+        );
+    }
+
+    #[test]
+    fn version_order_in_the_list_does_not_break_the_compare_and_swap() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.provider.sort_list_versions_by_percentage();
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+    }
+
+    #[test]
+    fn created_on_precision_does_not_break_the_compare_and_swap() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.provider.fraction_list_created_on();
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+    }
+
+    #[test]
+    fn promote_applied_with_lost_answer_rolls_back_instead_of_leaving_it_serving() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture
+            .provider
+            .set_lost_answer_versions(&[(NEW_VERSION, 100.0)]);
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "rolled_back");
+        let newest = fixture.provider.deployments.lock().unwrap()[0].clone();
+        assert_eq!(version_at_100(&newest).unwrap(), OLD_VERSION);
+        assert!(!fixture.state_file().exists());
+    }
+
+    #[test]
+    fn a_stale_state_file_is_a_state_conflict_and_is_not_restored() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[("version-c", 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let state = json!({
+            "run": "crashed",
+            "repository": "owner/repo",
+            "commit": COMMIT,
+            "old": "version-a",
+            "new": "version-b",
+            "step": "promote"
+        });
+        fs::write(
+            fixture.state_file(),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "state_conflict");
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.state_file().exists());
+        let restore = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "restore")
+            .unwrap();
+        assert!(!restore.ok);
+        assert!(
+            restore.detail.contains("site.run.json")
+                && restore.detail.contains("operator must decide"),
+            "{}",
+            restore.detail
+        );
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert!(statuses[0].description.contains("state_conflict"));
+        assert_eq!(journal_puts(&fixture.api).len(), 1);
+    }
+
+    #[test]
+    fn idless_deployment_answer_adopts_the_list_entry_when_versions_match() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture
+            .provider
+            .set_idless_answer_versions(&[(OLD_VERSION, 100.0), (NEW_VERSION, 0.0)]);
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok, "{}", result.journal.outcome);
+        assert_eq!(result.journal.outcome, "delivered");
+        assert_eq!(fixture.provider.calls().len(), 2);
+    }
+
+    #[test]
+    fn secret_changed_rollback_refusal_ends_rollback_failed_for_an_operator() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            |request, _| {
+                if request.url == IDENTITY_URL {
+                    (200, format!("commit {COMMIT} version {NEW_VERSION}"))
+                } else if has_override(request).is_some() {
+                    (500, "bad".to_owned())
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        fixture
+            .provider
+            .set_fail_secret_versions(&[(OLD_VERSION, 100.0)]);
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "rollback_failed");
+        assert_eq!(fixture.provider.calls().len(), 2);
+        assert!(fixture.state_file().exists());
+        let statuses = fixture.api.statuses();
+        let last = statuses.last().unwrap();
+        assert_eq!(last.state, StatusState::Failure);
+        assert!(
+            last.description.contains("secret") && last.description.contains("operator"),
+            "{}",
+            last.description
+        );
+        let rollback = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "rollback")
+            .unwrap();
+        assert!(
+            rollback.detail.contains("secret") && rollback.detail.contains("operator"),
+            "{}",
+            rollback.detail
+        );
+    }
+
+    #[test]
+    fn interrupt_between_upload_and_stage_ends_interrupted_without_a_deployment_write() {
+        let mut fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.uploader.interrupt_after = Some(fixture.interrupt.clone());
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "interrupted");
+        assert!(fixture.provider.calls().is_empty());
+        assert_eq!(fixture.uploader.calls().len(), 1);
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert_eq!(statuses[0].description, "interrupted");
+    }
+
+    #[test]
+    fn missing_declaration_writes_a_failed_journal_and_status() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.api.remove_declaration();
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let declaration = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "declaration")
+            .unwrap();
+        assert!(!declaration.ok);
+        assert!(declaration.detail.contains("delivery.toml"));
+        let lock = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "lock")
+            .unwrap();
+        assert_eq!(lock.detail, "exclusive lock for Worker site");
+        assert!(!lock.detail.contains(ACCOUNT));
+        let puts = journal_puts(&fixture.api);
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].1, "site");
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+    }
+
+    #[test]
+    fn unparsable_declaration_and_undeclared_target_write_failed_journals() {
+        for (case, body, expect) in [
+            ("unparsable", "schema = [[[", "declaration"),
+            (
+                "undeclared",
+                "schema = 1\n\n[[target]]\nname = \"other\"\ndriver = \"cloudflare-worker\"\nprogram = \"site\"\n\n[[target.check]]\nurl = \"https://site.example.com/\"\nexpect = 200\n",
+                "target",
+            ),
+        ] {
+            let fixture = Fixture::new(
+                &decl_text(),
+                &permit_json(),
+                vec![deployment(&[(OLD_VERSION, 100.0)])],
+                identity_ok_responder,
+                false,
+            );
+            fixture.api.set_declaration(body);
+            let result = fixture.run(&noop).unwrap();
+            assert!(!result.ok, "{case}");
+            assert_eq!(result.journal.outcome, "failed", "{case}");
+            let failed = result
+                .journal
+                .steps
+                .iter()
+                .find(|s| s.step == "declaration" && !s.ok)
+                .unwrap();
+            assert!(
+                failed.detail.to_ascii_lowercase().contains(expect),
+                "{case}: {}",
+                failed.detail
+            );
+            let puts = journal_puts(&fixture.api);
+            assert_eq!(puts.len(), 1, "{case}");
+            assert_eq!(puts[0].1, "site", "{case}");
+            let statuses = fixture.api.statuses();
+            assert_eq!(statuses.len(), 1, "{case}");
+            assert_eq!(statuses[0].state, StatusState::Failure, "{case}");
+        }
+    }
+
+    #[test]
+    fn upper_case_commit_is_refused_at_input() {
+        let mut fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.req.commit = COMMIT.to_ascii_uppercase();
+        let error = fixture.run(&noop).unwrap_err().to_string();
+        assert!(error.contains("commit"), "{error}");
+        assert_eq!(fixture.api.file_calls(), 0);
+        assert!(fixture.api.puts().is_empty());
+        assert!(fixture.api.statuses().is_empty());
+        assert!(fixture.provider.calls().is_empty());
+    }
+
+    #[test]
+    fn rollback_cas_mismatch_is_retried_within_the_budget_and_keeps_state() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture
+            .provider
+            .external_after_next(&[("external-version", 100.0)]);
+        fixture
+            .provider
+            .interrupt_after_next(fixture.interrupt.clone());
+        let waits = RefCell::new(Vec::new());
+        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let result = fixture.run(&wait).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "rollback_failed");
+        assert_eq!(
+            waits.into_inner(),
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(4),
+                Duration::from_secs(10)
+            ]
+        );
+        assert_eq!(fixture.provider.calls().len(), 1);
+        assert!(fixture.state_file().exists());
+    }
+
+    #[test]
+    fn failing_declared_check_is_retried_before_failing_the_run() {
+        let check_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = check_calls.clone();
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            move |request, _| {
+                if request.url == IDENTITY_URL {
+                    (200, format!("commit {COMMIT} version {NEW_VERSION}"))
+                } else if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (500, "try again".to_owned())
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        let waits = RefCell::new(Vec::new());
+        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let result = fixture.run(&wait).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+        assert_eq!(
+            waits.into_inner().iter().sum::<Duration>(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(check_calls.load(Ordering::SeqCst), 3);
     }
 }

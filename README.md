@@ -145,8 +145,8 @@ cidd deliver --forge <url> --repo <owner/name> --commit <40hex> --target <name> 
 ```
 
 `--run` (letters, digits, `.`, `_`, `-`, at most 64) and `--target` are validated before anything else, including
-lock paths and journal names. `--expect-sums` is required in every mode, including `--mode ci`; the default mode
-is `operator`.
+lock paths and journal names. `--commit` must be exactly 40 lower-case hex characters (an upper-case commit is
+refused at input). `--expect-sums` is required in every mode, including `--mode ci`; the default mode is `operator`.
 
 The sums file must come from a source the repository cannot write, because a package that agrees only with itself
 proves nothing about who published it. On the operator's side that is the release builder's own journal (the
@@ -156,13 +156,19 @@ output. The three fetched files are checked against each other and against those
 Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detail:
 
 1. **lock**: takes the exclusive blocking lock `<state-dir>/<account>__<worker>.lock`, built only from validated
-   permit values. This locks per account and Worker, not per repository target.
+   permit values. This locks per account and Worker, not per repository target. The journal's `lock` step names
+   only the Worker, never the state directory or account.
 2. **declaration**: reads and validates `.ci/delivery.toml` at the commit, checks the target against the permit
-   (driver, program, check hosts).
+   (driver, program, check hosts). A missing or unparsable declaration, an undeclared target, or a lock error after
+   the permit was found uploads a failed journal (`failed` outcome, failure status) instead of returning without a
+   trace; the journal's package name is the permit's `program`.
 3. **restore**: if an unfinished-run state file `<state-dir>/<account>__<worker>.run.json` exists
-   (`{run, repository, commit, old, new, step}`), a run first restores the old version: if the newest deployment
-   is not `[old 100]`, it deploys `[old 100]` with compare-and-swap, journals a `restore` step, removes the stale
-   state file, and then continues normally.
+   (`{run, repository, commit, old, new, step}`), it is restored only when the newest deployment contains
+   `state.new` (what the unfinished run left): a run deploys `[old 100]` with compare-and-swap, journals a `restore`
+   step, removes the state file, and continues normally. Otherwise the run refuses with outcome `state_conflict`,
+   failure status and a failed `restore` step naming the state file and requiring an operator decision; it does not
+   deploy and it keeps the file. The state file is written atomically: a temporary file in the same directory,
+   `fsync`, rename, then `fsync` of the directory.
 4. **current**: reads the Worker's deployments; the newest deployment must have exactly one version at 100% and no
    split traffic. Percentages are read as `f64`. A split deployment in progress is refused. A Worker with no
    deployment at all is refused with
@@ -198,33 +204,57 @@ Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detai
    directly through `cidd::upload` (assets upload session and version upload); tests use a fake. The uploader
    refuses a module over 10 MiB and an asset over 25 MiB. With `--dry-run`, stops after this step with outcome
    `dry_run`, writes no status, journal upload or state file, and prints the journal to stdout.
-9. **stage**: writes the state file before staging, then with compare-and-swap posts deployment
-   `[{old, 100}, {new, 0}]` so the override header reaches the new version.
+9. **stage**: sets commit status pending `delivering <short commit>` (the first 12 characters of the commit), writes
+   the state file atomically before staging, then with compare-and-swap posts deployment `[{old, 100}, {new, 0}]`
+   so the override header reaches the new version.
 10. **verify**: requests `https://<permit.hosts[0]><identity>` with
     `Cloudflare-Workers-Version-Overrides: <worker>="<new version id>"` until the body contains the run's full
-    commit OR the new version id. Bounded by the deadline (default 120 s, `--deadline-secs`), waiting through the
-    injectable wait function at intervals 1, 2, 4, 8, 15, 15, ... s. Redirects are not followed; a 3xx is a failure.
-    At the deadline the run deploys `[old 100]` and ends with outcome `stopped` and reason
-    `the new version did not answer within <n> s`. Then the declared checks run once each through the override.
+    commit OR the new version id. The deadline (default 120 s, `--deadline-secs`) is measured with a monotonic
+    clock over real elapsed time, including each request; attempts wait at intervals 1, 2, 4, 8, 15, 15, ... s,
+    each sleep in slices of at most 1 s that check the interrupt flag. Redirects are not followed; a 3xx is a
+    failure. Because `cidf`'s request has no per-request timeout, the checks client in the binary has a 10 s
+    timeout, so a wait can overrun its deadline by at most one 10 s request. At the deadline the run deploys
+    `[old 100]` and ends with outcome `stopped` and reason `the new version did not answer within <n> s`. Then the
+    declared checks run through the override, and a failed check is retried within the remaining deadline on the
+    same interval schedule before the run fails.
 11. **promote**: direct posts `[{new, 100}]` with compare-and-swap. There is no gradual ring.
-12. **verify_promoted**: the same identity wait WITHOUT the override header (until the body names the new version
-    or commit), deadline then rollback with outcome `rolled_back`, then the declared checks once each without the
-    header.
+12. **verify_promoted**: the same identity wait and retried checks WITHOUT the override header (until the body names
+    the new version or commit), deadline then rollback with outcome `rolled_back`.
 13. **journal**: PUTs `delivery-<target>-<run>.json` to the generic package registry BEFORE setting commit status
-    `delivery/<target>`. The state file is removed when the run ends.
+    `delivery/<target>`. The state file is removed when the run ends and the old version is confirmed at 100% (or
+    the new version is confirmed delivered); it is kept on `rollback_failed` and on a compare-and-swap mismatch
+    after staging.
 
 ### Compare-and-swap, lock and signals
 
 Before every deployment write (stage, promote, rollback, restore, manual rollback), the run re-reads the
-deployments. The newest must be exactly the deployment this run last wrote (or the snapshot it started from);
-otherwise the run stops with `the Worker changed under this run` and does not write.
+deployments and compares deployment ids only. The newest deployment's id must equal the id this run last wrote (or
+the snapshot it started from); otherwise the run stops with `the Worker changed under this run` and does not
+write. If a POST answer has no id, the run re-reads the list and adopts its newest entry only when its versions,
+as a set of `(version_id, percentage)`, equal what was just written. After a failed deployment write, the run
+re-reads the list; if the newest deployment is exactly what was requested and is not the previous head, it adopts
+that deployment as head (the write was applied and the answer lost).
 
-SIGTERM/SIGINT are caught with `signal-hook`. At the next step boundary the run rolls back to `[old 100]` and ends
-with outcome `interrupted`. The systemd unit's `TimeoutStopSec` must cover one rollback (including its retries).
+SIGTERM/SIGINT are caught with `signal-hook`. The interrupt flag is passed into the identity wait and checks, so a
+signal during a wait is observed within one second (or after the in-flight request returns); at the next step
+boundary the run rolls back to `[old 100]` and ends with outcome `interrupted`. An interrupt between upload and
+staging ends `interrupted` without any deployment write. The journal's `lock` step names only the Worker.
 
-A failed rollback is retried 3 times, waiting 1, 4, 10 s. If all fail, the run re-reads the deployments and ends
-with outcome `rollback_failed` and status failure; both status description and journal name the version that
-actually serves.
+A failed rollback is retried 3 times, waiting 1, 4, 10 s; a compare-and-swap mismatch during rollback is re-read
+and retried within the same budget instead of stopping at once. If all fail, the run re-reads the deployments and
+ends with outcome `rollback_failed` and status failure, keeping the state file; both status description and
+journal name the version that actually serves. If Cloudflare refuses a rollback because a secret changed since
+the old version (error code 10220 or a "secrets have changed" message), `cidd` does not pass `force`; it ends
+`rollback_failed` with a reason saying a secret changed and an operator must decide.
+
+### systemd `TimeoutStopSec`
+
+One rollback needs at most 240 s (4 minutes), so set `TimeoutStopSec=240` in the unit. This covers the worst
+case with the new timeouts: up to 10 s to observe the signal during a checks request (1 s during a wait); four
+rollback attempts, each at most a 10 s deployments GET plus a 10 s deployment POST (4 × 20 s = 80 s), plus the
+1, 4 and 10 s waits (15 s); one 10 s read in `serving_now`; and the journal upload plus commit status on the forge
+client, at most 2 × 60 s = 120 s. That is 10 + 95 + 10 + 120 = 235 s, rounded up to 240 s. Set
+`StateDirectory=` with mode 0700 for the state and lock files.
 
 ### Outcomes
 
@@ -239,10 +269,15 @@ actually serves.
 - `stopped`: verification (identity wait or checks) failed before promotion; old version restored at 100%, status
   `failure`.
 - `rolled_back`: verification failed during or after promotion; old version restored at 100%, status `failure`.
-- `rollback_failed`: rollback failed after its retries; status `failure`, description and journal naming the
-  serving version.
-- `interrupted`: SIGTERM/SIGINT at a step boundary; old version restored at 100%, status `failure`.
-- `failed`: earlier refusal or infrastructure failure after the declaration was read; status `failure`.
+- `rollback_failed`: rollback failed after its retries or was refused because a secret changed; status failure,
+  description and journal naming the serving version or requiring an operator decision; the state file is kept.
+- `state_conflict`: an unfinished-run state file does not match the newest deployment (or cannot be read); status
+  failure, failed `restore` step naming the state file and requiring an operator decision; nothing is deployed and
+  the state file is kept.
+- `interrupted`: SIGTERM/SIGINT at a step boundary or during verification; old version restored at 100%, status
+  failure. An interrupt between upload and staging deploys nothing.
+- `failed`: earlier refusal or infrastructure failure after the declaration was read; status `failure`. A
+  compare-and-swap mismatch after staging keeps the state file.
 
 The journal is always uploaded before the status is set, on failures too, except on a dry run.
 
@@ -256,8 +291,9 @@ cidd rollback --forge <url> --repo <owner/name> --commit <commit of the current 
 
 `--to-version` is required. Reads the deployments (accepting a split newest deployment), deploys `[to-version 100]`
 with compare-and-swap, verifies the identity path without the override header answers with that version id or the
-commit in its message, runs the checks once without the header, and journals outcome `rolled_back_by_hand` with
-status success `<worker> <version first 8> live`.
+commit in its message, runs the checks (retrying failures within the deadline) without the header, clears the
+unfinished-run state file of that Worker after the confirmed rollback and records a `state` step saying so, and
+journals outcome `rolled_back_by_hand` with status success `<worker> <version first 8> live`.
 
 ## Credentials
 

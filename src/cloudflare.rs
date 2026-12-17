@@ -83,7 +83,8 @@ impl Provider for Cloudflare {
     fn deployments(&self, account: &str, worker: &str) -> Result<Vec<Deployment>> {
         let answer = self
             .http
-            .send(&self.request(Method::Get, account, worker))?;
+            .send(&self.request(Method::Get, account, worker))
+            .map_err(cloudflare_request_error)?;
         let value = parse_json(&answer)?;
         if has_error_code(&value, 10007) {
             return Ok(Vec::new());
@@ -109,7 +110,7 @@ impl Provider for Cloudflare {
             "annotations": {"workers/message": message},
         });
         let request = self.request(Method::Post, account, worker).json(&body);
-        let answer = self.http.send(&request)?;
+        let answer = self.http.send(&request).map_err(cloudflare_request_error)?;
         let value = parse_json(&answer)?;
         check_success(&value, answer.status)?;
         let result = value.get("result").unwrap_or(&Value::Null);
@@ -168,7 +169,10 @@ impl Provider for Cloudflare {
             cidf::url::encode_path(worker),
             cidf::url::encode_path(version_id)
         );
-        let answer = self.http.send(&self.request_url(Method::Get, url))?;
+        let answer = self
+            .http
+            .send(&self.request_url(Method::Get, url))
+            .map_err(cloudflare_request_error)?;
         let value = parse_json(&answer)?;
         check_success(&value, answer.status)?;
         let result = value.get("result");
@@ -191,6 +195,16 @@ impl Provider for Cloudflare {
             Ok(None)
         }
     }
+}
+
+fn cloudflare_request_error(error: cidf::Error) -> Error {
+    let message = match error {
+        cidf::Error::Transport { detail, .. } => {
+            format!("the Cloudflare API could not be reached: {detail}")
+        }
+        other => other.to_string().replace("the forge", "Cloudflare"),
+    };
+    Error::CloudflareTransport(message)
 }
 
 fn parse_json(answer: &Response) -> Result<Value> {
@@ -395,6 +409,27 @@ mod tests {
             .deployments("0123456789abcdef0123456789abcdef", "site")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn cloudflare_transport_error_does_not_say_forge() {
+        struct FailingHttp;
+        impl Http for FailingHttp {
+            fn send(&self, _request: &Request) -> cidf::Result<Response> {
+                Err(cidf::Error::Transport {
+                    kind: cidf::TransportKind::Timeout,
+                    detail: "timed out".into(),
+                })
+            }
+        }
+        let cf = Cloudflare::new(Arc::new(FailingHttp), Secret::new("t"));
+        let error = cf
+            .deployments("0123456789abcdef0123456789abcdef", "site")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("forge"), "{error}");
+        assert!(error.contains("Cloudflare"), "{error}");
+        assert!(error.contains("timed out"), "{error}");
     }
 
     #[test]
