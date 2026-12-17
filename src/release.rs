@@ -53,14 +53,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Fetch `release.json`, `SHA256SUMS` and `bundle.tar.gz`, verify them and unpack the bundle into a fresh temp dir.
-/// When `expect_sums` is given, each fetched file's sha256 must also match the line for it in that build journal.
+/// Each fetched file's sha256 must match the line for it in `expect_sums`, the build journal.
 pub fn fetch_and_unpack(
     api: &dyn Api,
     owner: &str,
     program: &str,
     commit: &str,
     worker: &str,
-    expect_sums: Option<&Path>,
+    expect_sums: &Path,
 ) -> Result<Release> {
     let get = |file: &str| -> Result<Vec<u8>> {
         let package_file = PackageFile::new(owner, program, commit, file)?;
@@ -70,9 +70,7 @@ pub fn fetch_and_unpack(
     let release_bytes = get("release.json")?;
     let sums_bytes = get("SHA256SUMS")?;
     let bundle_bytes = get("bundle.tar.gz")?;
-    if let Some(path) = expect_sums {
-        verify_expected_sums(path, &release_bytes, &sums_bytes, &bundle_bytes)?;
-    }
+    verify_expected_sums(expect_sums, &release_bytes, &sums_bytes, &bundle_bytes)?;
     verify_and_unpack(
         &release_bytes,
         &sums_bytes,
@@ -775,8 +773,7 @@ fn verify_wrangler_json(root: &Path, expected_worker: &str) -> Result<Value> {
 }
 
 /// The upload shape of a flat `wrangler.json`: main module, compatibility date and flags, and
-/// the routing settings of the assets configuration. Shared with `cidd check`; `deliver.rs`
-/// still has its own copy until that file is next edited.
+/// the routing settings of the assets configuration. Shared by delivery and `cidd check`.
 pub type UploadShape = (Option<String>, Option<String>, Vec<String>, Option<Value>);
 
 fn safe_relative_path(value: &str, label: &str) -> std::result::Result<(), String> {
@@ -967,6 +964,18 @@ mod tests {
             "export default {};"
         );
 
+        let expected_dir = tempfile::tempdir().unwrap();
+        let expected = expected_dir.path().join("SHA256SUMS");
+        fs::write(
+            &expected,
+            format!(
+                "{}  release.json\n{}  bundle.tar.gz\n{}  SHA256SUMS\n",
+                sha256_hex(&release),
+                sha256_hex(&bundle),
+                sha256_hex(&sums)
+            ),
+        )
+        .unwrap();
         let api = FakeApi {
             files: [
                 ("release.json".to_owned(), release),
@@ -976,8 +985,40 @@ mod tests {
             .into_iter()
             .collect(),
         };
-        let fetched = fetch_and_unpack(&api, "owner", "site", &commit(), "site", None).unwrap();
+        let fetched =
+            fetch_and_unpack(&api, "owner", "site", &commit(), "site", &expected).unwrap();
         assert!(fetched.dir.path().join("assets/index.html").is_file());
+    }
+
+    #[test]
+    fn fetch_and_unpack_refuses_a_different_expected_sums_file() {
+        let (release, sums, bundle) = package(&good_entries(), "site");
+        let dir = tempfile::tempdir().unwrap();
+        let expected = dir.path().join("SHA256SUMS");
+        fs::write(
+            &expected,
+            format!(
+                "{}  release.json\n{}  bundle.tar.gz\n{}  SHA256SUMS\n",
+                "0".repeat(64),
+                sha256_hex(&bundle),
+                sha256_hex(&sums)
+            ),
+        )
+        .unwrap();
+        let api = FakeApi {
+            files: [
+                ("release.json".to_owned(), release),
+                ("SHA256SUMS".to_owned(), sums),
+                ("bundle.tar.gz".to_owned(), bundle),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let err = fetch_and_unpack(&api, "owner", "site", &commit(), "site", &expected)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("build journal"), "{err}");
     }
 
     #[test]

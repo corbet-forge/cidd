@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How strict the run is about `--expect-sums`: the operator mode requires it, CI makes it optional.
+/// The requested delivery mode (operator or ci). Every mode requires `--expect-sums`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -831,86 +831,6 @@ fn validate_declaration_against_permit(
     Ok(())
 }
 
-fn safe_relative_path(value: &str, label: &str) -> std::result::Result<(), String> {
-    let path = Path::new(value);
-    if path.is_absolute() {
-        return Err(format!("{label} {value:?} must be a relative path"));
-    }
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(part) => {
-                if part.as_encoded_bytes().starts_with(b".") {
-                    return Err(format!("{label} {value:?} must not contain dotfiles"));
-                }
-            }
-            _ => return Err(format!("{label} {value:?} must be a clean relative path")),
-        }
-    }
-    Ok(())
-}
-
-type UploadShape = (
-    Option<String>,
-    Option<String>,
-    Vec<String>,
-    Option<serde_json::Value>,
-);
-
-fn upload_shape(flat: &serde_json::Value) -> std::result::Result<UploadShape, String> {
-    let main = match flat.get("main") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(path)) => {
-            safe_relative_path(path, "main")?;
-            Some(path.clone())
-        }
-        Some(_) => return Err("wrangler.json main must be a string".into()),
-    };
-    let compatibility_date = match flat.get("compatibility_date") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(date)) => Some(date.clone()),
-        Some(_) => return Err("wrangler.json compatibility_date must be a string".into()),
-    };
-    let compatibility_flags = match flat.get("compatibility_flags") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(serde_json::Value::Array(items)) => {
-            let mut flags = Vec::with_capacity(items.len());
-            for item in items {
-                let flag = item.as_str().ok_or_else(|| {
-                    "wrangler.json compatibility_flags must be strings".to_owned()
-                })?;
-                flags.push(flag.to_owned());
-            }
-            flags
-        }
-        Some(_) => return Err("wrangler.json compatibility_flags must be a list".into()),
-    };
-    // Only the routing settings wrangler sends as `metadata.assets.config` (wrangler 4.175.0 cli.js 63073-63080).
-    let assets = match flat.get("assets") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => {
-            let object = value
-                .as_object()
-                .ok_or_else(|| "wrangler.json assets must be an object".to_owned())?;
-            if let Some(directory) = object.get("directory") {
-                if directory.as_str() != Some("assets") {
-                    return Err(
-                        "wrangler.json assets.directory must be \"assets\" (the release layout)"
-                            .into(),
-                    );
-                }
-            }
-            let mut config = serde_json::Map::new();
-            for key in ["html_handling", "not_found_handling", "run_worker_first"] {
-                if let Some(setting) = object.get(key).filter(|v| !v.is_null()) {
-                    config.insert(key.to_owned(), setting.clone());
-                }
-            }
-            Some(serde_json::Value::Object(config))
-        }
-    };
-    Ok((main, compatibility_date, compatibility_flags, assets))
-}
-
 /// Deliver one release to one target.
 pub fn deliver<F>(
     req: &DeliverRequest,
@@ -944,11 +864,10 @@ where
     validate_commit(&req.commit)?;
     // A package agrees only with itself; the sums must come from a source the repository cannot write,
     // so they are required in every mode (the binary refuses earlier too).
-    if req.expect_sums.is_none() {
-        return Err(Error::Input(
-            "--expect-sums is required in every mode".into(),
-        ));
-    }
+    let expect_sums = req
+        .expect_sums
+        .as_deref()
+        .ok_or_else(|| Error::Input("--expect-sums is required in every mode".into()))?;
     let started = journal::now();
     let repository = req.repo.to_string();
     let Some(permit) = req.permit.find(&repository, &req.target).cloned() else {
@@ -1294,7 +1213,7 @@ where
         &target.program,
         &req.commit,
         &permit.worker,
-        req.expect_sums.as_deref(),
+        expect_sums,
     ) {
         Ok(release) => release,
         Err(e) => {
@@ -1325,7 +1244,7 @@ where
         }
     };
     let (main, compatibility_date, compatibility_flags, assets) =
-        match upload_shape(&release.wrangler) {
+        match release::upload_shape(&release.wrangler) {
             Ok(shape) => shape,
             Err(e) => {
                 r.fail("bindings", e);
