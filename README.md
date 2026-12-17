@@ -3,9 +3,11 @@
 `cidd` delivers a published release to its target, proves the target serves it, records the run in a journal and
 commit status, and rolls back when verification fails. Its first driver is `cloudflare-worker`.
 
-It runs without a repository checkout, never runs repository code, and holds the provider credential only in
-memory. The delivery logic is built over small traits (`cidf::Api`, `cloudflare::Provider`, `uploader::Uploader`
-and `cidf::Http`) so tests run against fakes with no network and no real Cloudflare account.
+It runs without a repository checkout and holds the provider credential only in memory. `deliver`, `rollback`
+and `probe` never run repository code; `check` does run the repository's own wrangler through `node` (see
+"Checking declarations in CI" below). The delivery logic is built over small traits (`cidf::Api`,
+`cloudflare::Provider`, `uploader::Uploader` and `cidf::Http`) so tests run against fakes with no network and no
+real Cloudflare account.
 
 ## The operator's permit
 
@@ -34,6 +36,9 @@ repository's declaration.
 
 A target with no permit entry is not activated: the run records outcome `not_permitted`, sets the commit status
 to pending with `awaiting the operator's permit`, uploads the journal, and does nothing else.
+
+Bindings are read in the exact shape wrangler writes; an unknown key or a second id on a binding is refused. A
+service binding's `entrypoint` or `environment` is refused, as is an R2 `jurisdiction` or queue consumers.
 
 ## Declaration: `.ci/delivery.toml`
 
@@ -72,19 +77,32 @@ provider:
 cidd check --repo-root .
 ```
 
-It reads only files under the repository root and runs only the wrangler config reader through `node`. It reports
-every problem it finds, one line each, and exits 1 if there are any, 0 if there are none. On success it prints
-`ok: <n> targets, <m> programs`; a repository without `.ci/delivery.toml` prints `ok: no delivery targets` and exits 0.
+**`cidd check` runs repository code.** `cidr::worker::resolve` runs `node read-config.mjs` in the program
+directory, and that script resolves and imports the repository's own `wrangler` from `package.json` /
+`node_modules`. The child keeps the environment except for six Cloudflare variables, so any other token in that
+environment is readable by the repository's JavaScript. Run `cidd check` only in the product's own CI, where the
+repository's code runs anyway. Never run it on a delivery host, and never where the Cloudflare token or the
+operator's forge token exists.
+
+It reads only files under the repository root and reports every problem it finds, one line each, exiting 1 if
+there are any, 0 if there are none. On success it prints `ok: <n> targets, <m> programs`; a repository without
+`.ci/delivery.toml` prints `ok: no delivery targets` and exits 0.
 
 It checks:
 
-1. `.ci/delivery.toml` exists and parses with `decl.rs` (schema, unknown keys, names, account, `https` checks and at
-   least one check per target).
+1. `.ci/delivery.toml` exists and parses with `decl.rs` (schema, unknown keys, names, `https` checks and at least
+   one check per target).
 2. `.ci/release.toml` parses with `cidr`'s reader.
 3. Every target's `program` is declared in `.ci/release.toml` with kind `"worker"`, and target names are unique.
 4. For every such program, `cidr::worker::resolve` succeeds (`workers_dev` and `preview_urls` off, no unknown keys
-   with values) and the resolved worker name equals the target's `worker`.
-5. If a target has `approved`, `by`, `on` and `register` are non-empty and `on` is a date `YYYY-MM-DD`.
+   with values) and the resolved worker name matches `^[a-z][a-z0-9-]{0,62}$`. If a program has no assets and uses
+   the default identity path, the target must declare an explicit `identity`.
+5. Delivery's own gates on the resolved configuration: `permitted_bindings` with a permit that allows every
+   resource but still refuses unknown keys, binding shapes and Worker settings (so `observability`, `triggers`,
+   `limits`, `placement`, `upload_source_maps`, `rules`, `preview_id`, `preview_database_id`, a Durable Object
+   `environment`, a service `environment` and the like fail here as they do at delivery); the upload shape
+   (`main`, `compatibility_flags`, the assets configuration); the requirement that `compatibility_date` is present;
+   and the dotfile rule over the program's `assets` directory, with `.well-known` allowed.
 6. Migrations are not checked yet: the declaration schema does not have `[[target.migration]]`; that check will
    require the named file to exist and record its sha256.
 
@@ -110,19 +128,26 @@ It always deletes the scratch Worker it created, on success, on a failed step, a
 {"probe":"cidd-probe-0a1b2c3d","account":"<32 hex>","at":"<RFC 3339 UTC>","facts":{"zero_percent":{},"annotations_paths":[],"version_commit_found":false,"assets_session":{},"workers_dev_after_create":{},"percentages":"integer|fraction"},"steps":[{"step":"create","ok":true,"detail":"..."}],"deleted":true}
 ```
 
-Exit codes: `0` when the Worker was deleted (even if a fact was negative, such as a refused 0% stage), `2` when a step before the facts failed or the name was refused but no Worker was left behind, and `3` when deletion failed; in that last case a loud stderr line names the Worker so the operator deletes it by hand. The credential is read with `Secret::from_file` (group- or world-readable files are refused) and the HTTP client uses the same settings as delivery: https only, no redirects, 60 s timeout. The token never appears in a step detail or the JSON output.
+Exit codes: `0` when the Worker was deleted (even if a fact was negative, such as a refused 0% stage), `2` when a step before the facts failed or the name was refused but no Worker was left behind, and `3` when deletion failed; in that last case a loud stderr line names the Worker so the operator deletes it by hand. The credential is read with `Secret::from_file` (group- or world-readable files are refused) and the HTTP client uses the same settings as delivery: https only, no redirects, 60 s timeout and `ambient_proxy: false` (never reads `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`).
+
+All HTTP clients `cidd` builds (deliver, rollback and probe) set `ambient_proxy: false`. The systemd unit or host environment must not set proxy variables or CA-bundle variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`): cidd trusts the platform roots and must not be handed a proxy or CA that can intercept TLS to Cloudflare or the forge. The token never appears in a step detail or the JSON output.
 
 ## The run
 
 ```
 cidd deliver --forge <url> --repo <owner/name> --commit <40hex> --target <name> --run <id> \
   --permit <file> --credentials-dir <dir> --state-dir <dir> --forge-token-file <file> \
-  [--deadline-secs <n>] [--dry-run] [--expect-sums <file>] [--mode operator|ci]
+  --expect-sums <file> [--deadline-secs <n>] [--dry-run] [--mode operator|ci]
 ```
 
 `--run` (letters, digits, `.`, `_`, `-`, at most 64) and `--target` are validated before anything else, including
-lock paths and journal names. `--expect-sums` is required unless `--mode ci` is given; the default mode is
-`operator`.
+lock paths and journal names. `--expect-sums` is required in every mode, including `--mode ci`; the default mode
+is `operator`.
+
+The sums file must come from a source the repository cannot write, because a package that agrees only with itself
+proves nothing about who published it. On the operator's side that is the release builder's own journal (the
+`SHA256SUMS` written when the release was built, kept by the operator); for a buyer, it is their own build step's
+output. The three fetched files are checked against each other and against those expected sums.
 
 Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detail:
 
@@ -146,11 +171,17 @@ Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detai
    this run's commit, continues. An unknown live commit (the forge's compare answers 404) also continues with a
    note and never fails the run.
 6. **release**: fetches `release.json`, `SHA256SUMS` and `bundle.tar.gz` from the forge's generic package registry
-   (through `cidf`), verifies the sums and the release metadata (`kind`, `program`, `commit`, `worker_name`, bundle
-   hash and size), unpacks into a fresh temp dir refusing absolute paths, `..`, any path component starting with
-   `.` (dotfiles), symlinks, hardlinks and device files, and stops reading as soon as the tar entry count exceeds
-   `release.json`'s file count or an entry exceeds its declared size. The entry count must equal the file count and
-   every entry's size must equal its declared size; every file is verified against `release.json`.
+   (through `cidf`), verifies the sums (against `--expect-sums` as well) and the release
+   metadata (`kind`, `program`, `commit`, `worker_name`, bundle hash and size). Before unpacking anything it caps
+   the declared files: at most 10000 files, 128 MiB total, 25 MiB per file, and 10 MiB total for the uncompressed
+   files under `worker/` (Cloudflare's compressed code limit is 10 MiB; the uncompressed total is a conservative
+   check, documented here because it can refuse a very compressible worker that Cloudflare itself would accept).
+   It then unpacks into a fresh temp dir refusing absolute paths, `..`, dot-prefixed path components (except the
+   component `.well-known` exactly under `assets/`), symlinks, hardlinks and device files. Only regular-file tar
+   entries count against `release.json`'s file list; directory entries are allowed only when each is a sanitized
+   prefix of a listed file, at most `files.len()` of them. Reading stops as soon as a regular entry exceeds its
+   declared size, and the regular-file count must equal the file count. Every file is hashed while streaming and
+   verified against `release.json`.
    `wrangler.json`'s `name` must equal the permit's Worker, with `workers_dev = false`, `preview_urls = false`,
    no routes and no migrations. Routes declared by `release.json` (`routes_declared`) are not refused: routes and custom domains are
    held by OpenTofu, and the journal's `release` step records them as a note.
@@ -159,9 +190,10 @@ Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detai
 8. **upload**: resolves the permit's credential as `<credentials-dir>/<name>` (checked before upload), then calls
    the injected `Uploader` with an `UploadRequest` carrying account, worker, the unpacked release directory, main
    module, compatibility date and flags, the permitted bindings, the assets config section, tag (commit first 12)
-   and message (`<full commit> <run>`, at most 100 characters). The binary currently uses a placeholder uploader
-   that returns `the API uploader is not integrated yet`; tests use a fake. With `--dry-run`, stops after this
-   step with outcome `dry_run`, writes no status, journal upload or state file, and prints the journal to stdout.
+   and message (`<full commit> <run>`, at most 100 characters). The binary's uploader talks to Cloudflare's API
+   directly through `cidd::upload` (assets upload session and version upload); tests use a fake. The uploader
+   refuses a module over 10 MiB and an asset over 25 MiB. With `--dry-run`, stops after this step with outcome
+   `dry_run`, writes no status, journal upload or state file, and prints the journal to stdout.
 9. **stage**: writes the state file before staging, then with compare-and-swap posts deployment
    `[{old, 100}, {new, 0}]` so the override header reaches the new version.
 10. **verify**: requests `https://<permit.hosts[0]><identity>` with
@@ -236,13 +268,15 @@ token only in `Authorization: token`.
 
 ## What it never does
 
-- It never runs repository code or needs a checkout.
+- `deliver`, `rollback` and `probe` never run repository code and none of them needs a checkout. `check` does
+  run the repository's own wrangler through `node` and must only run in the product's own CI (see above).
 - It never lets a repository choose the account, Worker, credential, program or approval; the operator's permit
   decides.
 - It never puts a credential in argv, a log line, a journal, an error string or a URL.
 - It never accepts a credential file readable by group or others.
-- It never accepts a bundle with absolute paths, `..`, dotfiles, symlinks, hardlinks or device files, or more
-  entries/larger entries than `release.json` declares.
+- It never accepts a bundle with absolute paths, `..`, dotfiles (except `.well-known` under `assets/`), symlinks,
+  hardlinks or device files, more files or larger files than `release.json` declares, or more than the declared
+  caps (10000 files, 128 MiB total, 25 MiB per file, 10 MiB uncompressed `worker/`).
 - It never deploys a release whose checksums, metadata, worker name, bindings or `wrangler.json` disagree with the
   permit.
 - It never writes a deployment without re-reading and comparing the newest deployment first.
