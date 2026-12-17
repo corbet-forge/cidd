@@ -165,10 +165,11 @@ Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detai
 3. **restore**: if an unfinished-run state file `<state-dir>/<account>__<worker>.run.json` exists
    (`{run, repository, commit, old, new, step}`), it is restored only when the newest deployment contains
    `state.new` (what the unfinished run left): a run deploys `[old 100]` with compare-and-swap, journals a `restore`
-   step, removes the state file, and continues normally. Otherwise the run refuses with outcome `state_conflict`,
-   failure status and a failed `restore` step naming the state file and requiring an operator decision; it does not
-   deploy and it keeps the file. The state file is written atomically: a temporary file in the same directory,
-   `fsync`, rename, then `fsync` of the directory.
+   step, removes the state file, and continues normally. If the newest deployment already serves `state.old` at
+   100 %, nothing is left to restore: the run journals `restore`, removes the state file and continues. Otherwise
+   the run refuses with outcome `state_conflict`, failure status and a failed `restore` step naming the target and
+   requiring an operator decision; it does not deploy and it keeps the file. The state file is written atomically:
+   a temporary file in the same directory, `fsync`, rename, then `fsync` of the directory.
 4. **current**: reads the Worker's deployments; the newest deployment must have exactly one version at 100% and no
    split traffic. Percentages are read as `f64`. A split deployment in progress is refused. A Worker with no
    deployment at all is refused with
@@ -222,8 +223,10 @@ Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detai
     the new version or commit), deadline then rollback with outcome `rolled_back`.
 13. **journal**: PUTs `delivery-<target>-<run>.json` to the generic package registry BEFORE setting commit status
     `delivery/<target>`. The state file is removed when the run ends and the old version is confirmed at 100% (or
-    the new version is confirmed delivered); it is kept on `rollback_failed` and on a compare-and-swap mismatch
-    after staging.
+    the new version is confirmed delivered), and when a stage failure is known not to have taken effect (the re-read
+    still shows the previous deployment, no deployment write was attempted, or the newest deployment already serves
+    the old version at 100%); it is kept on `rollback_failed`, on a compare-and-swap mismatch after staging, and
+    whenever the stage outcome is unknown or the new version may be serving.
 
 ### Compare-and-swap, lock and signals
 
@@ -278,7 +281,8 @@ re-read after a failed write: 4 × 30 s = 120 s), plus the 1, 4 and 10 s waits (
 - `interrupted`: SIGTERM/SIGINT at a step boundary or during verification; old version restored at 100%, status
   failure. An interrupt between upload and staging deploys nothing.
 - `failed`: earlier refusal or infrastructure failure after the declaration was read; status `failure`. A
-  compare-and-swap mismatch after staging keeps the state file.
+  compare-and-swap mismatch after staging keeps the state file; a stage failure whose re-read shows the previous
+  deployment unchanged removes it.
 
 The journal is always uploaded before the status is set, on failures too, except on a dry run.
 

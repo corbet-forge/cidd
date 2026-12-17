@@ -130,6 +130,10 @@ enum CasOutcome {
     /// newest one; `head` was updated to it.
     Applied,
     Mismatch,
+    /// The write definitely did not take effect: the re-read showed the previous head unchanged, or
+    /// the write was never attempted.
+    NotApplied(String),
+    /// The write failed and the outcome is unknown or the new deployment may be serving.
     Failed(String),
 }
 
@@ -294,7 +298,7 @@ impl<'a> Runner<'a> {
             .deployments(&self.permit.account, &self.permit.worker)
         {
             Ok(deployments) => deployments,
-            Err(e) => return CasOutcome::Failed(e.to_string()),
+            Err(e) => return CasOutcome::NotApplied(e.to_string()),
         };
         match current.first() {
             Some(newest) if same_deployment_id(newest, &expected) => {}
@@ -320,6 +324,12 @@ impl<'a> Runner<'a> {
                             self.head = Some(newest.clone());
                             CasOutcome::Deployed
                         }
+                        Some(newest) if same_deployment_id(newest, &expected) => {
+                            CasOutcome::NotApplied(
+                                "the deployment answer had no id and the deployments list still shows the previous deployment"
+                                    .into(),
+                            )
+                        }
                         _ => CasOutcome::Failed(
                             "the deployment answer had no id and the deployments list does not show the requested versions"
                                 .into(),
@@ -332,20 +342,25 @@ impl<'a> Runner<'a> {
             }
             Err(e) => {
                 let message = e.to_string();
-                if let Ok(list) = self
+                match self
                     .provider()
                     .deployments(&self.permit.account, &self.permit.worker)
                 {
-                    if let Some(newest) = list.first() {
-                        if !same_deployment_id(newest, &expected)
-                            && same_version_set(&newest.versions, versions)
+                    Ok(list) => match list.first() {
+                        Some(newest)
+                            if !same_deployment_id(newest, &expected)
+                                && same_version_set(&newest.versions, versions) =>
                         {
                             self.head = Some(newest.clone());
-                            return CasOutcome::Applied;
+                            CasOutcome::Applied
                         }
-                    }
+                        Some(newest) if same_deployment_id(newest, &expected) => {
+                            CasOutcome::NotApplied(message)
+                        }
+                        _ => CasOutcome::Failed(message),
+                    },
+                    Err(_) => CasOutcome::Failed(message),
                 }
-                CasOutcome::Failed(message)
             }
         }
     }
@@ -358,8 +373,8 @@ impl<'a> Runner<'a> {
     fn state_conflict(&mut self, detail: String) -> Result<RunResult> {
         self.fail("restore", detail);
         let description = format!(
-            "state_conflict: the unfinished-run state file {} requires an operator decision",
-            self.state_path.display()
+            "state_conflict: the unfinished-run state file for target {} requires an operator decision",
+            self.target.name
         );
         self.finish(
             "state_conflict",
@@ -405,7 +420,7 @@ impl<'a> Runner<'a> {
                 CasOutcome::Mismatch => {
                     last_error = "the Worker changed under this run".into();
                 }
-                CasOutcome::Failed(error) => {
+                CasOutcome::NotApplied(error) | CasOutcome::Failed(error) => {
                     if is_secret_changed_refusal(&error) {
                         secret_changed = true;
                         last_error = error;
@@ -1055,9 +1070,9 @@ where
         {
             Ok(state) => state,
             Err(e) => {
-                let path = r.state_path.display().to_string();
                 return r.state_conflict(format!(
-                    "cannot read unfinished run state file {path}: {e}; an operator must decide (remove or repair the file)"
+                    "cannot read unfinished run state file for target {}: {e}; an operator must decide (remove or repair the file)",
+                    r.target.name
                 ));
             }
         };
@@ -1068,43 +1083,75 @@ where
                 .any(|version| version.version_id == state.new)
         });
         if !newest_contains_new {
-            let path = r.state_path.display().to_string();
-            let newest = deployments
-                .first()
-                .map(describe_deployment)
-                .unwrap_or_else(|| "unknown".into());
-            return r.state_conflict(format!(
-                "unfinished run state file {path} says the unfinished run {} left {} in place, but the newest deployment ({newest}) does not contain {}; an operator must decide (remove the state file or resolve the deployment)",
-                state.run, state.new, state.new
-            ));
-        }
-        r.head = deployments.first().cloned();
-        match r.cas_deploy(&[(state.old.clone(), 100.0)]) {
-            CasOutcome::Deployed | CasOutcome::Applied => {
-                r.ok(
-                    "restore",
-                    format!(
-                        "restored {} at 100% from unfinished run {}",
-                        state.old, state.run
+            let already_old = deployments.first().is_some_and(|deployment| {
+                version_at_100(deployment).ok().as_deref() == Some(state.old.as_str())
+            });
+            if already_old {
+                match fs::remove_file(&r.state_path) {
+                    Ok(()) => r.ok(
+                        "restore",
+                        format!(
+                            "the newest deployment already serves {} at 100%; removed the unfinished-run state file from run {}",
+                            state.old, state.run
+                        ),
                     ),
-                );
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => r.ok(
+                        "restore",
+                        format!(
+                            "the newest deployment already serves {} at 100%; no unfinished-run state file from run {} remained",
+                            state.old, state.run
+                        ),
+                    ),
+                    Err(e) => {
+                        r.fail(
+                            "restore",
+                            format!(
+                                "cannot remove the unfinished-run state file from run {}: {e}",
+                                state.run
+                            ),
+                        );
+                        return r.failure("failed", Some(state.old), Some(state.new), "failed");
+                    }
+                }
+            } else {
+                let newest = deployments
+                    .first()
+                    .map(describe_deployment)
+                    .unwrap_or_else(|| "unknown".into());
+                return r.state_conflict(format!(
+                    "unfinished run state file for target {} says the unfinished run {} left {} in place, but the newest deployment ({newest}) does not contain {}; an operator must decide (remove the state file or resolve the deployment)",
+                    r.target.name, state.run, state.new, state.new
+                ));
             }
-            CasOutcome::Mismatch => {
-                return r.cas_mismatch(Some(state.old), Some(state.new));
+        } else {
+            r.head = deployments.first().cloned();
+            match r.cas_deploy(&[(state.old.clone(), 100.0)]) {
+                CasOutcome::Deployed | CasOutcome::Applied => {
+                    r.ok(
+                        "restore",
+                        format!(
+                            "restored {} at 100% from unfinished run {}",
+                            state.old, state.run
+                        ),
+                    );
+                }
+                CasOutcome::Mismatch => {
+                    return r.cas_mismatch(Some(state.old), Some(state.new));
+                }
+                CasOutcome::NotApplied(e) | CasOutcome::Failed(e) => {
+                    r.fail("restore", e);
+                    return r.failure("failed", Some(state.old), Some(state.new), "failed");
+                }
             }
-            CasOutcome::Failed(e) => {
-                r.fail("restore", e);
-                return r.failure("failed", Some(state.old), Some(state.new), "failed");
-            }
+            deployments = match r.provider().deployments(&permit.account, &permit.worker) {
+                Ok(deployments) => deployments,
+                Err(e) => {
+                    r.fail("current", e.to_string());
+                    return r.failure("failed", None, None, "failed");
+                }
+            };
+            let _ = fs::remove_file(&r.state_path);
         }
-        deployments = match r.provider().deployments(&permit.account, &permit.worker) {
-            Ok(deployments) => deployments,
-            Err(e) => {
-                r.fail("current", e.to_string());
-                return r.failure("failed", None, None, "failed");
-            }
-        };
-        let _ = fs::remove_file(&r.state_path);
     }
 
     let old = match current_version(&deployments) {
@@ -1312,7 +1359,13 @@ where
             );
         }
         CasOutcome::Mismatch => {
+            r.remove_state();
             return r.cas_mismatch(Some(old), Some(new_version));
+        }
+        CasOutcome::NotApplied(e) => {
+            r.remove_state();
+            r.fail("stage", e);
+            return r.failure("failed", Some(old), Some(new_version), "failed");
         }
         CasOutcome::Failed(e) => {
             r.fail("stage", e);
@@ -1393,7 +1446,7 @@ where
         CasOutcome::Mismatch => {
             return r.cas_mismatch(Some(old), Some(new_version));
         }
-        CasOutcome::Failed(e) => {
+        CasOutcome::NotApplied(e) | CasOutcome::Failed(e) => {
             r.fail("promote", e);
             return r.rollback_after_failure(&old, &new_version, "rolled_back", None);
         }
@@ -1684,7 +1737,7 @@ where
         CasOutcome::Mismatch => {
             return r.cas_mismatch(Some(current), Some(req.to_version.clone()));
         }
-        CasOutcome::Failed(e) => {
+        CasOutcome::NotApplied(e) | CasOutcome::Failed(e) => {
             r.fail("rollback", e);
             return r.failure(
                 "failed",
@@ -2046,6 +2099,9 @@ mod tests {
         fraction_list_created_on: Arc<Mutex<bool>>,
         external_after_deploy: Arc<Mutex<Option<VersionList>>>,
         interrupt_after_deploy: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        deployments_calls: Arc<Mutex<usize>>,
+        external_at_deployments_call: Arc<Mutex<Option<(usize, VersionList)>>>,
+        fail_deployments_at_call: Arc<Mutex<Option<usize>>>,
         next_id: Arc<Mutex<usize>>,
     }
 
@@ -2063,6 +2119,9 @@ mod tests {
                 fraction_list_created_on: Arc::new(Mutex::new(false)),
                 external_after_deploy: Arc::new(Mutex::new(None)),
                 interrupt_after_deploy: Arc::new(Mutex::new(None)),
+                deployments_calls: Arc::new(Mutex::new(0)),
+                external_at_deployments_call: Arc::new(Mutex::new(None)),
+                fail_deployments_at_call: Arc::new(Mutex::new(None)),
                 next_id: Arc::new(Mutex::new(0)),
             }
         }
@@ -2122,11 +2181,53 @@ mod tests {
         fn interrupt_after_next(&self, flag: Arc<AtomicBool>) {
             *self.interrupt_after_deploy.lock().unwrap() = Some(flag);
         }
+        fn external_at_deployments_call(&self, call: usize, versions: &[(&str, f64)]) {
+            *self.external_at_deployments_call.lock().unwrap() =
+                Some((call, Self::pattern(versions)));
+        }
+        fn fail_deployments_at_call(&self, call: usize) {
+            *self.fail_deployments_at_call.lock().unwrap() = Some(call);
+        }
     }
 
     impl Provider for FakeProvider {
         fn deployments(&self, _account: &str, _worker: &str) -> Result<Vec<Deployment>> {
+            let call = {
+                let mut calls = self.deployments_calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            if *self.fail_deployments_at_call.lock().unwrap() == Some(call) {
+                return Err(Error::Http(format!(
+                    "deployments list failed on call {call}"
+                )));
+            }
             let mut list = self.deployments.lock().unwrap().clone();
+            let external = {
+                let mut hook = self.external_at_deployments_call.lock().unwrap();
+                if hook.as_ref().is_some_and(|(at, _)| *at == call) {
+                    hook.take().map(|(_, versions)| versions)
+                } else {
+                    None
+                }
+            };
+            if let Some(external) = external {
+                list.insert(
+                    0,
+                    Deployment {
+                        id: format!("external-call-{call}"),
+                        created_on: "2026-12-17T00:00:02Z".into(),
+                        strategy: "percentage".into(),
+                        versions: external
+                            .iter()
+                            .map(|(id, percentage)| Version {
+                                version_id: id.clone(),
+                                percentage: *percentage,
+                            })
+                            .collect(),
+                    },
+                );
+            }
             for deployment in &mut list {
                 if *self.sort_list_versions.lock().unwrap() {
                     deployment.versions.sort_by(|a, b| {
@@ -3729,6 +3830,125 @@ mod tests {
     }
 
     #[test]
+    fn failed_stage_that_did_not_take_effect_removes_state_and_a_later_run_delivers() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture
+            .provider
+            .set_fail_versions(&[(OLD_VERSION, 100.0), (NEW_VERSION, 0.0)]);
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let stage = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "stage")
+            .unwrap();
+        assert!(!stage.ok);
+        assert!(!fixture.state_file().exists());
+        assert_eq!(fixture.provider.calls().len(), 1);
+
+        fixture.provider.fail_versions.lock().unwrap().clear();
+        let second = fixture.run(&noop).unwrap();
+        assert!(second.ok, "{}", second.journal.outcome);
+        assert_eq!(second.journal.outcome, "delivered");
+        assert!(!fixture.state_file().exists());
+    }
+
+    #[test]
+    fn failed_stage_with_an_unknown_outcome_keeps_the_state_file() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture
+            .provider
+            .set_fail_versions(&[(OLD_VERSION, 100.0), (NEW_VERSION, 0.0)]);
+        fixture.provider.fail_deployments_at_call(3);
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let stage = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "stage")
+            .unwrap();
+        assert!(!stage.ok);
+        assert!(fixture.state_file().exists());
+    }
+
+    #[test]
+    fn concurrent_deployment_at_stage_removes_the_state_file() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture
+            .provider
+            .external_at_deployments_call(2, &[("external-version", 100.0)]);
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        assert!(fixture.provider.calls().is_empty());
+        assert!(!fixture.state_file().exists());
+    }
+
+    #[test]
+    fn a_state_file_for_a_stage_that_never_applied_is_removed_and_the_run_continues() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fs::write(
+            fixture.state_file(),
+            serde_json::to_vec_pretty(&json!({
+                "run": "crashed-before-stage",
+                "repository": "owner/repo",
+                "commit": COMMIT,
+                "old": OLD_VERSION,
+                "new": NEW_VERSION,
+                "step": "stage"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok, "{}", result.journal.outcome);
+        assert_eq!(result.journal.outcome, "delivered");
+        let restore = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "restore")
+            .unwrap();
+        assert!(restore.ok);
+        assert!(
+            restore.detail.contains("already serves") && restore.detail.contains("removed"),
+            "{}",
+            restore.detail
+        );
+        assert!(!fixture.state_file().exists());
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
     fn a_stale_state_file_is_a_state_conflict_and_is_not_restored() {
         let fixture = Fixture::new(
             &decl_text(),
@@ -3763,7 +3983,7 @@ mod tests {
             .unwrap();
         assert!(!restore.ok);
         assert!(
-            restore.detail.contains("site.run.json")
+            restore.detail.contains("target site")
                 && restore.detail.contains("operator must decide"),
             "{}",
             restore.detail
