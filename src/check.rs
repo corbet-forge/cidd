@@ -109,6 +109,41 @@ pub fn check_repo(repo_root: &Path) -> Result<CheckReport> {
                                             target.name, target.program, crate::decl::DEFAULT_IDENTITY
                                         ));
                                     }
+                                    // Apply delivery's binding gates with a permit that allows every
+                                    // resource, so only shapes and refused keys can fail.
+                                    if let Err(err) = crate::permit::permitted_bindings(
+                                        &resolved.flat,
+                                        &crate::permit::Bindings::allow_all(),
+                                    ) {
+                                        problems.push(format!(
+                                            "target {}: program {:?}: {err}",
+                                            target.name, target.program
+                                        ));
+                                    }
+                                    match crate::release::upload_shape(&resolved.flat) {
+                                        Ok((_main, compatibility_date, _flags, _assets)) => {
+                                            if compatibility_date
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .unwrap_or("")
+                                                .is_empty()
+                                            {
+                                                problems.push(format!(
+                                                    "target {}: program {:?} has no compatibility_date; the uploader requires one",
+                                                    target.name, target.program
+                                                ));
+                                            }
+                                        }
+                                        Err(err) => problems.push(format!(
+                                            "target {}: program {:?}: {err}",
+                                            target.name, target.program
+                                        )),
+                                    }
+                                    check_assets_tree(
+                                        &repo_root.join(&worker.dir).join("assets"),
+                                        target,
+                                        &mut problems,
+                                    );
                                 }
                                 Err(err) => {
                                     problems.push(format!(
@@ -141,6 +176,79 @@ pub fn check_repo(repo_root: &Path) -> Result<CheckReport> {
     })
 }
 
+/// Refuse dot-prefixed files under a program's assets directory, except `.well-known`.
+fn check_assets_tree(assets: &Path, target: &Target, problems: &mut Vec<String>) {
+    if !assets.is_dir() {
+        return;
+    }
+    check_assets_dir(assets, Path::new(""), target, problems);
+}
+
+fn check_assets_dir(root: &Path, relative: &Path, target: &Target, problems: &mut Vec<String>) {
+    let directory = if relative.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(err) => {
+            problems.push(format!(
+                "target {}: cannot read assets directory {}: {err}",
+                target.name,
+                directory.display()
+            ));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                problems.push(format!(
+                    "target {}: cannot read assets directory {}: {err}",
+                    target.name,
+                    directory.display()
+                ));
+                continue;
+            }
+        };
+        let relative_path = relative.join(entry.file_name());
+        let mut refused = false;
+        for component in relative_path.components() {
+            let Some(name) = component.as_os_str().to_str() else {
+                continue;
+            };
+            if name.starts_with('.') && !crate::release::allowed_dot_component(name, true) {
+                problems.push(format!(
+                    "target {}: refusing asset with a dot-prefixed path component: {}",
+                    target.name,
+                    relative_path.display()
+                ));
+                refused = true;
+                break;
+            }
+        }
+        if refused {
+            continue;
+        }
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                problems.push(format!(
+                    "target {}: cannot inspect {}: {err}",
+                    target.name,
+                    entry.path().display()
+                ));
+                continue;
+            }
+        };
+        if metadata.file_type().is_dir() {
+            check_assets_dir(root, &relative_path, target, problems);
+        }
+    }
+}
+
 /// TODO: check `[[target.migration]]` once the declaration schema gains it.
 ///
 /// The schema gains `[[target.migration]]` later: each entry names a migration
@@ -148,4 +256,144 @@ pub fn check_repo(repo_root: &Path) -> Result<CheckReport> {
 /// migrations, so there is nothing to check yet.
 pub fn check_migrations(_repo_root: &Path, _target: &Target) -> Vec<String> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn tree(root: &Path, extra: &str) -> std::path::PathBuf {
+        fs::create_dir_all(root.join(".ci")).unwrap();
+        fs::create_dir_all(root.join("apps/site")).unwrap();
+        fs::write(
+            root.join(".ci/release.toml"),
+            "schema = 1\n\n[[program]]\nname = \"site\"\nkind = \"worker\"\ndir = \"apps/site\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".ci/delivery.toml"),
+            "schema = 1\n\n[[target]]\nname = \"site\"\ndriver = \"cloudflare-worker\"\nprogram = \"site\"\nidentity = \"/version\"\n\n[[target.check]]\nurl = \"https://site.example.com/\"\nexpect = 200\n",
+        )
+        .unwrap();
+        let node = root.join("fake-node");
+        fs::write(
+            &node,
+            format!(
+                "#!/bin/sh\ncat <<'JSON'\n{{\"name\":\"site\",\"main\":\"src/index.js\",\"workers_dev\":false,\"preview_urls\":false{extra}}}\nJSON\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        node
+    }
+
+    #[test]
+    fn check_refuses_configurations_delivery_refuses() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let cases = [
+            (
+                "observability",
+                r#","compatibility_date":"2026-12-01","observability":{"enabled":true}"#,
+            ),
+            (
+                "cron trigger",
+                r#","compatibility_date":"2026-12-01","triggers":{"crons":["*/5 * * * *"]}"#,
+            ),
+            (
+                "upload_source_maps",
+                r#","compatibility_date":"2026-12-01","upload_source_maps":true"#,
+            ),
+            (
+                "placement",
+                r#","compatibility_date":"2026-12-01","placement":{"mode":"smart"}"#,
+            ),
+            (
+                "limits",
+                r#","compatibility_date":"2026-12-01","limits":{"cpu_ms":50}"#,
+            ),
+            (
+                "module rules",
+                r#","compatibility_date":"2026-12-01","rules":[{"type":"Text","globs":["**/*.sql"]}]"#,
+            ),
+            (
+                "kv preview_id",
+                r#","compatibility_date":"2026-12-01","kv_namespaces":[{"binding":"KV","id":"kv","preview_id":"kv-preview"}]"#,
+            ),
+            (
+                "d1 preview_database_id",
+                r#","compatibility_date":"2026-12-01","d1_databases":[{"binding":"DB","database_id":"db","database_name":"x","preview_database_id":"p"}]"#,
+            ),
+            (
+                "durable object environment",
+                r#","compatibility_date":"2026-12-01","durable_objects":{"bindings":[{"name":"ROOM","class_name":"Room","environment":"production"}]}"#,
+            ),
+            (
+                "service environment",
+                r#","compatibility_date":"2026-12-01","services":[{"binding":"API","service":"api","environment":"production"}]"#,
+            ),
+            ("no compatibility_date", ""),
+        ];
+        for (label, extra) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let node = tree(tmp.path(), extra);
+            std::env::set_var("CIDR_NODE", &node);
+            let report = check_repo(tmp.path()).unwrap();
+            assert!(
+                !report.problems.is_empty(),
+                "{label}: cidd check passed a configuration delivery refuses"
+            );
+            if label == "no compatibility_date" {
+                assert!(
+                    report
+                        .problems
+                        .iter()
+                        .any(|problem| problem.contains("compatibility_date")),
+                    "{label}: {:?}",
+                    report.problems
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_passes_a_good_worker_configuration() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let node = tree(tmp.path(), r#","compatibility_date":"2026-12-01""#);
+        std::env::set_var("CIDR_NODE", &node);
+        let report = check_repo(tmp.path()).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.targets, 1);
+        assert_eq!(report.programs, 1);
+    }
+
+    #[test]
+    fn check_applies_the_assets_dotfile_rule_but_allows_dot_well_known() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let node = tree(tmp.path(), r#","compatibility_date":"2026-12-01""#);
+        std::env::set_var("CIDR_NODE", &node);
+        let assets = tmp.path().join("apps/site/assets");
+        fs::create_dir_all(assets.join(".well-known")).unwrap();
+        fs::write(assets.join(".well-known/security.txt"), b"Contact: x").unwrap();
+        let report = check_repo(tmp.path()).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+        fs::write(assets.join(".env"), b"secret").unwrap();
+        let report = check_repo(tmp.path()).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.contains(".env") && problem.contains("dot-prefixed")),
+            "{:?}",
+            report.problems
+        );
+    }
 }
