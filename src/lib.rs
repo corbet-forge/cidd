@@ -12,6 +12,7 @@ pub mod journal;
 pub mod permit;
 pub mod release;
 pub mod secret;
+pub mod upload;
 pub mod uploader;
 
 pub use uploader::{UploadRequest, Uploader};
