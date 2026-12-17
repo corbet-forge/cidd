@@ -190,13 +190,40 @@ fn provider_factory(
     }
 }
 
-struct NotIntegratedUploader;
+/// Uploads through Cloudflare's API (`cidd::upload`), with the permit's credential read from the operator's
+/// credentials directory at the moment of the upload.
+struct ApiUploader {
+    http: Arc<dyn Http>,
+    credentials_dir: PathBuf,
+}
 
-impl Uploader for NotIntegratedUploader {
-    fn upload(&self, _req: &UploadRequest) -> cidd::Result<String> {
-        Err(cidd::Error::Uploader(
-            "the API uploader is not integrated yet".into(),
-        ))
+impl Uploader for ApiUploader {
+    fn upload(&self, req: &UploadRequest) -> cidd::Result<String> {
+        let token = Secret::from_file(self.credentials_dir.join(&req.credential))?;
+        let date = req
+            .compatibility_date
+            .as_deref()
+            .ok_or_else(|| cidd::Error::Uploader("the release has no compatibility_date".into()))?;
+        let main = req
+            .main
+            .as_deref()
+            .map(|path| path.strip_prefix("worker/").unwrap_or(path));
+        cidd::upload::upload_version(
+            self.http.as_ref(),
+            &token,
+            &cidd::upload::VersionUpload {
+                account: &req.account,
+                script: &req.worker,
+                dir: &req.dir,
+                main_module: main,
+                compatibility_date: date,
+                compatibility_flags: &req.compatibility_flags,
+                bindings: &req.bindings,
+                assets_config: req.assets_config.clone(),
+                tag: &req.tag,
+                message: &req.message,
+            },
+        )
     }
 }
 
@@ -237,12 +264,16 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
         api: setup.api.as_ref(),
         http: setup.http.as_ref(),
     };
+    let uploader = ApiUploader {
+        http: setup.http.clone(),
+        credentials_dir: common.credentials_dir.clone(),
+    };
     let make_provider = provider_factory(common.credentials_dir, setup.http.clone());
     let result = deliver::deliver(
         &request,
         &deps,
         make_provider,
-        &NotIntegratedUploader,
+        &uploader,
         &|delay: Duration| std::thread::sleep(delay),
     )?;
     finish(result)

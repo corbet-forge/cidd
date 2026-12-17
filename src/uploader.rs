@@ -1,6 +1,7 @@
 //! The upload boundary. `cidd` hands the uploader only permitted, verified data; the real Cloudflare API
 //! uploader is integrated separately.
 
+use crate::upload::Binding;
 use crate::Result;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -10,12 +11,15 @@ use std::path::PathBuf;
 pub struct UploadRequest {
     pub account: String,
     pub worker: String,
+    /// The permit's credential name: a file in the operator's credentials directory.
+    pub credential: String,
     pub dir: PathBuf,
     pub main: Option<String>,
     pub compatibility_date: Option<String>,
     pub compatibility_flags: Vec<String>,
-    pub bindings: Value,
-    pub assets: Option<Value>,
+    pub bindings: Vec<Binding>,
+    /// `metadata.assets.config`: only html_handling, not_found_handling and run_worker_first.
+    pub assets_config: Option<Value>,
     pub tag: String,
     pub message: String,
 }

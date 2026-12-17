@@ -654,16 +654,28 @@ fn upload_shape(flat: &serde_json::Value) -> std::result::Result<UploadShape, St
         }
         Some(_) => return Err("wrangler.json compatibility_flags must be a list".into()),
     };
+    // Only the routing settings wrangler sends as `metadata.assets.config` (wrangler 4.175.0 cli.js 63073-63080).
     let assets = match flat.get("assets") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => {
             let object = value
                 .as_object()
                 .ok_or_else(|| "wrangler.json assets must be an object".to_owned())?;
-            if let Some(directory) = object.get("directory").and_then(serde_json::Value::as_str) {
-                safe_relative_path(directory, "assets.directory")?;
+            if let Some(directory) = object.get("directory") {
+                if directory.as_str() != Some("assets") {
+                    return Err(
+                        "wrangler.json assets.directory must be \"assets\" (the release layout)"
+                            .into(),
+                    );
+                }
             }
-            Some(value.clone())
+            let mut config = serde_json::Map::new();
+            for key in ["html_handling", "not_found_handling", "run_worker_first"] {
+                if let Some(setting) = object.get(key).filter(|v| !v.is_null()) {
+                    config.insert(key.to_owned(), setting.clone());
+                }
+            }
+            Some(serde_json::Value::Object(config))
         }
     };
     Ok((main, compatibility_date, compatibility_flags, assets))
@@ -968,12 +980,13 @@ where
     let upload_request = UploadRequest {
         account: permit.account.clone(),
         worker: permit.worker.clone(),
+        credential: permit.credential.clone(),
         dir: release.dir.path().to_path_buf(),
         main,
         compatibility_date,
         compatibility_flags,
         bindings,
-        assets,
+        assets_config: assets,
         tag: uploader::version_tag(&req.commit),
         message: uploader::version_message(&req.commit, &req.run),
     };
@@ -1999,9 +2012,19 @@ mod tests {
         assert_eq!(uploaded.compatibility_flags, vec!["nodejs_compat"]);
         assert_eq!(uploaded.tag, &COMMIT[..12]);
         assert_eq!(uploaded.message, format!("{COMMIT} run-42"));
-        assert_eq!(uploaded.bindings["vars"]["PUBLIC"], "hello");
-        assert_eq!(uploaded.bindings["kv_namespaces"][0]["id"], "kv-1");
-        assert!(uploaded.bindings.get("assets").is_none());
+        assert!(uploaded
+            .bindings
+            .contains(&crate::upload::Binding::PlainText {
+                name: "PUBLIC".into(),
+                text: "hello".into()
+            }));
+        assert!(uploaded
+            .bindings
+            .contains(&crate::upload::Binding::KvNamespace {
+                name: "KV".into(),
+                namespace_id: "kv-1".into()
+            }));
+        assert_eq!(uploaded.credential, "cloudflare-deploy");
 
         let seen = fixture.http.seen();
         let first = &seen[0];
@@ -2901,11 +2924,13 @@ mod tests {
         assert!(result.ok);
         let uploads = fixture.uploader.calls();
         assert_eq!(uploads.len(), 1);
-        assert_eq!(
-            uploads[0].assets,
-            Some(json!({"directory": "assets", "binding": "ASSETS"}))
-        );
-        assert!(uploads[0].bindings.get("assets").is_none());
+        // Only routing settings reach metadata.assets.config; the binding is a typed binding.
+        assert_eq!(uploads[0].assets_config, Some(json!({})));
+        assert!(uploads[0]
+            .bindings
+            .contains(&crate::upload::Binding::Assets {
+                name: "ASSETS".into()
+            }));
     }
 
     #[test]

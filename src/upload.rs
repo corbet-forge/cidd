@@ -104,6 +104,26 @@ pub enum Binding {
     },
 }
 
+impl Binding {
+    /// The name the Worker's code sees the binding under.
+    pub fn name(&self) -> &str {
+        match self {
+            Binding::PlainText { name, .. }
+            | Binding::Json { name, .. }
+            | Binding::D1 { name, .. }
+            | Binding::KvNamespace { name, .. }
+            | Binding::R2Bucket { name, .. }
+            | Binding::Service { name, .. }
+            | Binding::Assets { name }
+            | Binding::VersionMetadata { name }
+            | Binding::Ai { name }
+            | Binding::AnalyticsEngine { name, .. }
+            | Binding::Queue { name, .. }
+            | Binding::DurableObjectNamespace { name, .. } => name,
+        }
+    }
+}
+
 /// Upload one version of the Worker and return Cloudflare's version id.
 pub fn upload_version(http: &dyn Http, token: &Secret, req: &VersionUpload) -> Result<String> {
     let worker_dir = req.dir.join("worker");
@@ -134,7 +154,11 @@ pub fn upload_version(http: &dyn Http, token: &Secret, req: &VersionUpload) -> R
         Some(manifest) => Some(sync_assets(http, token, req, manifest)?),
         None => None,
     };
-    let metadata = build_metadata(req, assets_jwt.as_deref());
+    let routing = manifest
+        .as_ref()
+        .map(|m| m.routing.clone())
+        .unwrap_or_default();
+    let metadata = build_metadata(req, assets_jwt.as_deref(), &routing);
     let metadata_text = serde_json::to_string(&metadata)?;
     post_version(http, token, req, &metadata_text, &modules)
 }
@@ -154,6 +178,8 @@ struct AssetEntry {
 
 struct AssetManifest {
     entries: Vec<AssetEntry>,
+    /// The root `_headers` and `_redirects` files: (name, text).
+    routing: Vec<(String, String)>,
 }
 
 fn collect_modules(worker_dir: &Path) -> Result<Vec<ModuleFile>> {
@@ -239,7 +265,17 @@ fn path_to_slash(path: &Path) -> Result<String> {
 fn build_asset_manifest(dir: &Path) -> Result<AssetManifest> {
     let files = walk_regular_files(dir)?;
     let mut entries = Vec::with_capacity(files.len());
+    let mut routing = Vec::new();
     for relative in files {
+        // wrangler 4.175.0 cli.js 16903-16907 and 16965-16966: the root _headers and _redirects are not assets,
+        // their text goes into metadata.assets.config.
+        if let Some(name @ ("_headers" | "_redirects")) = relative.to_str() {
+            let text = fs::read_to_string(dir.join(&relative)).map_err(|e| {
+                Error::Input(format!("asset routing file {name} is not UTF-8 text: {e}"))
+            })?;
+            routing.push((name.to_owned(), text));
+            continue;
+        }
         for component in relative.components() {
             let name = component.as_os_str().to_str().ok_or_else(|| {
                 Error::Input(format!(
@@ -274,7 +310,7 @@ fn build_asset_manifest(dir: &Path) -> Result<AssetManifest> {
         });
     }
     entries.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(AssetManifest { entries })
+    Ok(AssetManifest { entries, routing })
 }
 
 /// wrangler `hashFile` lines 62378-62384: BLAKE3 over the base64 of the file contents followed by
@@ -413,12 +449,24 @@ fn sync_assets(
     })
 }
 
-fn build_metadata(req: &VersionUpload, assets_jwt: Option<&str>) -> Value {
+fn build_metadata(
+    req: &VersionUpload,
+    assets_jwt: Option<&str>,
+    routing: &[(String, String)],
+) -> Value {
     let annotations = json!({
         "workers/message": req.message,
         "workers/tag": req.tag,
     });
-    let assets_config = || req.assets_config.clone().unwrap_or_else(|| json!({}));
+    let assets_config = || {
+        let mut config = req.assets_config.clone().unwrap_or_else(|| json!({}));
+        if let Some(object) = config.as_object_mut() {
+            for (name, text) in routing {
+                object.insert(name.clone(), Value::String(text.clone()));
+            }
+        }
+        config
+    };
 
     if req.main_module.is_none() {
         // wrangler lines 63081-63091: assets-only releases take this early branch: assets,
@@ -1197,6 +1245,52 @@ mod tests {
         );
         assert_eq!(metadata["compatibility_date"], "2026-12-01");
         assert_eq!(metadata["compatibility_flags"], json!(["nodejs_compat"]));
+    }
+
+    #[test]
+    fn root_headers_and_redirects_go_into_the_assets_config_not_the_manifest() {
+        let work = tempfile::tempdir().unwrap();
+        write_file(work.path(), "assets/index.html", b"<h1>hi</h1>");
+        write_file(work.path(), "assets/_headers", b"/*\n  X-Frame-Options: DENY\n");
+        write_file(work.path(), "assets/_redirects", b"/old /new 301\n");
+        write_file(work.path(), "assets/docs/_headers", b"kept as an asset");
+        let seen_manifest = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+        let seen = seen_manifest.clone();
+        let http = FakeHttp::new(move |request| {
+            if request.url.ends_with("/assets-upload-session") {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                *seen.lock().unwrap() = body["manifest"].clone();
+                (200, json!({"success": true, "result": {"jwt": "j", "buckets": []}}))
+            } else {
+                (200, json!({"success": true, "result": {"id": "v"}}))
+            }
+        });
+        let bindings: Vec<Binding> = Vec::new();
+        let req = VersionUpload {
+            account: "acct123",
+            script: "site",
+            dir: work.path(),
+            main_module: None,
+            compatibility_date: "2026-12-01",
+            compatibility_flags: &[],
+            bindings: &bindings,
+            assets_config: Some(json!({"html_handling": "auto-trailing-slash"})),
+            tag: "t",
+            message: "m",
+        };
+        upload_version(http.as_ref(), &Secret::new("tok"), &req).unwrap();
+        let manifest = seen_manifest.lock().unwrap().clone();
+        let keys: Vec<&String> = manifest.as_object().unwrap().keys().collect();
+        assert_eq!(keys, vec!["/docs/_headers", "/index.html"]);
+        let version = http
+            .requests()
+            .into_iter()
+            .find(|r| r.url.contains("/versions"))
+            .unwrap();
+        let config = &metadata_of(&version)["assets"]["config"];
+        assert_eq!(config["html_handling"], "auto-trailing-slash");
+        assert_eq!(config["_headers"], "/*\n  X-Frame-Options: DENY\n");
+        assert_eq!(config["_redirects"], "/old /new 301\n");
     }
 
     #[test]
