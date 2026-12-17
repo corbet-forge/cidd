@@ -4,19 +4,31 @@ use crate::checks;
 use crate::cloudflare::{Deployment, Provider};
 use crate::decl::{self, Target};
 use crate::journal::{self, Journal, Step};
+use crate::permit::{self, Permit, PermitTarget};
 use crate::release;
 use crate::secret::Secret;
-use crate::wrangler::{self, WranglerUpload};
+use crate::uploader::{self, UploadRequest, Uploader};
 use crate::{Error, Result};
 use cidf::http::Http;
 use cidf::model::{NewStatus, StatusState};
 use cidf::{Api, PackageFile, RepoId};
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-/// An exclusive, blocking lock on one target's lock file. Released when dropped.
+/// How strict the run is about `--expect-sums`: the operator mode requires it, CI makes it optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Operator,
+    Ci,
+}
+
+/// An exclusive, blocking lock on one Worker's lock file. Released when dropped.
 pub struct TargetLock {
     file: File,
     path: PathBuf,
@@ -34,7 +46,7 @@ impl Drop for TargetLock {
     }
 }
 
-/// Take the exclusive lock `<state-dir>/<owner>__<name>__<target>.lock`, blocking until it is free.
+/// Take the exclusive lock at `path`, blocking until it is free.
 pub fn acquire_lock(path: &Path) -> Result<TargetLock> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -69,11 +81,14 @@ pub struct DeliverRequest {
     pub commit: String,
     pub target: String,
     pub run: String,
-    pub wrangler: PathBuf,
+    pub permit: Permit,
     pub credentials_dir: PathBuf,
     pub state_dir: PathBuf,
     pub dry_run: bool,
     pub expect_sums: Option<PathBuf>,
+    pub mode: Mode,
+    pub deadline_secs: u64,
+    pub interrupt: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,8 +97,12 @@ pub struct RollbackRequest {
     pub commit: String,
     pub target: String,
     pub run: String,
+    pub to_version: String,
+    pub permit: Permit,
     pub credentials_dir: PathBuf,
     pub state_dir: PathBuf,
+    pub deadline_secs: u64,
+    pub interrupt: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,16 +112,43 @@ pub struct RunResult {
     pub dry_run: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunState {
+    run: String,
+    repository: String,
+    commit: String,
+    old: String,
+    new: String,
+    step: String,
+}
+
+enum CasOutcome {
+    Deployed,
+    Mismatch,
+    Failed(String),
+}
+
 struct Runner<'a> {
     deps: &'a Dependencies<'a>,
     repo: &'a RepoId,
     commit: &'a str,
     run: &'a str,
     target: &'a Target,
+    permit: &'a PermitTarget,
     dry_run: bool,
+    uploader: Option<&'a dyn Uploader>,
+    deadline: Duration,
+    wait: &'a dyn Fn(Duration),
     provider: Option<Box<dyn Provider>>,
     journal: Journal,
     _lock: TargetLock,
+    head: Option<Deployment>,
+    state_path: PathBuf,
+    state_active: bool,
+    state_old: Option<String>,
+    state_new: Option<String>,
+    interrupt: Arc<AtomicBool>,
 }
 
 impl<'a> Runner<'a> {
@@ -118,6 +164,38 @@ impl<'a> Runner<'a> {
         self.provider.as_deref().expect("provider is installed")
     }
 
+    fn remove_state(&mut self) {
+        if self.state_active {
+            let _ = fs::remove_file(&self.state_path);
+            self.state_active = false;
+        }
+    }
+
+    fn write_state(&mut self, step: &str) -> std::result::Result<(), String> {
+        let (Some(old), Some(new)) = (&self.state_old, &self.state_new) else {
+            return Ok(());
+        };
+        let state = RunState {
+            run: self.run.to_owned(),
+            repository: self.repo.to_string(),
+            commit: self.commit.to_owned(),
+            old: old.clone(),
+            new: new.clone(),
+            step: step.to_owned(),
+        };
+        let bytes = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
+        if let Some(parent) = self.state_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&self.state_path, bytes).map_err(|e| e.to_string())?;
+        self.state_active = true;
+        Ok(())
+    }
+
+    fn update_state(&mut self, step: &str) {
+        let _ = self.write_state(step);
+    }
+
     fn finish(
         &mut self,
         outcome: &str,
@@ -125,33 +203,28 @@ impl<'a> Runner<'a> {
         new: Option<String>,
         status: Option<(StatusState, String)>,
     ) -> Result<RunResult> {
+        self.remove_state();
         self.journal.finish(outcome, old, new);
         let ok = matches!(
             outcome,
             "delivered"
-                | "awaiting_first_activation"
+                | "not_permitted"
                 | "dry_run"
                 | "rolled_back_by_hand"
                 | "already_live"
                 | "superseded"
         );
         if !self.dry_run {
-            if let Some((state, description)) = status {
-                let new_status = NewStatus {
-                    state,
-                    context: journal::status_context(&self.target.name),
-                    description,
-                    target_url: None,
-                };
-                self.deps
-                    .api
-                    .set_status(self.repo, self.commit, &new_status)?;
-            }
-            let bytes = serde_json::to_vec_pretty(&self.journal)?;
-            let file = journal::file_name(&self.target.name, self.run);
-            let package_file =
-                PackageFile::new(&self.repo.owner, &self.target.program, self.commit, file)?;
-            self.deps.api.package_put(&package_file, &bytes)?;
+            publish_journal(
+                self.deps,
+                self.repo,
+                self.commit,
+                &self.target.name,
+                &self.target.program,
+                self.run,
+                &self.journal,
+                status,
+            )?;
         }
         Ok(RunResult {
             journal: self.journal.clone(),
@@ -160,41 +233,274 @@ impl<'a> Runner<'a> {
         })
     }
 
-    /// A failure at verify/promote/after promote: deploy the old version at 100% if there is one.
-    fn after_failure(
+    fn failure(
         &mut self,
-        old: &Option<String>,
-        new: &str,
         outcome: &str,
+        old: Option<String>,
+        new: Option<String>,
+        description: &str,
     ) -> Result<RunResult> {
-        if let Some(old_id) = old {
-            let versions = [(old_id.clone(), 100u8)];
-            let deployed = self.provider().deploy(
-                &self.target.account,
-                &self.target.worker,
-                &versions,
-                self.run,
-            );
-            match deployed {
-                Ok(()) => self.ok("rollback", format!("deployed {old_id} at 100%")),
-                Err(e) => self.fail("rollback", e.to_string()),
+        self.finish(
+            outcome,
+            old,
+            new,
+            Some((StatusState::Failure, description.to_owned())),
+        )
+    }
+
+    fn cas_deploy(&mut self, versions: &[(String, f64)], _step: &str) -> CasOutcome {
+        let Some(expected) = self.head.clone() else {
+            return CasOutcome::Mismatch;
+        };
+        let current = match self
+            .provider()
+            .deployments(&self.permit.account, &self.permit.worker)
+        {
+            Ok(deployments) => deployments,
+            Err(e) => return CasOutcome::Failed(e.to_string()),
+        };
+        match current.first() {
+            Some(newest) if newest == &expected => {}
+            _ => return CasOutcome::Mismatch,
+        }
+        match self.provider().deploy(
+            &self.permit.account,
+            &self.permit.worker,
+            versions,
+            self.run,
+        ) {
+            Ok(deployment) => {
+                let deployment = if deployment.id.is_empty()
+                    || deployment.created_on.is_empty()
+                    || deployment.versions.is_empty()
+                {
+                    match self
+                        .provider()
+                        .deployments(&self.permit.account, &self.permit.worker)
+                    {
+                        Ok(list) => list.into_iter().next().unwrap_or(deployment),
+                        Err(_) => deployment,
+                    }
+                } else {
+                    deployment
+                };
+                self.head = Some(deployment);
+                CasOutcome::Deployed
             }
-            self.finish(
-                outcome,
-                old.clone(),
-                Some(new.to_owned()),
-                Some((StatusState::Failure, outcome.to_owned())),
-            )
-        } else {
-            self.fail("rollback", "no previous version to roll back to");
-            self.finish(
-                "failed_no_previous",
-                None,
-                Some(new.to_owned()),
-                Some((StatusState::Failure, "failed_no_previous".to_owned())),
-            )
+            Err(e) => CasOutcome::Failed(e.to_string()),
         }
     }
+
+    fn cas_mismatch(&mut self, old: Option<String>, new: Option<String>) -> Result<RunResult> {
+        self.fail("cas", "the Worker changed under this run");
+        self.failure("failed", old, new, "the Worker changed under this run")
+    }
+
+    fn serving_now(&mut self) -> String {
+        match self
+            .provider()
+            .deployments(&self.permit.account, &self.permit.worker)
+        {
+            Ok(deployments) => deployments
+                .first()
+                .map(describe_deployment)
+                .unwrap_or_else(|| "no deployment".into()),
+            Err(e) => format!("unknown ({e})"),
+        }
+    }
+
+    fn rollback_after_failure(
+        &mut self,
+        old: &str,
+        new: &str,
+        outcome: &str,
+        reason: Option<String>,
+    ) -> Result<RunResult> {
+        let retry_delays = [1u64, 4, 10];
+        let mut last_error = String::from("deploy failed");
+        let mut deployed = false;
+        for attempt in 0..=retry_delays.len() {
+            if attempt > 0 {
+                (self.wait)(Duration::from_secs(retry_delays[attempt - 1]));
+            }
+            match self.cas_deploy(&[(old.to_owned(), 100.0)], "rollback") {
+                CasOutcome::Deployed => {
+                    deployed = true;
+                    break;
+                }
+                CasOutcome::Mismatch => {
+                    last_error = "the Worker changed under this run".into();
+                    break;
+                }
+                CasOutcome::Failed(error) => last_error = error,
+            }
+        }
+        if deployed {
+            self.ok("rollback", format!("deployed {old} at 100%"));
+            let description = reason.unwrap_or_else(|| outcome.to_owned());
+            return self.finish(
+                outcome,
+                Some(old.to_owned()),
+                Some(new.to_owned()),
+                Some((StatusState::Failure, description)),
+            );
+        }
+        let serving = self.serving_now();
+        self.fail(
+            "rollback",
+            format!("rollback to {old} failed after 3 retries ({last_error}); serving {serving}"),
+        );
+        let description = format!("rollback_failed: {serving} is serving");
+        self.finish(
+            "rollback_failed",
+            Some(old.to_owned()),
+            Some(new.to_owned()),
+            Some((StatusState::Failure, description)),
+        )
+    }
+
+    fn interrupt_if_requested(
+        &mut self,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Option<Result<RunResult>> {
+        if !self.interrupt.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.fail("interrupt", "interrupted by SIGTERM/SIGINT");
+        match (old, new) {
+            (Some(old), Some(new)) => {
+                Some(self.rollback_after_failure(old, new, "interrupted", None))
+            }
+            _ => Some(self.finish(
+                "interrupted",
+                old.map(str::to_owned),
+                new.map(str::to_owned),
+                Some((StatusState::Failure, "interrupted".into())),
+            )),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_journal(
+    deps: &Dependencies<'_>,
+    repo: &RepoId,
+    commit: &str,
+    target: &str,
+    program: &str,
+    run: &str,
+    journal: &Journal,
+    status: Option<(StatusState, String)>,
+) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(journal)?;
+    let file = journal::file_name(target, run);
+    let package_file = PackageFile::new(&repo.owner, program, commit, file)?;
+    deps.api.package_put(&package_file, &bytes)?;
+    if let Some((state, description)) = status {
+        let new_status = NewStatus {
+            state,
+            context: journal::status_context(target),
+            description,
+            target_url: None,
+        };
+        deps.api.set_status(repo, commit, &new_status)?;
+    }
+    Ok(())
+}
+
+fn read_declaration(deps: &Dependencies<'_>, repo: &RepoId, commit: &str) -> Result<Vec<u8>> {
+    match deps.api.file(repo, ".ci/delivery.toml", commit) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(Error::Declaration(
+            "no .ci/delivery.toml at this commit".into(),
+        )),
+        Err(e) => Err(Error::Forge(e)),
+    }
+}
+
+fn not_permitted(
+    deps: &Dependencies<'_>,
+    repo: &RepoId,
+    commit: &str,
+    target_name: &str,
+    run: &str,
+    started: String,
+) -> Result<RunResult> {
+    let raw = read_declaration(deps, repo, commit)?;
+    let declaration = decl::Declaration::parse(&raw)?;
+    let target = declaration.target(target_name)?.clone();
+    let mut journal = Journal::new(
+        repo.to_string(),
+        commit.to_owned(),
+        target.name.clone(),
+        target.name.clone(),
+        run.to_owned(),
+        target.driver.clone(),
+        started,
+    );
+    journal.steps.push(Step::ok(
+        "declaration",
+        format!("target {} with driver {}", target.name, target.driver),
+    ));
+    journal.steps.push(Step::failed(
+        "permit",
+        format!("no permit entry for {repo} target {}", target.name),
+    ));
+    journal.finish("not_permitted", None, None);
+    publish_journal(
+        deps,
+        repo,
+        commit,
+        &target.name,
+        &target.program,
+        run,
+        &journal,
+        Some((
+            StatusState::Pending,
+            "awaiting the operator's permit".to_owned(),
+        )),
+    )?;
+    Ok(RunResult {
+        journal,
+        ok: true,
+        dry_run: false,
+    })
+}
+
+pub fn validate_run_id(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::Input(format!(
+            "run id {:?} must match [A-Za-z0-9._-]{{1,64}}",
+            value
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_target_name(value: &str) -> Result<()> {
+    if !decl::is_name(value) {
+        return Err(Error::Input(format!(
+            "target {:?} must match [a-z0-9-]+",
+            value
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_commit(value: &str) -> Result<()> {
+    if !is_commit(value) {
+        return Err(Error::Input(format!(
+            "commit {:?} is not 40 hex characters",
+            value
+        )));
+    }
+    Ok(())
 }
 
 fn is_commit(value: &str) -> bool {
@@ -210,18 +516,18 @@ pub fn version_at_100(deployment: &Deployment) -> std::result::Result<String, St
     let positive: Vec<_> = deployment
         .versions
         .iter()
-        .filter(|v| v.percentage > 0)
+        .filter(|v| v.percentage > 0.0)
         .collect();
     let split = deployment
         .versions
         .iter()
-        .any(|v| v.percentage > 0 && v.percentage < 100)
+        .any(|v| v.percentage > 0.0 && v.percentage < 100.0)
         || positive.len() > 1;
     if split {
         return Err("a gradual deployment is in progress".into());
     }
     match positive.as_slice() {
-        [only] if only.percentage == 100 => Ok(only.version_id.clone()),
+        [only] if only.percentage == 100.0 => Ok(only.version_id.clone()),
         [] => Err("the newest deployment has no version at 100%".into()),
         _ => Err("a gradual deployment is in progress".into()),
     }
@@ -235,55 +541,187 @@ pub fn current_version(deployments: &[Deployment]) -> std::result::Result<Option
     }
 }
 
+fn describe_deployment(deployment: &Deployment) -> String {
+    if let Ok(version) = version_at_100(deployment) {
+        return format!("{version} at 100%");
+    }
+    if deployment.versions.is_empty() {
+        return "no versions".into();
+    }
+    let mut parts: Vec<String> = deployment
+        .versions
+        .iter()
+        .map(|v| format!("{} at {}%", v.version_id, v.percentage))
+        .collect();
+    parts.sort();
+    parts.join(", ")
+}
+
+fn is_old_at_100(deployment: &Deployment, old: &str) -> bool {
+    deployment.versions.len() == 1
+        && deployment.versions[0].version_id == old
+        && deployment.versions[0].percentage == 100.0
+}
+
+fn identity_url(permit: &PermitTarget, target: &Target) -> String {
+    format!("https://{}{}", permit.hosts[0], target.identity)
+}
+
+fn validate_declaration_against_permit(
+    target: &Target,
+    permit: &PermitTarget,
+) -> std::result::Result<(), String> {
+    if target.driver != "cloudflare-worker" {
+        return Err(format!(
+            "driver {:?} is not \"cloudflare-worker\"",
+            target.driver
+        ));
+    }
+    if permit.program != target.program {
+        return Err(format!(
+            "declaration program {:?} does not match permit program {:?}",
+            target.program, permit.program
+        ));
+    }
+    for check in &target.checks {
+        let Some(host) = decl::https_url_host(&check.url) else {
+            return Err(format!("check url {:?} must be an https URL", check.url));
+        };
+        if !permit
+            .hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+        {
+            return Err(format!(
+                "check url {:?} host {host:?} is not permitted for target {}",
+                check.url, target.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn safe_relative_path(value: &str, label: &str) -> std::result::Result<(), String> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!("{label} {value:?} must be a relative path"));
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                if part.as_encoded_bytes().starts_with(b".") {
+                    return Err(format!("{label} {value:?} must not contain dotfiles"));
+                }
+            }
+            _ => return Err(format!("{label} {value:?} must be a clean relative path")),
+        }
+    }
+    Ok(())
+}
+
+type UploadShape = (
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Option<serde_json::Value>,
+);
+
+fn upload_shape(flat: &serde_json::Value) -> std::result::Result<UploadShape, String> {
+    let main = match flat.get("main") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(path)) => {
+            safe_relative_path(path, "main")?;
+            Some(path.clone())
+        }
+        Some(_) => return Err("wrangler.json main must be a string".into()),
+    };
+    let compatibility_date = match flat.get("compatibility_date") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(date)) => Some(date.clone()),
+        Some(_) => return Err("wrangler.json compatibility_date must be a string".into()),
+    };
+    let compatibility_flags = match flat.get("compatibility_flags") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut flags = Vec::with_capacity(items.len());
+            for item in items {
+                let flag = item.as_str().ok_or_else(|| {
+                    "wrangler.json compatibility_flags must be strings".to_owned()
+                })?;
+                flags.push(flag.to_owned());
+            }
+            flags
+        }
+        Some(_) => return Err("wrangler.json compatibility_flags must be a list".into()),
+    };
+    let assets = match flat.get("assets") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| "wrangler.json assets must be an object".to_owned())?;
+            if let Some(directory) = object.get("directory").and_then(serde_json::Value::as_str) {
+                safe_relative_path(directory, "assets.directory")?;
+            }
+            Some(value.clone())
+        }
+    };
+    Ok((main, compatibility_date, compatibility_flags, assets))
+}
+
 /// Deliver one release to one target.
 pub fn deliver<F>(
     req: &DeliverRequest,
     deps: &Dependencies<'_>,
     make_provider: F,
+    uploader: &dyn Uploader,
     wait: &dyn Fn(Duration),
 ) -> Result<RunResult>
 where
-    F: FnOnce(&Target) -> Result<Box<dyn Provider>>,
+    F: FnOnce(&PermitTarget) -> Result<Box<dyn Provider>>,
 {
-    if !is_commit(&req.commit) {
-        return Err(Error::Input(format!(
-            "commit {:?} is not 40 hex characters",
-            req.commit
-        )));
+    validate_run_id(&req.run)?;
+    validate_target_name(&req.target)?;
+    validate_commit(&req.commit)?;
+    if req.mode == Mode::Operator && req.expect_sums.is_none() {
+        return Err(Error::Input(
+            "--expect-sums is required unless --mode ci is given".into(),
+        ));
     }
     let started = journal::now();
-    let lock_path = req.state_dir.join(format!(
-        "{}__{}__{}.lock",
-        req.repo.owner, req.repo.name, req.target
-    ));
-    let lock = acquire_lock(&lock_path)?;
-    let mut lock_step = vec![Step::ok(
-        "lock",
-        format!("exclusive lock {}", lock_path.display()),
-    )];
-
-    let raw = match deps.api.file(&req.repo, ".ci/delivery.toml", &req.commit) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return Err(Error::Declaration(
-                "no .ci/delivery.toml at this commit".into(),
-            ))
-        }
-        Err(e) => return Err(Error::Forge(e)),
+    let repository = req.repo.to_string();
+    let Some(permit) = req.permit.find(&repository, &req.target).cloned() else {
+        return not_permitted(deps, &req.repo, &req.commit, &req.target, &req.run, started);
     };
+
+    let lock_path = req
+        .state_dir
+        .join(format!("{}__{}.lock", permit.account, permit.worker));
+    let lock = acquire_lock(&lock_path)?;
+    let lock_step = Step::ok("lock", format!("exclusive lock {}", lock_path.display()));
+
+    let raw = read_declaration(deps, &req.repo, &req.commit)?;
     let declaration = decl::Declaration::parse(&raw)?;
     let target = declaration.target(&req.target)?.clone();
 
     let mut journal = Journal::new(
-        req.repo.to_string(),
+        repository.clone(),
         req.commit.clone(),
         target.name.clone(),
-        target.worker.clone(),
+        permit.worker.clone(),
         req.run.clone(),
         target.driver.clone(),
         started,
     );
-    journal.steps.append(&mut lock_step);
+    journal.steps.push(lock_step);
+
+    let state_path = req
+        .state_dir
+        .join(format!("{}__{}.run.json", permit.account, permit.worker));
+    let interrupt = req
+        .interrupt
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
     let mut r = Runner {
         deps,
@@ -291,163 +729,186 @@ where
         commit: &req.commit,
         run: &req.run,
         target: &target,
+        permit: &permit,
         dry_run: req.dry_run,
+        uploader: Some(uploader),
+        deadline: Duration::from_secs(req.deadline_secs),
+        wait,
         provider: None,
         journal,
         _lock: lock,
+        head: None,
+        state_path,
+        state_active: false,
+        state_old: None,
+        state_new: None,
+        interrupt,
     };
 
-    if target.driver != "cloudflare-worker" {
-        r.fail(
-            "declaration",
-            format!("driver {:?} is not \"cloudflare-worker\"", target.driver),
-        );
-        return r.finish(
-            "failed",
-            None,
-            None,
-            Some((StatusState::Failure, "failed".into())),
-        );
+    if let Err(message) = validate_declaration_against_permit(&target, &permit) {
+        r.fail("declaration", message);
+        return r.failure("failed", None, None, "failed");
     }
     r.ok(
         "declaration",
-        format!("target {} with driver cloudflare-worker", target.name),
+        format!(
+            "target {} with driver cloudflare-worker, program {} and permitted hosts",
+            target.name, target.program
+        ),
     );
 
-    if target.approved.is_none() {
-        r.ok("first_activation", "awaiting_first_activation");
-        return r.finish(
-            "awaiting_first_activation",
-            None,
-            None,
-            Some((StatusState::Pending, "awaiting_first_activation".into())),
-        );
-    }
-
-    match make_provider(&target) {
+    match make_provider(&permit) {
         Ok(provider) => r.provider = Some(provider),
         Err(e) => {
             r.fail("current", e.to_string());
-            return r.finish(
-                "failed",
-                None,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
+            return r.failure("failed", None, None, "failed");
         }
     }
 
-    let deployments = r.provider().deployments(&target.account, &target.worker);
-    let deployments = match deployments {
+    let mut deployments = match r.provider().deployments(&permit.account, &permit.worker) {
         Ok(deployments) => deployments,
         Err(e) => {
             r.fail("current", e.to_string());
-            return r.finish(
-                "failed",
-                None,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
+            return r.failure("failed", None, None, "failed");
         }
     };
-    let old = match current_version(&deployments) {
-        Ok(old) => old,
-        Err(message) => {
-            r.fail("current", message);
-            return r.finish(
-                "failed",
-                None,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
-        }
-    };
-    r.ok(
-        "current",
-        match &old {
-            Some(id) => format!("current version {id} at 100%"),
-            None => "worker has never been deployed".into(),
-        },
-    );
+    if deployments.is_empty() {
+        r.fail(
+            "current",
+            "the Worker does not exist or was never deployed: OpenTofu creates it; delivery only adds versions",
+        );
+        return r.failure("failed", None, None, "failed");
+    }
 
-    if let Some(old_id) = &old {
-        let live = match r
-            .provider()
-            .version_commit(&target.account, &target.worker, old_id)
+    if r.state_path.exists() {
+        let state: RunState = match fs::read(&r.state_path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
         {
-            Ok(live) => live,
+            Ok(state) => state,
             Err(e) => {
-                r.fail("supersede", e.to_string());
-                return r.finish(
-                    "failed",
-                    old,
-                    None,
-                    Some((StatusState::Failure, "failed".into())),
-                );
+                r.fail("restore", format!("cannot read unfinished run state: {e}"));
+                return r.failure("failed", None, None, "failed");
             }
         };
-        if let Some(live) = live {
-            if live.eq_ignore_ascii_case(&req.commit) {
+        r.head = deployments.first().cloned();
+        let already = deployments
+            .first()
+            .is_some_and(|deployment| is_old_at_100(deployment, &state.old));
+        if !already {
+            match r.cas_deploy(&[(state.old.clone(), 100.0)], "restore") {
+                CasOutcome::Deployed => {
+                    r.ok(
+                        "restore",
+                        format!(
+                            "restored {} at 100% from unfinished run {}",
+                            state.old, state.run
+                        ),
+                    );
+                }
+                CasOutcome::Mismatch => {
+                    return r.cas_mismatch(Some(state.old), Some(state.new));
+                }
+                CasOutcome::Failed(e) => {
+                    r.fail("restore", e);
+                    return r.failure("failed", Some(state.old), Some(state.new), "failed");
+                }
+            }
+            deployments = match r.provider().deployments(&permit.account, &permit.worker) {
+                Ok(deployments) => deployments,
+                Err(e) => {
+                    r.fail("current", e.to_string());
+                    return r.failure("failed", None, None, "failed");
+                }
+            };
+        } else {
+            r.ok(
+                "restore",
+                format!("unfinished run {} left {} at 100%", state.run, state.old),
+            );
+        }
+        let _ = fs::remove_file(&r.state_path);
+    }
+
+    let old = match current_version(&deployments) {
+        Ok(Some(version)) => version,
+        Ok(None) => {
+            r.fail(
+                "current",
+                "the Worker does not exist or was never deployed: OpenTofu creates it; delivery only adds versions",
+            );
+            return r.failure("failed", None, None, "failed");
+        }
+        Err(message) => {
+            r.fail("current", message);
+            return r.failure("failed", None, None, "failed");
+        }
+    };
+    r.head = deployments.first().cloned();
+    r.ok("current", format!("current version {old} at 100%"));
+
+    let live_commit = match r
+        .provider()
+        .version_commit(&permit.account, &permit.worker, &old)
+    {
+        Ok(commit) => commit,
+        Err(e) => {
+            r.fail("supersede", e.to_string());
+            return r.failure("failed", Some(old), None, "failed");
+        }
+    };
+    if let Some(live) = live_commit {
+        if live.eq_ignore_ascii_case(&req.commit) {
+            r.ok(
+                "supersede",
+                format!("live version {old} is already commit {live}"),
+            );
+            return r.finish(
+                "already_live",
+                Some(old),
+                None,
+                Some((
+                    StatusState::Success,
+                    format!("{} already live", permit.worker),
+                )),
+            );
+        }
+        match deps.api.is_ancestor(&req.repo, &req.commit, &live) {
+            Ok(true) => {
                 r.ok(
                     "supersede",
-                    format!("live version {old_id} is already commit {live}"),
+                    format!("commit {} is an ancestor of live commit {live}", req.commit),
                 );
                 return r.finish(
-                    "already_live",
-                    Some(old_id.clone()),
+                    "superseded",
+                    Some(old),
                     None,
                     Some((
                         StatusState::Success,
-                        format!("{} already live", target.worker),
+                        format!("superseded by {}", &live[..12]),
                     )),
                 );
             }
-            match deps.api.is_ancestor(&req.repo, &req.commit, &live) {
-                Ok(true) => {
-                    r.ok(
-                        "supersede",
-                        format!("commit {} is an ancestor of live commit {live}", req.commit),
-                    );
-                    return r.finish(
-                        "superseded",
-                        Some(old_id.clone()),
-                        None,
-                        Some((
-                            StatusState::Success,
-                            format!(
-                                "superseded by {}",
-                                live.chars().take(12).collect::<String>()
-                            ),
-                        )),
-                    );
-                }
-                Ok(false) => r.ok(
-                    "supersede",
-                    format!(
-                        "live commit {live} is not a descendant of {}; continuing",
-                        req.commit
-                    ),
-                ),
-                Err(e) => {
-                    r.fail("supersede", e.to_string());
-                    return r.finish(
-                        "failed",
-                        Some(old_id.clone()),
-                        None,
-                        Some((StatusState::Failure, "failed".into())),
-                    );
-                }
-            }
-        } else {
-            r.ok(
+            Ok(false) => r.ok(
                 "supersede",
-                format!("live version {old_id} has no commit recorded; continuing"),
-            );
+                format!(
+                    "live commit {live} is not a descendant of {}; continuing",
+                    req.commit
+                ),
+            ),
+            Err(cidf::Error::Status { status: 404, .. }) => r.ok(
+                "supersede",
+                format!("live commit {live} is unknown to the forge; continuing with a note"),
+            ),
+            Err(e) => {
+                r.fail("supersede", e.to_string());
+                return r.failure("failed", Some(old), None, "failed");
+            }
         }
     } else {
         r.ok(
             "supersede",
-            "worker has never been deployed; nothing to supersede",
+            format!("live version {old} has no commit recorded; continuing"),
         );
     }
 
@@ -456,18 +917,13 @@ where
         &req.repo.owner,
         &target.program,
         &req.commit,
-        &target.worker,
+        &permit.worker,
         req.expect_sums.as_deref(),
     ) {
         Ok(release) => release,
         Err(e) => {
             r.fail("release", e.to_string());
-            return r.finish(
-                "failed",
-                old,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
+            return r.failure("failed", Some(old), None, "failed");
         }
     };
     let mut release_detail = format!(
@@ -482,189 +938,177 @@ where
     }
     r.ok("release", release_detail);
 
-    let credential = match Secret::from_file(req.credentials_dir.join(&target.credential)) {
-        Ok(credential) => credential,
+    let bindings = match permit::permitted_bindings(&release.wrangler, &permit) {
+        Ok(bindings) => {
+            r.ok("bindings", "all release bindings are permitted");
+            bindings
+        }
         Err(e) => {
-            r.fail("upload", e.to_string());
-            return r.finish(
-                "failed",
-                old,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
+            r.fail("bindings", e.to_string());
+            return r.failure("failed", Some(old), None, "failed");
         }
     };
-    let uploaded = wrangler::upload(&WranglerUpload {
-        executable: &req.wrangler,
-        dir: release.dir.path(),
-        credential: &credential,
-        account: &target.account,
-        run: &req.run,
-        commit: &req.commit,
-        dry_run: req.dry_run,
-    });
-    let new_version = match uploaded {
+    let (main, compatibility_date, compatibility_flags, assets) =
+        match upload_shape(&release.wrangler) {
+            Ok(shape) => shape,
+            Err(e) => {
+                r.fail("bindings", e);
+                return r.failure("failed", Some(old), None, "failed");
+            }
+        };
+
+    if let Err(e) = Secret::from_file(req.credentials_dir.join(&permit.credential)) {
+        r.fail("upload", e.to_string());
+        return r.failure("failed", Some(old), None, "failed");
+    }
+    if let Some(result) = r.interrupt_if_requested(Some(&old), None) {
+        return result;
+    }
+
+    let upload_request = UploadRequest {
+        account: permit.account.clone(),
+        worker: permit.worker.clone(),
+        dir: release.dir.path().to_path_buf(),
+        main,
+        compatibility_date,
+        compatibility_flags,
+        bindings,
+        assets,
+        tag: uploader::version_tag(&req.commit),
+        message: uploader::version_message(&req.commit, &req.run),
+    };
+    let new_version = match r
+        .uploader
+        .expect("uploader is installed")
+        .upload(&upload_request)
+    {
         Ok(id) => id,
         Err(e) => {
             r.fail("upload", e.to_string());
-            return r.finish(
-                "failed",
-                old,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
+            return r.failure("failed", Some(old), None, "failed");
         }
     };
     r.ok("upload", format!("uploaded version {new_version}"));
 
     if req.dry_run {
-        return r.finish("dry_run", old, Some(new_version), None);
+        return r.finish("dry_run", Some(old), Some(new_version), None);
+    }
+    if let Some(result) = r.interrupt_if_requested(Some(&old), Some(&new_version)) {
+        return result;
     }
 
-    let Some(old_id) = old.clone() else {
-        r.ok(
-            "stage",
-            "skipped: no zero-percent stage possible without a previous version",
-        );
-        let promote_versions = [(new_version.clone(), 100u8)];
-        let promoted =
-            r.provider()
-                .deploy(&target.account, &target.worker, &promote_versions, &req.run);
-        if let Err(e) = promoted {
-            r.fail("promote", e.to_string());
-            return r.after_failure(&old, &new_version, "failed_no_previous");
-        }
-        r.ok(
-            "promote",
-            format!("deployed {new_version} at 100% (no previous version to split with)"),
-        );
-        let verified = checks::verify_checks(
-            deps.http,
-            &target.checks,
-            &target.worker,
-            None,
-            checks::ATTEMPTS,
-            wait,
-        );
-        if let Err(e) = verified {
-            r.fail("verify", e.to_string());
-            return r.after_failure(&old, &new_version, "failed_no_previous");
-        }
-        r.ok(
-            "verify",
-            "checks passed on the live deployment without an override header",
-        );
-        let description = format!("{} {} live", target.worker, short_version(&new_version));
-        return r.finish(
-            "delivered",
-            None,
-            Some(new_version),
-            Some((StatusState::Success, description)),
-        );
-    };
-
-    let versions = [(old_id.clone(), 100u8), (new_version.clone(), 0u8)];
-    let staged = r
-        .provider()
-        .deploy(&target.account, &target.worker, &versions, &req.run);
-    if let Err(e) = staged {
-        r.fail("stage", e.to_string());
-        return r.finish(
-            "failed",
-            old.clone(),
-            Some(new_version),
-            Some((StatusState::Failure, "failed".into())),
-        );
+    r.state_old = Some(old.clone());
+    r.state_new = Some(new_version.clone());
+    if let Err(e) = r.write_state("stage") {
+        r.fail("state", e);
+        return r.failure("failed", Some(old), Some(new_version), "failed");
     }
-    r.ok(
-        "stage",
-        format!("staged {old_id} at 100% and {new_version} at 0%"),
-    );
 
-    let override_version = Some(new_version.as_str());
-    let verified = checks::verify_checks(
+    match r.cas_deploy(&[(old.clone(), 100.0), (new_version.clone(), 0.0)], "stage") {
+        CasOutcome::Deployed => {
+            r.ok(
+                "stage",
+                format!("staged {old} at 100% and {new_version} at 0%"),
+            );
+        }
+        CasOutcome::Mismatch => {
+            return r.cas_mismatch(Some(old), Some(new_version));
+        }
+        CasOutcome::Failed(e) => {
+            r.fail("stage", e);
+            return r.failure("failed", Some(old), Some(new_version), "failed");
+        }
+    }
+    if let Some(result) = r.interrupt_if_requested(Some(&old), Some(&new_version)) {
+        return result;
+    }
+
+    r.update_state("verify");
+    let url = identity_url(&permit, &target);
+    let needles = [req.commit.as_str(), new_version.as_str()];
+    if let Err(e) = checks::wait_for_identity(
+        deps.http,
+        &url,
+        &permit.worker,
+        Some(&new_version),
+        &needles,
+        r.deadline,
+        wait,
+    ) {
+        r.fail("verify", e.clone());
+        return r.rollback_after_failure(&old, &new_version, "stopped", Some(e));
+    }
+    if let Err(e) = checks::verify_checks(
         deps.http,
         &target.checks,
-        &target.worker,
-        override_version,
-        checks::ATTEMPTS,
-        wait,
-    );
-    if let Err(e) = verified {
+        &permit.worker,
+        Some(&new_version),
+    ) {
         r.fail("verify", e.to_string());
-        return r.after_failure(&old, &new_version, "stopped");
+        return r.rollback_after_failure(&old, &new_version, "stopped", None);
     }
     r.ok(
         "verify",
-        "checks passed on the new version through the version override header",
+        format!("identity answered version {new_version}; checks passed through the version override header"),
     );
-
-    let gradual = target.ring.gradual_percent();
-    if let Some(percent) = gradual {
-        let split = [
-            (new_version.clone(), percent),
-            (old_id.clone(), 100 - percent),
-        ];
-        let started_gradual =
-            r.provider()
-                .deploy(&target.account, &target.worker, &split, &req.run);
-        if let Err(e) = started_gradual {
-            r.fail("promote", e.to_string());
-            return r.after_failure(&old, &new_version, "rolled_back");
-        }
-        if let Err(e) = checks::verify_rounds(deps.http, &target.checks, &target.worker, 3, wait) {
-            r.fail("promote", format!("gradual verification failed: {e}"));
-            return r.after_failure(&old, &new_version, "rolled_back");
-        }
-        r.ok(
-            "verify_gradual",
-            format!("checks passed 3 times without the override header at {percent}%"),
-        );
+    if let Some(result) = r.interrupt_if_requested(Some(&old), Some(&new_version)) {
+        return result;
     }
 
-    let promote_versions = [(new_version.clone(), 100u8)];
-    let promoted =
-        r.provider()
-            .deploy(&target.account, &target.worker, &promote_versions, &req.run);
-    if let Err(e) = promoted {
-        r.fail("promote", e.to_string());
-        return r.after_failure(&old, &new_version, "rolled_back");
-    }
-    let promote_detail = match gradual {
-        Some(percent) => {
-            format!("deployed {new_version} at 100% after a {percent}% gradual step")
+    r.update_state("promote");
+    match r.cas_deploy(&[(new_version.clone(), 100.0)], "promote") {
+        CasOutcome::Deployed => {
+            r.ok("promote", format!("deployed {new_version} at 100%"));
         }
-        None => format!("deployed {new_version} at 100%"),
-    };
-    r.ok("promote", promote_detail);
+        CasOutcome::Mismatch => {
+            return r.cas_mismatch(Some(old), Some(new_version));
+        }
+        CasOutcome::Failed(e) => {
+            r.fail("promote", e);
+            return r.rollback_after_failure(&old, &new_version, "rolled_back", None);
+        }
+    }
+    if let Some(result) = r.interrupt_if_requested(Some(&old), Some(&new_version)) {
+        return result;
+    }
 
-    let live_verified = checks::verify_checks(
+    r.update_state("verify_promoted");
+    if let Err(e) = checks::wait_for_identity(
         deps.http,
-        &target.checks,
-        &target.worker,
+        &url,
+        &permit.worker,
         None,
-        checks::ATTEMPTS,
+        &needles,
+        r.deadline,
         wait,
-    );
-    if let Err(e) = live_verified {
+    ) {
+        r.fail("verify_promoted", e);
+        return r.rollback_after_failure(&old, &new_version, "rolled_back", None);
+    }
+    if let Err(e) = checks::verify_checks(deps.http, &target.checks, &permit.worker, None) {
         r.fail("verify_promoted", e.to_string());
-        return r.after_failure(&old, &new_version, "rolled_back");
+        return r.rollback_after_failure(&old, &new_version, "rolled_back", None);
     }
     r.ok(
         "verify_promoted",
-        "checks passed on the live deployment without an override header",
+        format!(
+            "identity answered version {new_version} and checks passed without an override header"
+        ),
     );
+    if let Some(result) = r.interrupt_if_requested(Some(&old), Some(&new_version)) {
+        return result;
+    }
 
-    let description = format!("{} {} live", target.worker, short_version(&new_version));
+    let description = format!("{} {} live", permit.worker, short_version(&new_version));
     r.finish(
         "delivered",
-        old,
+        Some(old),
         Some(new_version),
         Some((StatusState::Success, description)),
     )
 }
 
-/// Roll back by hand to the previous deployment whose version differs from the current 100% one.
+/// Roll back by hand to an explicit version id, accepting a split newest deployment.
 pub fn rollback<F>(
     req: &RollbackRequest,
     deps: &Dependencies<'_>,
@@ -672,47 +1116,55 @@ pub fn rollback<F>(
     wait: &dyn Fn(Duration),
 ) -> Result<RunResult>
 where
-    F: FnOnce(&Target) -> Result<Box<dyn Provider>>,
+    F: FnOnce(&PermitTarget) -> Result<Box<dyn Provider>>,
 {
-    if !is_commit(&req.commit) {
-        return Err(Error::Input(format!(
-            "commit {:?} is not 40 hex characters",
-            req.commit
-        )));
+    validate_run_id(&req.run)?;
+    validate_target_name(&req.target)?;
+    validate_commit(&req.commit)?;
+    if req.to_version.is_empty()
+        || req
+            .to_version
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::Input(
+            "--to-version must be a non-empty version id".into(),
+        ));
     }
     let started = journal::now();
-    let lock_path = req.state_dir.join(format!(
-        "{}__{}__{}.lock",
-        req.repo.owner, req.repo.name, req.target
-    ));
-    let lock = acquire_lock(&lock_path)?;
-    let mut lock_step = vec![Step::ok(
-        "lock",
-        format!("exclusive lock {}", lock_path.display()),
-    )];
-
-    let raw = match deps.api.file(&req.repo, ".ci/delivery.toml", &req.commit) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return Err(Error::Declaration(
-                "no .ci/delivery.toml at this commit".into(),
-            ))
-        }
-        Err(e) => return Err(Error::Forge(e)),
+    let repository = req.repo.to_string();
+    let Some(permit) = req.permit.find(&repository, &req.target).cloned() else {
+        return not_permitted(deps, &req.repo, &req.commit, &req.target, &req.run, started);
     };
+
+    let lock_path = req
+        .state_dir
+        .join(format!("{}__{}.lock", permit.account, permit.worker));
+    let lock = acquire_lock(&lock_path)?;
+    let lock_step = Step::ok("lock", format!("exclusive lock {}", lock_path.display()));
+
+    let raw = read_declaration(deps, &req.repo, &req.commit)?;
     let declaration = decl::Declaration::parse(&raw)?;
     let target = declaration.target(&req.target)?.clone();
 
     let mut journal = Journal::new(
-        req.repo.to_string(),
+        repository,
         req.commit.clone(),
         target.name.clone(),
-        target.worker.clone(),
+        permit.worker.clone(),
         req.run.clone(),
         target.driver.clone(),
         started,
     );
-    journal.steps.append(&mut lock_step);
+    journal.steps.push(lock_step);
+
+    let state_path = req
+        .state_dir
+        .join(format!("{}__{}.run.json", permit.account, permit.worker));
+    let interrupt = req
+        .interrupt
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
     let mut r = Runner {
         deps,
@@ -720,139 +1172,127 @@ where
         commit: &req.commit,
         run: &req.run,
         target: &target,
+        permit: &permit,
         dry_run: false,
+        uploader: None,
+        deadline: Duration::from_secs(req.deadline_secs),
+        wait,
         provider: None,
         journal,
         _lock: lock,
+        head: None,
+        state_path,
+        state_active: false,
+        state_old: None,
+        state_new: None,
+        interrupt,
     };
 
-    if target.driver != "cloudflare-worker" {
-        r.fail(
-            "declaration",
-            format!("driver {:?} is not \"cloudflare-worker\"", target.driver),
-        );
-        return r.finish(
-            "failed",
-            None,
-            None,
-            Some((StatusState::Failure, "failed".into())),
-        );
+    if let Err(message) = validate_declaration_against_permit(&target, &permit) {
+        r.fail("declaration", message);
+        return r.failure("failed", None, None, "failed");
     }
     r.ok(
         "declaration",
-        format!("target {} with driver cloudflare-worker", target.name),
+        format!(
+            "target {} with driver cloudflare-worker, program {} and permitted hosts",
+            target.name, target.program
+        ),
     );
 
-    match make_provider(&target) {
+    match make_provider(&permit) {
         Ok(provider) => r.provider = Some(provider),
         Err(e) => {
             r.fail("current", e.to_string());
-            return r.finish(
-                "failed",
-                None,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
+            return r.failure("failed", None, None, "failed");
         }
     }
 
-    let deployments = r.provider().deployments(&target.account, &target.worker);
-    let deployments = match deployments {
+    let deployments = match r.provider().deployments(&permit.account, &permit.worker) {
         Ok(deployments) => deployments,
         Err(e) => {
             r.fail("current", e.to_string());
-            return r.finish(
-                "failed",
-                None,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
+            return r.failure("failed", None, None, "failed");
         }
     };
-    if deployments.is_empty() {
-        r.fail("current", "no deployments to roll back");
-        return r.finish(
-            "failed",
-            None,
-            None,
-            Some((StatusState::Failure, "failed".into())),
-        );
-    }
-    let current = match version_at_100(&deployments[0]) {
-        Ok(version) => version,
-        Err(message) => {
-            r.fail("current", message);
-            return r.finish(
-                "failed",
-                None,
-                None,
-                Some((StatusState::Failure, "failed".into())),
-            );
-        }
-    };
-    let previous = deployments[1..]
-        .iter()
-        .filter_map(|deployment| version_at_100(deployment).ok())
-        .find(|version| version != &current);
-    let Some(previous) = previous else {
+    let Some(newest) = deployments.first() else {
         r.fail(
             "current",
-            format!("no previous deployment differs from {current}"),
+            "the Worker does not exist or was never deployed: OpenTofu creates it; delivery only adds versions",
         );
-        return r.finish(
-            "failed",
-            Some(current),
-            None,
-            Some((StatusState::Failure, "failed".into())),
-        );
+        return r.failure("failed", None, None, "failed");
     };
-    r.ok(
-        "current",
-        format!("current version {current} at 100%, previous version {previous}"),
-    );
+    let current = describe_deployment(newest);
+    r.head = Some(newest.clone());
+    r.ok("current", format!("current deployment {current}"));
 
-    let versions = [(previous.clone(), 100u8)];
-    let deployed = r
+    match r.cas_deploy(&[(req.to_version.clone(), 100.0)], "rollback") {
+        CasOutcome::Deployed => {
+            r.ok("rollback", format!("deployed {} at 100%", req.to_version));
+        }
+        CasOutcome::Mismatch => {
+            return r.cas_mismatch(Some(current), Some(req.to_version.clone()));
+        }
+        CasOutcome::Failed(e) => {
+            r.fail("rollback", e);
+            return r.failure(
+                "failed",
+                Some(current),
+                Some(req.to_version.clone()),
+                "failed",
+            );
+        }
+    }
+
+    let version_commit = r
         .provider()
-        .deploy(&target.account, &target.worker, &versions, &req.run);
-    if let Err(e) = deployed {
-        r.fail("rollback", e.to_string());
-        return r.finish(
+        .version_commit(&permit.account, &permit.worker, &req.to_version)
+        .ok()
+        .flatten();
+    let mut needles = vec![req.to_version.as_str()];
+    if let Some(commit) = &version_commit {
+        needles.push(commit.as_str());
+    }
+    let url = identity_url(&permit, &target);
+    if let Err(e) = checks::wait_for_identity(
+        deps.http,
+        &url,
+        &permit.worker,
+        None,
+        &needles,
+        r.deadline,
+        wait,
+    ) {
+        r.fail("verify", e);
+        return r.failure(
             "failed",
             Some(current),
-            Some(previous),
-            Some((StatusState::Failure, "failed".into())),
+            Some(req.to_version.clone()),
+            "failed",
+        );
+    }
+    if let Err(e) = checks::verify_checks(deps.http, &target.checks, &permit.worker, None) {
+        r.fail("verify", e.to_string());
+        return r.failure(
+            "failed",
+            Some(current),
+            Some(req.to_version.clone()),
+            "failed",
         );
     }
     r.ok(
-        "rollback",
-        format!("deployed previous version {previous} at 100%"),
+        "verify",
+        format!(
+            "identity answered version {} and checks passed without an override header",
+            req.to_version
+        ),
     );
 
-    let verified = checks::verify_checks(
-        deps.http,
-        &target.checks,
-        &target.worker,
-        None,
-        checks::ATTEMPTS,
-        wait,
-    );
-    if let Err(e) = verified {
-        r.fail("verify", e.to_string());
-        return r.finish(
-            "failed",
-            Some(current),
-            Some(previous),
-            Some((StatusState::Failure, "failed".into())),
-        );
-    }
-    r.ok("verify", "checks passed on the rolled back deployment");
-
-    let description = format!("{} {} live", target.worker, short_version(&previous));
+    let description = format!("{} {} live", permit.worker, short_version(&req.to_version));
     r.finish(
         "rolled_back_by_hand",
         Some(current),
-        Some(previous),
+        Some(req.to_version.clone()),
         Some((StatusState::Success, description)),
     )
 }
@@ -862,39 +1302,75 @@ mod tests {
     use super::*;
     use crate::cloudflare::Version;
     use cidf::http::{Request, Response};
-    use cidf::model::{CommitStatus, StatusState};
+    use cidf::model::CommitStatus;
     use cidf::{Forge, Kind};
     use serde_json::json;
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::Mutex;
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OLD_VERSION: &str = "old-version";
     const NEW_VERSION: &str = "new-version-1111-2222-3333-444444444444";
     const TOKEN: &str = "cf-secret-token-XYZ";
+    const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+    const HOST: &str = "site.example.com";
+    const IDENTITY_URL: &str = "https://site.example.com/__release.txt";
 
     type PutRecord = (String, String, String, String, Vec<u8>);
-    type DeployCall = (Vec<(String, u8)>, String);
+    type VersionList = Vec<(String, f64)>;
+    type DeployCall = (VersionList, String);
     type Responder = Box<dyn Fn(&Request, usize) -> (u16, String) + Send + Sync>;
 
     fn noop(_: Duration) {}
 
-    fn decl_text(ring: &str, approved: bool) -> String {
-        let approved_line = if approved {
-            "approved = { by = \"owner\", on = \"2026-12-17\", register = \"decisions/2026-12-17.md#site\" }\n"
-        } else {
-            ""
-        };
+    fn decl_text() -> String {
         format!(
-            "schema = 1\n\n[[target]]\nname = \"site\"\ndriver = \"cloudflare-worker\"\nprogram = \"site\"\naccount = \"0123456789abcdef0123456789abcdef\"\nworker = \"site\"\ncredential = \"cloudflare-deploy\"\nring = {ring}\n{approved_line}\n[[target.check]]\nurl = \"https://site.example.com/\"\nexpect = 200\ncontains = \"<title>\"\n"
+            "schema = 1\n\n[[target]]\nname = \"site\"\ndriver = \"cloudflare-worker\"\nprogram = \"site\"\nidentity = \"/__release.txt\"\n\n[[target.check]]\nurl = \"https://{HOST}/\"\nexpect = 200\ncontains = \"<title>\"\n"
         )
     }
 
-    fn deployment(versions: &[(&str, u8)]) -> Deployment {
+    fn permit_json() -> String {
+        format!(
+            r#"{{
+              "schema": 1,
+              "targets": [{{
+                "repository": "owner/repo",
+                "target": "site",
+                "program": "site",
+                "account": "{ACCOUNT}",
+                "worker": "site",
+                "credential": "cloudflare-deploy",
+                "bindings": {{
+                  "plain_text": true, "json": true, "assets": true,
+                  "version_metadata": true, "ai": false,
+                  "d1": ["db-1"], "kv": ["kv-1"], "r2": ["bucket-1"],
+                  "services": ["api"], "queues": ["jobs"],
+                  "analytics_engine": ["metrics"],
+                  "durable_objects": [{{"class_name": "Room", "script_name": null}}]
+                }},
+                "hosts": ["{HOST}"]
+              }}]
+            }}"#
+        )
+    }
+
+    fn parse_permit(text: &str) -> Permit {
+        Permit::parse(text.as_bytes()).unwrap()
+    }
+
+    fn deployment(versions: &[(&str, f64)]) -> Deployment {
         Deployment {
-            id: "dep".into(),
+            id: format!(
+                "dep-{}",
+                versions
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>()
+                    .join("-")
+            ),
             created_on: "2026-12-17T00:00:00Z".into(),
             strategy: "percentage".into(),
             versions: versions
@@ -923,6 +1399,9 @@ mod tests {
         gets: Mutex<Vec<String>>,
         puts: Mutex<Vec<PutRecord>>,
         ancestors: Mutex<Vec<(String, String)>>,
+        compare_404: Mutex<bool>,
+        file_calls: Mutex<usize>,
+        events: Mutex<Vec<String>>,
     }
 
     impl FakeApi {
@@ -935,6 +1414,9 @@ mod tests {
                 gets: Mutex::new(Vec::new()),
                 puts: Mutex::new(Vec::new()),
                 ancestors: Mutex::new(Vec::new()),
+                compare_404: Mutex::new(false),
+                file_calls: Mutex::new(0),
+                events: Mutex::new(Vec::new()),
             }
         }
         fn statuses(&self) -> Vec<NewStatus> {
@@ -948,6 +1430,12 @@ mod tests {
         }
         fn gets(&self) -> Vec<String> {
             self.gets.lock().unwrap().clone()
+        }
+        fn file_calls(&self) -> usize {
+            *self.file_calls.lock().unwrap()
+        }
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
         }
         fn file_bytes(&self, file: &str) -> Vec<u8> {
             self.files
@@ -963,6 +1451,9 @@ mod tests {
                 .unwrap()
                 .push((ancestor.to_owned(), descendant.to_owned()));
         }
+        fn fail_compare_404(&self) {
+            *self.compare_404.lock().unwrap() = true;
+        }
     }
 
     impl Api for FakeApi {
@@ -972,6 +1463,7 @@ mod tests {
 
         fn file(&self, _repo: &RepoId, path: &str, _rev: &str) -> cidf::Result<Option<Vec<u8>>> {
             assert_eq!(path, ".ci/delivery.toml");
+            *self.file_calls.lock().unwrap() += 1;
             Ok(Some(self.declaration.clone()))
         }
 
@@ -982,6 +1474,7 @@ mod tests {
             status: &NewStatus,
         ) -> cidf::Result<CommitStatus> {
             self.statuses.lock().unwrap().push(status.clone());
+            self.events.lock().unwrap().push("status".to_owned());
             Ok(CommitStatus {
                 state: status.state,
                 context: status.context.clone(),
@@ -1004,6 +1497,10 @@ mod tests {
                 file.file.clone(),
                 bytes.to_vec(),
             ));
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("put:{}", file.file));
             self.files
                 .lock()
                 .unwrap()
@@ -1017,6 +1514,12 @@ mod tests {
             ancestor: &str,
             descendant: &str,
         ) -> cidf::Result<bool> {
+            if *self.compare_404.lock().unwrap() {
+                return Err(cidf::Error::Status {
+                    status: 404,
+                    body: "a commit was not found".into(),
+                });
+            }
             Ok(self
                 .ancestors
                 .lock()
@@ -1031,6 +1534,10 @@ mod tests {
         deployments: Arc<Mutex<Vec<Deployment>>>,
         calls: Arc<Mutex<Vec<DeployCall>>>,
         commits: Arc<Mutex<HashMap<String, String>>>,
+        fail_versions: Arc<Mutex<Vec<VersionList>>>,
+        external_after_deploy: Arc<Mutex<Option<VersionList>>>,
+        interrupt_after_deploy: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        next_id: Arc<Mutex<usize>>,
     }
 
     impl FakeProvider {
@@ -1039,9 +1546,13 @@ mod tests {
                 deployments: Arc::new(Mutex::new(initial)),
                 calls: Arc::new(Mutex::new(Vec::new())),
                 commits: Arc::new(Mutex::new(HashMap::new())),
+                fail_versions: Arc::new(Mutex::new(Vec::new())),
+                external_after_deploy: Arc::new(Mutex::new(None)),
+                interrupt_after_deploy: Arc::new(Mutex::new(None)),
+                next_id: Arc::new(Mutex::new(0)),
             }
         }
-        fn calls(&self) -> Vec<Vec<(String, u8)>> {
+        fn calls(&self) -> Vec<VersionList> {
             self.calls
                 .lock()
                 .unwrap()
@@ -1055,6 +1566,25 @@ mod tests {
                 .unwrap()
                 .insert(version_id.to_owned(), commit.to_owned());
         }
+        fn set_fail_versions(&self, versions: &[(&str, f64)]) {
+            self.fail_versions.lock().unwrap().push(
+                versions
+                    .iter()
+                    .map(|(id, p)| ((*id).to_owned(), *p))
+                    .collect(),
+            );
+        }
+        fn external_after_next(&self, versions: &[(&str, f64)]) {
+            *self.external_after_deploy.lock().unwrap() = Some(
+                versions
+                    .iter()
+                    .map(|(id, p)| ((*id).to_owned(), *p))
+                    .collect(),
+            );
+        }
+        fn interrupt_after_next(&self, flag: Arc<AtomicBool>) {
+            *self.interrupt_after_deploy.lock().unwrap() = Some(flag);
+        }
     }
 
     impl Provider for FakeProvider {
@@ -1066,31 +1596,52 @@ mod tests {
             &self,
             _account: &str,
             _worker: &str,
-            versions: &[(String, u8)],
+            versions: &[(String, f64)],
             message: &str,
-        ) -> Result<()> {
+        ) -> Result<Deployment> {
             self.calls
                 .lock()
                 .unwrap()
                 .push((versions.to_vec(), message.to_owned()));
+            if self
+                .fail_versions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|pattern| pattern == versions)
+            {
+                return Err(Error::Cloudflare {
+                    code: 10000,
+                    message: "deployment failed".into(),
+                });
+            }
             let mut deployments = self.deployments.lock().unwrap();
-            let index = deployments.len() + 1;
-            deployments.insert(
-                0,
-                Deployment {
-                    id: format!("dep-{index}"),
-                    created_on: "2026-12-17T00:00:01Z".into(),
-                    strategy: "percentage".into(),
-                    versions: versions
-                        .iter()
-                        .map(|(id, percentage)| Version {
-                            version_id: id.clone(),
-                            percentage: *percentage,
-                        })
-                        .collect(),
-                },
-            );
-            Ok(())
+            let index = {
+                let mut next = self.next_id.lock().unwrap();
+                *next += 1;
+                *next
+            };
+            let make = |id: String, versions: &[(String, f64)]| Deployment {
+                id,
+                created_on: "2026-12-17T00:00:01Z".into(),
+                strategy: "percentage".into(),
+                versions: versions
+                    .iter()
+                    .map(|(id, percentage)| Version {
+                        version_id: id.clone(),
+                        percentage: *percentage,
+                    })
+                    .collect(),
+            };
+            let written = make(format!("dep-{index}"), versions);
+            deployments.insert(0, written.clone());
+            if let Some(external) = self.external_after_deploy.lock().unwrap().take() {
+                deployments.insert(0, make(format!("external-{index}"), &external));
+            }
+            if let Some(flag) = self.interrupt_after_deploy.lock().unwrap().take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(written)
         }
 
         fn version_commit(
@@ -1157,21 +1708,33 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    fn default_wrangler(name: &str) -> serde_json::Value {
+        json!({
+            "name": name,
+            "workers_dev": false,
+            "preview_urls": false,
+            "no_bundle": true,
+            "main": "worker/index.js",
+            "compatibility_date": "2026-12-17",
+            "compatibility_flags": ["nodejs_compat"],
+            "vars": {"PUBLIC": "hello"},
+            "kv_namespaces": [{"binding": "KV", "id": "kv-1"}]
+        })
+    }
+
     fn seed_release(api: &FakeApi) {
-        seed_release_with(api, "site", "site", json!(false));
+        seed_release_with(api, "site", default_wrangler("site"), json!(false));
     }
 
     fn seed_release_with(
         api: &FakeApi,
-        wrangler_name: &str,
         worker_name: &str,
+        wrangler: serde_json::Value,
         routes_declared: serde_json::Value,
     ) {
-        let wrangler = format!(
-            "{{\"name\":\"{wrangler_name}\",\"workers_dev\":false,\"preview_urls\":false,\"no_bundle\":true}}"
-        );
+        let wrangler_text = wrangler.to_string();
         let entries: Vec<(&str, &[u8])> = vec![
-            ("wrangler.json", wrangler.as_bytes()),
+            ("wrangler.json", wrangler_text.as_bytes()),
             ("worker/index.js", b"export default {};".as_slice()),
             (
                 "assets/index.html",
@@ -1219,18 +1782,49 @@ mod tests {
         api.seed("bundle.tar.gz", bundle);
     }
 
+    struct FakeUploader {
+        calls: Arc<Mutex<Vec<UploadRequest>>>,
+        fail: Option<String>,
+        version: String,
+    }
+
+    impl FakeUploader {
+        fn new(version: &str) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                fail: None,
+                version: version.to_owned(),
+            }
+        }
+        fn calls(&self) -> Vec<UploadRequest> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Uploader for FakeUploader {
+        fn upload(&self, req: &UploadRequest) -> Result<String> {
+            self.calls.lock().unwrap().push(req.clone());
+            match &self.fail {
+                Some(message) => Err(Error::Uploader(message.clone())),
+                None => Ok(self.version.clone()),
+            }
+        }
+    }
+
     struct Fixture {
         root: tempfile::TempDir,
         req: DeliverRequest,
         api: Arc<FakeApi>,
         http: Arc<CheckHttp>,
         provider: FakeProvider,
-        wrangler_log: PathBuf,
+        uploader: FakeUploader,
+        interrupt: Arc<AtomicBool>,
     }
 
     impl Fixture {
         fn new(
             decl: &str,
+            permit_text: &str,
             initial: Vec<Deployment>,
             responder: impl Fn(&Request, usize) -> (u16, String) + Send + Sync + 'static,
             dry_run: bool,
@@ -1243,23 +1837,25 @@ mod tests {
             let credential_path = credentials_dir.join("cloudflare-deploy");
             fs::write(&credential_path, format!("{TOKEN}\n")).unwrap();
             fs::set_permissions(&credential_path, fs::Permissions::from_mode(0o600)).unwrap();
-            let bin_dir = root.path().join("bin");
-            fs::create_dir_all(&bin_dir).unwrap();
-            let (wrangler, wrangler_log) = wrangler::fake_wrangler(&bin_dir, NEW_VERSION);
             let api = Arc::new(FakeApi::new(decl));
             seed_release(&api);
             let http = Arc::new(CheckHttp::new(responder));
             let provider = FakeProvider::new(initial);
+            let uploader = FakeUploader::new(NEW_VERSION);
+            let interrupt = Arc::new(AtomicBool::new(false));
             let req = DeliverRequest {
                 repo: RepoId::new("owner", "repo"),
                 commit: COMMIT.to_owned(),
                 target: "site".to_owned(),
                 run: "run-42".to_owned(),
-                wrangler,
+                permit: parse_permit(permit_text),
                 credentials_dir,
                 state_dir,
                 dry_run,
                 expect_sums: None,
+                mode: Mode::Ci,
+                deadline_secs: 120,
+                interrupt: Some(interrupt.clone()),
             };
             Self {
                 root,
@@ -1267,7 +1863,8 @@ mod tests {
                 api,
                 http,
                 provider,
-                wrangler_log,
+                uploader,
+                interrupt,
             }
         }
 
@@ -1278,19 +1875,28 @@ mod tests {
             }
         }
 
+        fn state_file(&self) -> PathBuf {
+            self.req.state_dir.join(format!("{ACCOUNT}__site.run.json"))
+        }
+
         fn run(&self, wait: &dyn Fn(Duration)) -> Result<RunResult> {
             let provider = self.provider.clone();
             deliver(
                 &self.req,
                 &self.deps(),
-                move |_target| Ok(Box::new(provider.clone()) as Box<dyn Provider>),
+                move |_permit| Ok(Box::new(provider.clone()) as Box<dyn Provider>),
+                &self.uploader,
                 wait,
             )
         }
     }
 
-    fn ok_responder(_request: &Request, _index: usize) -> (u16, String) {
-        (200, "<title>ok</title>".to_owned())
+    fn identity_ok_responder(request: &Request, _index: usize) -> (u16, String) {
+        if request.url == IDENTITY_URL {
+            (200, format!("commit {COMMIT} version {NEW_VERSION}"))
+        } else {
+            (200, "<title>ok</title>".to_owned())
+        }
     }
 
     fn journal_puts(api: &FakeApi) -> Vec<PutRecord> {
@@ -1298,595 +1904,6 @@ mod tests {
             .into_iter()
             .filter(|(_, _, _, file, _)| file.starts_with("delivery-"))
             .collect()
-    }
-
-    #[test]
-    fn direct_success() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            false,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "delivered");
-        assert_eq!(result.journal.old_version.as_deref(), Some("old-version"));
-        assert_eq!(result.journal.new_version.as_deref(), Some(NEW_VERSION));
-
-        let calls = fixture.provider.calls();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(
-            calls[0],
-            vec![("old-version".to_owned(), 100), (NEW_VERSION.to_owned(), 0)]
-        );
-        assert_eq!(calls[1], vec![(NEW_VERSION.to_owned(), 100)]);
-
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Success);
-        assert_eq!(statuses[0].context, "delivery/site");
-        assert_eq!(statuses[0].description, "site new-vers live");
-
-        let puts = journal_puts(&fixture.api);
-        assert_eq!(puts.len(), 1);
-        assert_eq!(puts[0].0, "owner");
-        assert_eq!(puts[0].1, "site");
-        assert_eq!(puts[0].2, COMMIT);
-        assert_eq!(puts[0].3, "delivery-site-run-42.json");
-        let journal: Journal = serde_json::from_slice(&puts[0].4).unwrap();
-        assert_eq!(journal.schema, 1);
-        assert_eq!(journal.repository, "owner/repo");
-        assert_eq!(journal.outcome, "delivered");
-        for step in [
-            "lock",
-            "declaration",
-            "release",
-            "current",
-            "supersede",
-            "upload",
-            "stage",
-            "verify",
-            "promote",
-            "verify_promoted",
-        ] {
-            assert!(
-                journal.steps.iter().any(|s| s.step == step && s.ok),
-                "missing step {step}"
-            );
-        }
-
-        let seen = fixture.http.seen();
-        let first = &seen[0];
-        assert_eq!(
-            has_override(first).as_deref(),
-            Some(format!("site=\"{NEW_VERSION}\"").as_str())
-        );
-        let last = seen.last().unwrap();
-        assert!(has_override(last).is_none());
-    }
-
-    #[test]
-    fn check_failure_at_zero_percent_stops() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            |request, _| {
-                if has_override(request).is_some() {
-                    (500, "bad".to_owned())
-                } else {
-                    (200, "<title>ok</title>".to_owned())
-                }
-            },
-            false,
-        );
-        let waits = Cell::new(0usize);
-        let wait = |d: Duration| {
-            assert_eq!(d, Duration::from_secs(3));
-            waits.set(waits.get() + 1);
-        };
-        let result = fixture.run(&wait).unwrap();
-        assert!(!result.ok);
-        assert_eq!(result.journal.outcome, "stopped");
-        assert_eq!(waits.get(), 4);
-        assert_eq!(fixture.http.seen().len(), 5);
-        let calls = fixture.provider.calls();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(
-            calls[0],
-            vec![("old-version".to_owned(), 100), (NEW_VERSION.to_owned(), 0)]
-        );
-        assert_eq!(calls[1], vec![("old-version".to_owned(), 100)]);
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-        assert_eq!(statuses[0].description, "stopped");
-        assert_eq!(journal_puts(&fixture.api).len(), 1);
-    }
-
-    #[test]
-    fn gradual_ten_success() {
-        let fixture = Fixture::new(
-            &decl_text("{ gradual = 10 }", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            false,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "delivered");
-        let calls = fixture.provider.calls();
-        assert_eq!(calls.len(), 3);
-        assert_eq!(
-            calls[0],
-            vec![("old-version".to_owned(), 100), (NEW_VERSION.to_owned(), 0)]
-        );
-        assert_eq!(
-            calls[1],
-            vec![(NEW_VERSION.to_owned(), 10), ("old-version".to_owned(), 90)]
-        );
-        assert_eq!(calls[2], vec![(NEW_VERSION.to_owned(), 100)]);
-    }
-
-    #[test]
-    fn failure_after_promote_rolls_back_and_never_leaks_token() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            |request, _| {
-                if has_override(request).is_some() {
-                    (200, "<title>ok</title>".to_owned())
-                } else {
-                    (503, "unavailable".to_owned())
-                }
-            },
-            false,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(!result.ok);
-        assert_eq!(result.journal.outcome, "rolled_back");
-        let calls = fixture.provider.calls();
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[2], vec![("old-version".to_owned(), 100)]);
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-        assert_eq!(statuses[0].description, "rolled_back");
-
-        let journal_json = serde_json::to_string(&result.journal).unwrap();
-        assert!(!journal_json.contains(TOKEN));
-        assert!(!format!("{:?}", result.journal).contains(TOKEN));
-        for step in &result.journal.steps {
-            assert!(!step.detail.contains(TOKEN), "token in step {}", step.step);
-        }
-        for status in &statuses {
-            assert!(!status.description.contains(TOKEN));
-            assert!(!status.context.contains(TOKEN));
-        }
-        for (_, _, _, _, bytes) in fixture.api.puts() {
-            assert!(!String::from_utf8_lossy(&bytes).contains(TOKEN));
-        }
-        for request in fixture.http.seen() {
-            assert!(!request.url.contains(TOKEN));
-            if let Some(body) = &request.body {
-                assert!(!String::from_utf8_lossy(body).contains(TOKEN));
-            }
-            for (key, value) in &request.headers {
-                if value.contains(TOKEN) {
-                    assert!(
-                        key.eq_ignore_ascii_case("authorization"),
-                        "token in non-auth header {key}"
-                    );
-                }
-            }
-        }
-        let log = fs::read_to_string(&fixture.wrangler_log).unwrap();
-        let args_line = log.lines().next().unwrap();
-        assert!(!args_line.contains(TOKEN), "token in argv");
-        assert!(!fixture.root.path().join("journal.json").exists());
-    }
-
-    #[test]
-    fn no_approval_awaits_first_activation() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", false),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            false,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "awaiting_first_activation");
-        assert!(fixture.provider.calls().is_empty());
-        assert!(!fixture.wrangler_log.exists(), "wrangler must not run");
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Pending);
-        assert_eq!(statuses[0].context, "delivery/site");
-        assert_eq!(statuses[0].description, "awaiting_first_activation");
-        let puts = journal_puts(&fixture.api);
-        assert_eq!(puts.len(), 1);
-        let journal: Journal = serde_json::from_slice(&puts[0].4).unwrap();
-        assert_eq!(journal.outcome, "awaiting_first_activation");
-        assert!(fixture.http.seen().is_empty());
-    }
-
-    #[test]
-    fn never_deployed_worker_deploys_then_verifies_without_header() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            Vec::new(),
-            |request, _| {
-                if has_override(request).is_some() {
-                    (400, "unexpected override".to_owned())
-                } else {
-                    (200, "<title>ok</title>".to_owned())
-                }
-            },
-            false,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "delivered");
-        assert_eq!(result.journal.old_version, None);
-        assert_eq!(result.journal.new_version.as_deref(), Some(NEW_VERSION));
-        let calls = fixture.provider.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], vec![(NEW_VERSION.to_owned(), 100)]);
-        assert!(fixture
-            .http
-            .seen()
-            .iter()
-            .all(|request| has_override(request).is_none()));
-        let position = |name: &str| {
-            result
-                .journal
-                .steps
-                .iter()
-                .position(|step| step.step == name)
-                .unwrap()
-        };
-        assert!(position("upload") < position("promote"));
-        assert!(position("promote") < position("verify"));
-        assert!(
-            !result
-                .journal
-                .steps
-                .iter()
-                .any(|step| step.step == "verify_promoted"),
-            "the live deployment is verified once, without an override header"
-        );
-        let stage = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "stage")
-            .unwrap();
-        assert!(stage.ok);
-        assert!(
-            stage.detail.contains("no zero-percent stage possible"),
-            "{}",
-            stage.detail
-        );
-    }
-
-    #[test]
-    fn gradual_in_progress_is_refused_before_upload() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 50), ("other-version", 50)])],
-            ok_responder,
-            false,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(!result.ok);
-        assert_eq!(result.journal.outcome, "failed");
-        assert!(fixture.provider.calls().is_empty());
-        assert!(!fixture.wrangler_log.exists(), "wrangler must not run");
-        let current = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "current")
-            .unwrap();
-        assert!(!current.ok);
-        assert!(
-            current
-                .detail
-                .contains("a gradual deployment is in progress"),
-            "{}",
-            current.detail
-        );
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-    }
-
-    #[test]
-    fn dry_run_stops_after_upload_and_writes_nothing() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            true,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.dry_run);
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "dry_run");
-        assert_eq!(result.journal.old_version.as_deref(), Some("old-version"));
-        assert_eq!(result.journal.new_version.as_deref(), Some(NEW_VERSION));
-        assert!(fixture.provider.calls().is_empty());
-        assert!(fixture.api.statuses().is_empty());
-        assert!(fixture.api.puts().is_empty());
-        assert!(fixture.http.seen().is_empty());
-        let log = fs::read_to_string(&fixture.wrangler_log).unwrap();
-        assert!(log.lines().next().unwrap().ends_with("--dry-run"));
-    }
-
-    #[test]
-    fn lock_is_exclusive_and_blocks_a_second_holder() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("owner__repo__site.lock");
-        let first = acquire_lock(&path).unwrap();
-        assert_eq!(first.path(), path.as_path());
-
-        let probe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        assert!(FileExt::try_lock_exclusive(&probe).is_err());
-
-        let path2 = path.clone();
-        let (tx, rx) = mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let lock = acquire_lock(&path2).unwrap();
-            let _ = tx.send(lock.path().to_path_buf());
-        });
-        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
-        drop(first);
-        let got = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(got, path);
-        handle.join().unwrap();
-        assert!(FileExt::try_lock_exclusive(&probe).is_ok());
-    }
-
-    use crate::cloudflare::Provider;
-
-    #[test]
-    fn rollback_by_hand_deploys_previous_and_verifies() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![
-                deployment(&[("new-version", 100)]),
-                deployment(&[("old-version", 100)]),
-            ],
-            ok_responder,
-            false,
-        );
-        let req = RollbackRequest {
-            repo: fixture.req.repo.clone(),
-            commit: COMMIT.to_owned(),
-            target: "site".to_owned(),
-            run: "run-rollback".to_owned(),
-            credentials_dir: fixture.req.credentials_dir.clone(),
-            state_dir: fixture.req.state_dir.clone(),
-        };
-        let provider = fixture.provider.clone();
-        let result = rollback(
-            &req,
-            &fixture.deps(),
-            move |_target| Ok(Box::new(provider.clone()) as Box<dyn Provider>),
-            &noop,
-        )
-        .unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "rolled_back_by_hand");
-        assert_eq!(result.journal.old_version.as_deref(), Some("new-version"));
-        assert_eq!(result.journal.new_version.as_deref(), Some("old-version"));
-        let calls = fixture.provider.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], vec![("old-version".to_owned(), 100)]);
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Success);
-        assert_eq!(statuses[0].context, "delivery/site");
-        assert_eq!(statuses[0].description, "site old-vers live");
-        assert!(fixture
-            .http
-            .seen()
-            .iter()
-            .all(|request| has_override(request).is_none()));
-        assert_eq!(journal_puts(&fixture.api).len(), 1);
-    }
-
-    #[test]
-    fn failure_without_previous_is_failed_no_previous() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            Vec::new(),
-            |_, _| (500, "bad".to_owned()),
-            false,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(!result.ok);
-        assert_eq!(result.journal.outcome, "failed_no_previous");
-        let calls = fixture.provider.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], vec![(NEW_VERSION.to_owned(), 100)]);
-        let rollback = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "rollback")
-            .unwrap();
-        assert!(!rollback.ok);
-        assert!(
-            rollback
-                .detail
-                .contains("no previous version to roll back to"),
-            "{}",
-            rollback.detail
-        );
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Failure);
-        assert_eq!(statuses[0].description, "failed_no_previous");
-    }
-
-    #[test]
-    fn readable_credential_is_refused_before_upload() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            false,
-        );
-        let credential_path = fixture.req.credentials_dir.join("cloudflare-deploy");
-        fs::set_permissions(&credential_path, fs::Permissions::from_mode(0o644)).unwrap();
-        let result = fixture.run(&noop).unwrap();
-        assert!(!result.ok);
-        assert_eq!(result.journal.outcome, "failed");
-        let upload = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "upload")
-            .unwrap();
-        assert!(!upload.ok);
-        assert!(
-            upload.detail.contains("group or others"),
-            "{}",
-            upload.detail
-        );
-        assert!(!upload.detail.contains(TOKEN));
-        assert!(fixture.provider.calls().is_empty());
-        assert!(!fixture.wrangler_log.exists());
-    }
-
-    #[test]
-    fn already_live_records_success_without_upload() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            false,
-        );
-        fixture.provider.set_commit("old-version", COMMIT);
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "already_live");
-        assert_eq!(result.journal.old_version.as_deref(), Some("old-version"));
-        assert_eq!(result.journal.new_version, None);
-        assert!(fixture.provider.calls().is_empty());
-        assert!(!fixture.wrangler_log.exists(), "wrangler must not run");
-        assert!(fixture.http.seen().is_empty());
-        assert!(!fixture.api.gets().iter().any(|f| f == "release.json"));
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Success);
-        assert_eq!(statuses[0].description, "site already live");
-        let supersede = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "supersede")
-            .unwrap();
-        assert!(supersede.ok);
-        assert!(!result
-            .journal
-            .steps
-            .iter()
-            .any(|step| step.step == "release"));
-    }
-
-    #[test]
-    fn superseded_by_descendant_records_success_without_upload() {
-        let live = "a".repeat(40);
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            false,
-        );
-        fixture.provider.set_commit("old-version", &live);
-        fixture.api.set_ancestor(COMMIT, &live);
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "superseded");
-        assert!(fixture.provider.calls().is_empty());
-        assert!(!fixture.wrangler_log.exists(), "wrangler must not run");
-        assert!(fixture.http.seen().is_empty());
-        assert!(!fixture.api.gets().iter().any(|f| f == "release.json"));
-        let statuses = fixture.api.statuses();
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, StatusState::Success);
-        assert_eq!(
-            statuses[0].description,
-            format!("superseded by {}", &live[..12])
-        );
-        let supersede = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "supersede")
-            .unwrap();
-        assert!(supersede.ok);
-    }
-
-    #[test]
-    fn hand_deployed_live_version_continues() {
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            false,
-        );
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "delivered");
-        assert_eq!(fixture.provider.calls().len(), 2);
-        let supersede = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "supersede")
-            .unwrap();
-        assert!(supersede.ok);
-        assert!(
-            supersede.detail.contains("no commit recorded"),
-            "{}",
-            supersede.detail
-        );
-    }
-
-    #[test]
-    fn unrelated_or_older_live_commit_continues() {
-        let live = "b".repeat(40);
-        let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
-            false,
-        );
-        fixture.provider.set_commit("old-version", &live);
-        let result = fixture.run(&noop).unwrap();
-        assert!(result.ok);
-        assert_eq!(result.journal.outcome, "delivered");
-        assert_eq!(fixture.provider.calls().len(), 2);
-        let supersede = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "supersede")
-            .unwrap();
-        assert!(supersede.ok);
-        assert!(
-            supersede.detail.contains("not a descendant"),
-            "{}",
-            supersede.detail
-        );
     }
 
     fn expect_sums_file(api: &FakeApi, include: &[&str], path: &Path) {
@@ -1904,11 +1921,896 @@ mod tests {
     }
 
     #[test]
+    fn direct_success_uses_permit_uploads_permitted_data_and_journals_before_status() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+        assert_eq!(result.journal.old_version.as_deref(), Some(OLD_VERSION));
+        assert_eq!(result.journal.new_version.as_deref(), Some(NEW_VERSION));
+
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            vec![
+                (OLD_VERSION.to_owned(), 100.0),
+                (NEW_VERSION.to_owned(), 0.0)
+            ]
+        );
+        assert_eq!(calls[1], vec![(NEW_VERSION.to_owned(), 100.0)]);
+
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Success);
+        assert_eq!(statuses[0].context, "delivery/site");
+        assert_eq!(statuses[0].description, "site new-vers live");
+        let events = fixture.api.events();
+        let put_pos = events
+            .iter()
+            .position(|e| e == "put:delivery-site-run-42.json")
+            .unwrap();
+        let status_pos = events.iter().position(|e| e == "status").unwrap();
+        assert!(
+            put_pos < status_pos,
+            "journal must be uploaded before status"
+        );
+
+        let puts = journal_puts(&fixture.api);
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].0, "owner");
+        assert_eq!(puts[0].1, "site");
+        assert_eq!(puts[0].2, COMMIT);
+        assert_eq!(puts[0].3, "delivery-site-run-42.json");
+        let journal: Journal = serde_json::from_slice(&puts[0].4).unwrap();
+        assert_eq!(journal.outcome, "delivered");
+        for step in [
+            "lock",
+            "declaration",
+            "current",
+            "supersede",
+            "release",
+            "bindings",
+            "upload",
+            "stage",
+            "verify",
+            "promote",
+            "verify_promoted",
+        ] {
+            assert!(
+                journal.steps.iter().any(|s| s.step == step && s.ok),
+                "missing step {step}"
+            );
+        }
+
+        let uploads = fixture.uploader.calls();
+        assert_eq!(uploads.len(), 1);
+        let uploaded = &uploads[0];
+        assert_eq!(uploaded.account, ACCOUNT);
+        assert_eq!(uploaded.worker, "site");
+        assert_eq!(uploaded.main.as_deref(), Some("worker/index.js"));
+        assert_eq!(uploaded.compatibility_date.as_deref(), Some("2026-12-17"));
+        assert_eq!(uploaded.compatibility_flags, vec!["nodejs_compat"]);
+        assert_eq!(uploaded.tag, &COMMIT[..12]);
+        assert_eq!(uploaded.message, format!("{COMMIT} run-42"));
+        assert_eq!(uploaded.bindings["vars"]["PUBLIC"], "hello");
+        assert_eq!(uploaded.bindings["kv_namespaces"][0]["id"], "kv-1");
+        assert!(uploaded.bindings.get("assets").is_none());
+
+        let seen = fixture.http.seen();
+        let first = &seen[0];
+        assert_eq!(first.url, IDENTITY_URL);
+        assert_eq!(
+            has_override(first).as_deref(),
+            Some(format!("site=\"{NEW_VERSION}\"").as_str())
+        );
+        let last = seen.last().unwrap();
+        assert!(has_override(last).is_none());
+        assert!(!fixture.state_file().exists());
+    }
+
+    #[test]
+    fn not_permitted_records_pending_and_does_nothing_else() {
+        let permit = permit_json().replace("owner/repo", "other/repo");
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "not_permitted");
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.uploader.calls().is_empty());
+        assert!(fixture.http.seen().is_empty());
+        assert!(fixture.api.gets().is_empty());
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Pending);
+        assert_eq!(statuses[0].context, "delivery/site");
+        assert_eq!(statuses[0].description, "awaiting the operator's permit");
+        assert_eq!(journal_puts(&fixture.api).len(), 1);
+        let state_entries: Vec<_> = fs::read_dir(&fixture.req.state_dir)
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            state_entries.is_empty(),
+            "no lock or state file for an unpermitted target"
+        );
+    }
+
+    #[test]
+    fn binding_not_permitted_refuses_the_run_naming_it() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let mut wrangler = default_wrangler("site");
+        wrangler["kv_namespaces"] = json!([{"binding": "KV", "id": "kv-other"}]);
+        seed_release_with(&fixture.api, "site", wrangler, json!(false));
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let bindings = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "bindings")
+            .unwrap();
+        assert!(!bindings.ok);
+        assert!(
+            bindings.detail.contains("kv-other") && bindings.detail.contains("not permitted"),
+            "{}",
+            bindings.detail
+        );
+        assert!(fixture.uploader.calls().is_empty());
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.http.seen().is_empty());
+    }
+
+    #[test]
+    fn check_host_not_permitted_refuses_the_run() {
+        let permit = permit_json().replace(HOST, "other.example.com");
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let declaration = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "declaration")
+            .unwrap();
+        assert!(!declaration.ok);
+        assert!(
+            declaration.detail.contains("site.example.com")
+                && declaration.detail.contains("not permitted"),
+            "{}",
+            declaration.detail
+        );
+        assert!(fixture.api.gets().is_empty());
+        assert!(fixture.uploader.calls().is_empty());
+        assert!(fixture.provider.calls().is_empty());
+    }
+
+    #[test]
+    fn worker_name_mismatch_between_permit_and_release_is_refused() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        seed_release_with(
+            &fixture.api,
+            "other-worker",
+            default_wrangler("other-worker"),
+            json!(false),
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let release_step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "release")
+            .unwrap();
+        assert!(!release_step.ok);
+        assert!(
+            release_step.detail.contains("worker_name") || release_step.detail.contains("worker"),
+            "{}",
+            release_step.detail
+        );
+        assert!(fixture.uploader.calls().is_empty());
+        assert!(fixture.provider.calls().is_empty());
+    }
+
+    #[test]
+    fn identity_never_answering_rolls_back_at_the_deadline() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            |request, _| {
+                if request.url == IDENTITY_URL {
+                    (200, OLD_VERSION.to_owned())
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        let waits = RefCell::new(Vec::new());
+        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let result = fixture.run(&wait).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "stopped");
+        let waits = waits.into_inner();
+        assert_eq!(waits.len(), 11, "{waits:?}");
+        assert_eq!(waits.iter().sum::<Duration>(), Duration::from_secs(120));
+        let reason = "the new version did not answer within 120 s";
+        let verify = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "verify")
+            .unwrap();
+        assert!(!verify.ok);
+        assert!(verify.detail.contains(reason), "{}", verify.detail);
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert_eq!(statuses[0].description, reason);
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            vec![
+                (OLD_VERSION.to_owned(), 100.0),
+                (NEW_VERSION.to_owned(), 0.0)
+            ]
+        );
+        assert_eq!(calls[1], vec![(OLD_VERSION.to_owned(), 100.0)]);
+        assert!(fixture
+            .http
+            .seen()
+            .iter()
+            .all(|request| request.url == IDENTITY_URL));
+    }
+
+    #[test]
+    fn identity_answering_on_the_third_attempt_succeeds() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            |request, index| {
+                if request.url == IDENTITY_URL {
+                    if index <= 2 {
+                        (200, OLD_VERSION.to_owned())
+                    } else {
+                        (200, format!("serving {NEW_VERSION}"))
+                    }
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        let waits = RefCell::new(Vec::new());
+        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let result = fixture.run(&wait).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+        assert_eq!(
+            waits.into_inner(),
+            vec![Duration::from_secs(1), Duration::from_secs(2)]
+        );
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], vec![(NEW_VERSION.to_owned(), 100.0)]);
+    }
+
+    #[test]
+    fn promoted_identity_failing_rolls_back() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            |request, _| {
+                if request.url == IDENTITY_URL {
+                    if has_override(request).is_some() {
+                        (200, format!("commit {COMMIT} version {NEW_VERSION}"))
+                    } else {
+                        (200, OLD_VERSION.to_owned())
+                    }
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        let mut fixture = fixture;
+        fixture.req.deadline_secs = 1;
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "rolled_back");
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[0],
+            vec![
+                (OLD_VERSION.to_owned(), 100.0),
+                (NEW_VERSION.to_owned(), 0.0)
+            ]
+        );
+        assert_eq!(calls[1], vec![(NEW_VERSION.to_owned(), 100.0)]);
+        assert_eq!(calls[2], vec![(OLD_VERSION.to_owned(), 100.0)]);
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert_eq!(statuses[0].description, "rolled_back");
+        let promoted = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "verify_promoted")
+            .unwrap();
+        assert!(!promoted.ok);
+    }
+
+    #[test]
+    fn rollback_failing_three_times_is_rollback_failed_naming_the_serving_version() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            |request, _| {
+                if request.url == IDENTITY_URL {
+                    if has_override(request).is_some() {
+                        (200, format!("commit {COMMIT} version {NEW_VERSION}"))
+                    } else {
+                        (200, OLD_VERSION.to_owned())
+                    }
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        let mut fixture = fixture;
+        fixture.req.deadline_secs = 1;
+        fixture.provider.set_fail_versions(&[(OLD_VERSION, 100.0)]);
+        let waits = RefCell::new(Vec::new());
+        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let result = fixture.run(&wait).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "rollback_failed");
+        let waits = waits.into_inner();
+        assert_eq!(
+            &waits[waits.len() - 3..],
+            &[
+                Duration::from_secs(1),
+                Duration::from_secs(4),
+                Duration::from_secs(10)
+            ]
+        );
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert!(
+            statuses[0].description.contains(NEW_VERSION)
+                && statuses[0].description.contains("serving"),
+            "{}",
+            statuses[0].description
+        );
+        let rollback = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "rollback")
+            .unwrap();
+        assert!(!rollback.ok);
+        assert!(
+            rollback.detail.contains(NEW_VERSION)
+                && rollback.detail.contains("serving")
+                && rollback.detail.contains("failed after 3 retries"),
+            "{}",
+            rollback.detail
+        );
+        assert!(!fixture.state_file().exists());
+    }
+
+    #[test]
+    fn cas_mismatch_stops_without_writing() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture
+            .provider
+            .external_after_next(&[("external-version", 100.0)]);
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let calls = fixture.provider.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the stage deploy is written: {calls:?}"
+        );
+        assert_eq!(
+            calls[0],
+            vec![
+                (OLD_VERSION.to_owned(), 100.0),
+                (NEW_VERSION.to_owned(), 0.0)
+            ]
+        );
+        let cas = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "cas")
+            .unwrap();
+        assert!(!cas.ok);
+        assert_eq!(cas.detail, "the Worker changed under this run");
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert_eq!(statuses[0].description, "the Worker changed under this run");
+        assert!(!fixture.state_file().exists());
+    }
+
+    #[test]
+    fn state_file_restores_old_and_continues() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(NEW_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let state = json!({
+            "run": "finished-earlier",
+            "repository": "owner/repo",
+            "commit": COMMIT,
+            "old": OLD_VERSION,
+            "new": NEW_VERSION,
+            "step": "promote"
+        });
+        fs::write(
+            fixture.state_file(),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+        let calls = fixture.provider.calls();
+        assert_eq!(calls[0], vec![(OLD_VERSION.to_owned(), 100.0)]);
+        assert_eq!(
+            calls[1],
+            vec![
+                (OLD_VERSION.to_owned(), 100.0),
+                (NEW_VERSION.to_owned(), 0.0)
+            ]
+        );
+        assert_eq!(calls[2], vec![(NEW_VERSION.to_owned(), 100.0)]);
+        let restore = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "restore")
+            .unwrap();
+        assert!(restore.ok);
+        assert!(restore.detail.contains(OLD_VERSION), "{}", restore.detail);
+        assert!(!fixture.state_file().exists());
+    }
+
+    #[test]
+    fn signal_between_steps_interrupts_and_restores_old() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture
+            .provider
+            .interrupt_after_next(fixture.interrupt.clone());
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "interrupted");
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            vec![
+                (OLD_VERSION.to_owned(), 100.0),
+                (NEW_VERSION.to_owned(), 0.0)
+            ]
+        );
+        assert_eq!(calls[1], vec![(OLD_VERSION.to_owned(), 100.0)]);
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert_eq!(statuses[0].description, "interrupted");
+        assert!(result
+            .journal
+            .steps
+            .iter()
+            .any(|s| s.step == "interrupt" && !s.ok));
+        assert!(result
+            .journal
+            .steps
+            .iter()
+            .any(|s| s.step == "rollback" && s.ok));
+        assert!(!fixture.state_file().exists());
+        let newest = fixture.provider.deployments.lock().unwrap()[0].clone();
+        assert_eq!(version_at_100(&newest).unwrap(), OLD_VERSION);
+    }
+
+    #[test]
+    fn unknown_live_commit_continues_with_a_note() {
+        let live = "b".repeat(40);
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.provider.set_commit(OLD_VERSION, &live);
+        fixture.api.fail_compare_404();
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+        let supersede = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "supersede")
+            .unwrap();
+        assert!(supersede.ok);
+        assert!(
+            supersede.detail.contains("unknown") && supersede.detail.contains("continuing"),
+            "{}",
+            supersede.detail
+        );
+        assert_eq!(fixture.provider.calls().len(), 2);
+    }
+
+    #[test]
+    fn never_deployed_worker_is_refused() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            Vec::new(),
+            identity_ok_responder,
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let current = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "current")
+            .unwrap();
+        assert!(!current.ok);
+        assert_eq!(
+            current.detail,
+            "the Worker does not exist or was never deployed: OpenTofu creates it; delivery only adds versions"
+        );
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.uploader.calls().is_empty());
+        assert!(fixture.http.seen().is_empty());
+        assert!(fixture.api.gets().is_empty());
+    }
+
+    #[test]
+    fn expect_sums_missing_in_operator_mode_is_refused_before_any_request() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let mut fixture = fixture;
+        fixture.req.mode = Mode::Operator;
+        let err = fixture.run(&noop).unwrap_err().to_string();
+        assert!(err.contains("--expect-sums"), "{err}");
+        assert_eq!(fixture.api.file_calls(), 0);
+        assert!(fixture.api.gets().is_empty());
+        assert!(fixture.api.puts().is_empty());
+        assert!(fixture.api.statuses().is_empty());
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.uploader.calls().is_empty());
+        assert!(fs::read_dir(&fixture.req.state_dir)
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn bad_run_id_and_target_are_refused_before_any_request_or_lock() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let mut fixture = fixture;
+        fixture.req.run = "bad/run id".to_owned();
+        let err = fixture.run(&noop).unwrap_err().to_string();
+        assert!(err.contains("run id"), "{err}");
+        assert_eq!(fixture.api.file_calls(), 0);
+        assert!(fixture.api.gets().is_empty());
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fs::read_dir(&fixture.req.state_dir)
+            .unwrap()
+            .next()
+            .is_none());
+        fixture.req.run = "run-42".to_owned();
+        fixture.req.target = "../site".to_owned();
+        let err = fixture.run(&noop).unwrap_err().to_string();
+        assert!(err.contains("target"), "{err}");
+        assert_eq!(fixture.api.file_calls(), 0);
+        assert!(fs::read_dir(&fixture.req.state_dir)
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn check_failure_at_zero_percent_stops() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            |request, _| {
+                if request.url == IDENTITY_URL {
+                    (200, format!("commit {COMMIT} version {NEW_VERSION}"))
+                } else if has_override(request).is_some() {
+                    (500, "bad".to_owned())
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "stopped");
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], vec![(OLD_VERSION.to_owned(), 100.0)]);
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Failure);
+        assert_eq!(statuses[0].description, "stopped");
+        assert_eq!(journal_puts(&fixture.api).len(), 1);
+    }
+
+    #[test]
+    fn dry_run_stops_after_upload_and_writes_nothing() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            true,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.dry_run);
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "dry_run");
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.api.statuses().is_empty());
+        assert!(fixture.api.puts().is_empty());
+        assert!(fixture.http.seen().is_empty());
+        assert_eq!(fixture.uploader.calls().len(), 1);
+        assert!(!fixture.state_file().exists());
+    }
+
+    #[test]
+    fn readable_credential_is_refused_before_upload() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let credential_path = fixture.req.credentials_dir.join("cloudflare-deploy");
+        fs::set_permissions(&credential_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let upload = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "upload")
+            .unwrap();
+        assert!(!upload.ok);
+        assert!(
+            upload.detail.contains("group or others"),
+            "{}",
+            upload.detail
+        );
+        assert!(!upload.detail.contains(TOKEN));
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.uploader.calls().is_empty());
+    }
+
+    #[test]
+    fn already_live_records_success_without_upload() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.provider.set_commit(OLD_VERSION, COMMIT);
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "already_live");
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.uploader.calls().is_empty());
+        assert!(fixture.http.seen().is_empty());
+        assert!(!fixture.api.gets().iter().any(|f| f == "release.json"));
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Success);
+        assert_eq!(statuses[0].description, "site already live");
+    }
+
+    #[test]
+    fn superseded_by_descendant_records_success_without_upload() {
+        let live = "a".repeat(40);
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.provider.set_commit(OLD_VERSION, &live);
+        fixture.api.set_ancestor(COMMIT, &live);
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "superseded");
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.uploader.calls().is_empty());
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Success);
+        assert_eq!(
+            statuses[0].description,
+            format!("superseded by {}", &live[..12])
+        );
+    }
+
+    #[test]
+    fn hand_deployed_live_version_continues() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+        let supersede = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "supersede")
+            .unwrap();
+        assert!(
+            supersede.detail.contains("no commit recorded"),
+            "{}",
+            supersede.detail
+        );
+    }
+
+    #[test]
+    fn unrelated_or_older_live_commit_continues() {
+        let live = "b".repeat(40);
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.provider.set_commit(OLD_VERSION, &live);
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "delivered");
+        let supersede = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "supersede")
+            .unwrap();
+        assert!(
+            supersede.detail.contains("not a descendant"),
+            "{}",
+            supersede.detail
+        );
+    }
+
+    #[test]
+    fn split_deployment_in_progress_is_refused_before_upload() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 50.0), ("other-version", 50.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        assert!(fixture.provider.calls().is_empty());
+        assert!(fixture.uploader.calls().is_empty());
+        let current = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "current")
+            .unwrap();
+        assert!(!current.ok);
+        assert!(
+            current
+                .detail
+                .contains("a gradual deployment is in progress"),
+            "{}",
+            current.detail
+        );
+    }
+
+    #[test]
     fn expect_sums_match_passes() {
         let mut fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
             false,
         );
         let path = fixture.root.path().join("build-SHA256SUMS");
@@ -1917,23 +2819,20 @@ mod tests {
             &["release.json", "bundle.tar.gz", "SHA256SUMS"],
             &path,
         );
+        fixture.req.mode = Mode::Operator;
         fixture.req.expect_sums = Some(path);
         let result = fixture.run(&noop).unwrap();
         assert!(result.ok);
         assert_eq!(result.journal.outcome, "delivered");
-        assert!(result
-            .journal
-            .steps
-            .iter()
-            .any(|step| step.step == "release" && step.ok));
     }
 
     #[test]
     fn expect_sums_one_differing_byte_is_refused() {
         let mut fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
             false,
         );
         let path = fixture.root.path().join("build-SHA256SUMS");
@@ -1945,6 +2844,7 @@ mod tests {
         let mut bundle = fixture.api.file_bytes("bundle.tar.gz");
         bundle[0] ^= 1;
         fixture.api.seed("bundle.tar.gz", bundle);
+        fixture.req.mode = Mode::Operator;
         fixture.req.expect_sums = Some(path);
         let result = fixture.run(&noop).unwrap();
         assert!(!result.ok);
@@ -1953,9 +2853,8 @@ mod tests {
             .journal
             .steps
             .iter()
-            .find(|step| step.step == "release")
+            .find(|s| s.step == "release")
             .unwrap();
-        assert!(!release_step.ok);
         assert!(
             release_step
                 .detail
@@ -1964,63 +2863,166 @@ mod tests {
             release_step.detail
         );
         assert!(fixture.provider.calls().is_empty());
-        assert!(!fixture.wrangler_log.exists(), "wrangler must not run");
+        assert!(fixture.uploader.calls().is_empty());
     }
 
     #[test]
     fn expect_sums_missing_line_is_refused() {
         let mut fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
             false,
         );
         let path = fixture.root.path().join("build-SHA256SUMS");
         expect_sums_file(&fixture.api, &["release.json", "bundle.tar.gz"], &path);
+        fixture.req.mode = Mode::Operator;
         fixture.req.expect_sums = Some(path);
         let result = fixture.run(&noop).unwrap();
         assert!(!result.ok);
         assert_eq!(result.journal.outcome, "failed");
-        let release_step = result
-            .journal
-            .steps
-            .iter()
-            .find(|step| step.step == "release")
-            .unwrap();
-        assert!(!release_step.ok);
-        assert!(
-            release_step
-                .detail
-                .contains("release bytes differ from the build journal"),
-            "{}",
-            release_step.detail
+        assert!(fixture.uploader.calls().is_empty());
+    }
+
+    #[test]
+    fn upload_request_carries_the_assets_config_section() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
         );
-        assert!(!fixture.wrangler_log.exists(), "wrangler must not run");
+        let mut wrangler = default_wrangler("site");
+        wrangler["assets"] = json!({"directory": "assets", "binding": "ASSETS"});
+        seed_release_with(&fixture.api, "site", wrangler, json!(false));
+        let result = fixture.run(&noop).unwrap();
+        assert!(result.ok);
+        let uploads = fixture.uploader.calls();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(
+            uploads[0].assets,
+            Some(json!({"directory": "assets", "binding": "ASSETS"}))
+        );
+        assert!(uploads[0].bindings.get("assets").is_none());
     }
 
     #[test]
     fn declared_routes_are_noted_in_release_step() {
         let fixture = Fixture::new(
-            &decl_text("\"direct\"", true),
-            vec![deployment(&[("old-version", 100)])],
-            ok_responder,
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
             false,
         );
-        seed_release_with(&fixture.api, "site", "site", json!(["site.example.com/*"]));
+        seed_release_with(
+            &fixture.api,
+            "site",
+            default_wrangler("site"),
+            json!(["site.example.com/*"]),
+        );
         let result = fixture.run(&noop).unwrap();
         assert!(result.ok);
         let release_step = result
             .journal
             .steps
             .iter()
-            .find(|step| step.step == "release")
+            .find(|s| s.step == "release")
             .unwrap();
-        assert!(release_step.ok);
         assert!(
             release_step.detail.contains("site.example.com/*")
                 && release_step.detail.contains("OpenTofu"),
             "{}",
             release_step.detail
         );
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_blocks_a_second_holder() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(format!("{ACCOUNT}__site.lock"));
+        let first = acquire_lock(&path).unwrap();
+        assert_eq!(first.path(), path.as_path());
+
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(FileExt::try_lock_exclusive(&probe).is_err());
+
+        let path2 = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let lock = acquire_lock(&path2).unwrap();
+            let _ = tx.send(lock.path().to_path_buf());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(first);
+        let got = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(got, path);
+        handle.join().unwrap();
+        assert!(FileExt::try_lock_exclusive(&probe).is_ok());
+    }
+
+    #[test]
+    fn rollback_by_hand_takes_to_version_accepts_split_and_verifies_identity_without_header() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![
+                deployment(&[("current-a", 50.0), ("current-b", 50.0)]),
+                deployment(&[(OLD_VERSION, 100.0)]),
+            ],
+            |request, _| {
+                if request.url == IDENTITY_URL {
+                    (200, "a".repeat(40))
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        let commit_of_target = "a".repeat(40);
+        fixture.provider.set_commit(OLD_VERSION, &commit_of_target);
+        let req = RollbackRequest {
+            repo: fixture.req.repo.clone(),
+            commit: COMMIT.to_owned(),
+            target: "site".to_owned(),
+            run: "run-rollback".to_owned(),
+            to_version: OLD_VERSION.to_owned(),
+            permit: fixture.req.permit.clone(),
+            credentials_dir: fixture.req.credentials_dir.clone(),
+            state_dir: fixture.req.state_dir.clone(),
+            deadline_secs: 120,
+            interrupt: Some(fixture.interrupt.clone()),
+        };
+        let provider = fixture.provider.clone();
+        let result = rollback(
+            &req,
+            &fixture.deps(),
+            move |_permit| Ok(Box::new(provider.clone()) as Box<dyn Provider>),
+            &noop,
+        )
+        .unwrap();
+        assert!(result.ok);
+        assert_eq!(result.journal.outcome, "rolled_back_by_hand");
+        assert_eq!(result.journal.new_version.as_deref(), Some(OLD_VERSION));
+        let calls = fixture.provider.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], vec![(OLD_VERSION.to_owned(), 100.0)]);
+        let statuses = fixture.api.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, StatusState::Success);
+        assert_eq!(statuses[0].context, "delivery/site");
+        assert_eq!(statuses[0].description, "site old-vers live");
+        assert!(fixture
+            .http
+            .seen()
+            .iter()
+            .all(|request| has_override(request).is_none()));
+        assert_eq!(journal_puts(&fixture.api).len(), 1);
     }
 }

@@ -1,13 +1,16 @@
 use anyhow::{Context, Result};
 use cidd::cloudflare::{Cloudflare, Provider};
-use cidd::decl::Target;
-use cidd::deliver::{self, DeliverRequest, Dependencies, RollbackRequest, RunResult};
+use cidd::deliver::{self, DeliverRequest, Dependencies, Mode, RollbackRequest, RunResult};
+use cidd::permit::{Permit, PermitTarget};
 use cidd::secret::Secret;
-use cidf::http::{Client, Http};
+use cidd::uploader::{UploadRequest, Uploader};
+use cidf::http::{Client, Http, Redirects, Settings};
 use cidf::{Api, RepoId, Token};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +29,7 @@ struct Cli {
 enum Command {
     /// Deliver a release to one target.
     Deliver(DeliverArgs),
-    /// Roll a target back to its previous deployment by hand.
+    /// Roll a target back to an explicit version by hand.
     Rollback(RollbackArgs),
 }
 
@@ -47,36 +50,51 @@ struct CommonArgs {
     /// Run identifier.
     #[arg(long)]
     run: String,
-    /// Directory holding credential files named by the declaration.
+    /// Operator-owned permit JSON file.
+    #[arg(long)]
+    permit: PathBuf,
+    /// Directory holding credential files named by the permit.
     #[arg(long)]
     credentials_dir: PathBuf,
-    /// Directory holding the per-target lock file.
+    /// Directory holding the lock and unfinished-run state files.
     #[arg(long)]
     state_dir: PathBuf,
     /// File holding the forge token.
     #[arg(long)]
     forge_token_file: PathBuf,
+    /// Seconds to wait for the new version to answer at the identity path.
+    #[arg(long, default_value_t = 120)]
+    deadline_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ModeArg {
+    Operator,
+    Ci,
 }
 
 #[derive(Args)]
 struct DeliverArgs {
     #[command(flatten)]
     common: CommonArgs,
-    /// Path to a pinned wrangler executable.
-    #[arg(long)]
-    wrangler: PathBuf,
     /// Upload and stop without staging, verifying, promoting or writing a journal.
     #[arg(long)]
     dry_run: bool,
-    /// Build journal SHA256SUMS expected from the operator's build.
+    /// Build journal SHA256SUMS expected from the operator's build (required unless --mode ci).
     #[arg(long)]
     expect_sums: Option<PathBuf>,
+    /// Delivery mode: operator requires --expect-sums; ci makes it optional.
+    #[arg(long, value_enum, default_value_t = ModeArg::Operator)]
+    mode: ModeArg,
 }
 
 #[derive(Args)]
 struct RollbackArgs {
     #[command(flatten)]
     common: CommonArgs,
+    /// Version id to deploy at 100% and verify.
+    #[arg(long)]
+    to_version: String,
 }
 
 fn main() -> ExitCode {
@@ -103,15 +121,27 @@ struct ForgeSetup {
     repo: RepoId,
 }
 
+fn validate_inputs(common: &CommonArgs) -> Result<()> {
+    deliver::validate_run_id(&common.run)?;
+    deliver::validate_target_name(&common.target)?;
+    if common.commit.len() != 40 || !common.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("commit {:?} is not 40 hex characters", common.commit);
+    }
+    Ok(())
+}
+
 fn connect(common: &CommonArgs) -> Result<ForgeSetup> {
     let repo = RepoId::parse(&common.repo)
         .with_context(|| format!("cannot read repository {:?}", common.repo))?;
     let token = Secret::from_file(&common.forge_token_file)
         .with_context(|| "cannot read the forge token")?;
-    let http: Arc<dyn Http> = Arc::new(Client::new(
-        concat!("cidd/", env!("CARGO_PKG_VERSION")),
-        Duration::from_secs(60),
-    ));
+    let http: Arc<dyn Http> = Arc::new(Client::with(Settings {
+        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
+        timeout: Duration::from_secs(60),
+        redirects: Redirects::None,
+        https_only: true,
+        ..Settings::default()
+    }));
     let forge = match cidf::known(&common.forge, None)? {
         Some(forge) => forge,
         None => cidf::detect(http.as_ref(), &common.forge, None)?,
@@ -123,48 +153,88 @@ fn connect(common: &CommonArgs) -> Result<ForgeSetup> {
 fn provider_factory(
     credentials_dir: PathBuf,
     http: Arc<dyn Http>,
-) -> impl FnOnce(&Target) -> cidd::Result<Box<dyn Provider>> {
-    move |target: &Target| {
-        let credential = Secret::from_file(credentials_dir.join(&target.credential))?;
+) -> impl FnOnce(&PermitTarget) -> cidd::Result<Box<dyn Provider>> {
+    move |permit: &PermitTarget| {
+        let credential = Secret::from_file(credentials_dir.join(&permit.credential))?;
         Ok(Box::new(Cloudflare::new(http.clone(), credential)))
     }
 }
 
+struct NotIntegratedUploader;
+
+impl Uploader for NotIntegratedUploader {
+    fn upload(&self, _req: &UploadRequest) -> cidd::Result<String> {
+        Err(cidd::Error::Uploader(
+            "the API uploader is not integrated yet".into(),
+        ))
+    }
+}
+
+fn install_signals() -> Result<Arc<AtomicBool>> {
+    let flag = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGTERM, flag.clone())?;
+    signal_hook::flag::register(SIGINT, flag.clone())?;
+    Ok(flag)
+}
+
 fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
     let common = args.common;
+    validate_inputs(&common)?;
+    if matches!(args.mode, ModeArg::Operator) && args.expect_sums.is_none() {
+        anyhow::bail!("--expect-sums is required unless --mode ci is given");
+    }
+    let permit = Permit::from_file(&common.permit)?;
     let setup = connect(&common)?;
+    let interrupted = install_signals()?;
     let request = DeliverRequest {
         repo: setup.repo.clone(),
         commit: common.commit,
         target: common.target,
         run: common.run,
-        wrangler: args.wrangler,
+        permit,
         credentials_dir: common.credentials_dir.clone(),
         state_dir: common.state_dir,
         dry_run: args.dry_run,
         expect_sums: args.expect_sums,
+        mode: match args.mode {
+            ModeArg::Operator => Mode::Operator,
+            ModeArg::Ci => Mode::Ci,
+        },
+        deadline_secs: common.deadline_secs,
+        interrupt: Some(interrupted),
     };
     let deps = Dependencies {
         api: setup.api.as_ref(),
         http: setup.http.as_ref(),
     };
     let make_provider = provider_factory(common.credentials_dir, setup.http.clone());
-    let result = deliver::deliver(&request, &deps, make_provider, &|delay: Duration| {
-        std::thread::sleep(delay)
-    })?;
+    let result = deliver::deliver(
+        &request,
+        &deps,
+        make_provider,
+        &NotIntegratedUploader,
+        &|delay: Duration| std::thread::sleep(delay),
+    )?;
     finish(result)
 }
 
 fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
     let common = args.common;
+    validate_inputs(&common)?;
+    let permit = Permit::from_file(&common.permit)?;
     let setup = connect(&common)?;
+    let interrupted = install_signals()?;
     let request = RollbackRequest {
         repo: setup.repo.clone(),
         commit: common.commit,
         target: common.target,
         run: common.run,
+        to_version: args.to_version,
+        permit,
         credentials_dir: common.credentials_dir.clone(),
         state_dir: common.state_dir,
+        deadline_secs: common.deadline_secs,
+        interrupt: Some(interrupted),
     };
     let deps = Dependencies {
         api: setup.api.as_ref(),
