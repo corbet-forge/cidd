@@ -157,8 +157,9 @@ output. The three fetched files are checked against each other and against those
 Each step is recorded in the journal with time (RFC 3339 UTC), ok flag and detail:
 
 1. **lock**: takes the exclusive blocking lock `<state-dir>/<account>__<worker>.lock`, built only from validated
-   permit values. This locks per account and Worker, not per repository target. The journal's `lock` step names
-   only the Worker, never the state directory or account.
+   permit values. This locks per account and Worker, not per repository target. Journal steps and commit status
+   descriptions name the target or Worker, never the state file path, state directory or account id; a lock error
+   prints its full path to stderr and records `cannot take the exclusive lock for target <target>` in the journal.
 2. **declaration**: reads and validates `.ci/delivery.toml` at the commit, checks the target against the permit
    (driver, program, check hosts). A missing or unparsable declaration, an undeclared target, or a lock error after
    the permit was found uploads a failed journal (`failed` outcome, failure status) instead of returning without a
@@ -278,7 +279,7 @@ re-read after a failed write: 4 × 30 s = 120 s), plus the 1, 4 and 10 s waits (
 - `rollback_failed`: rollback failed after its retries or was refused because a secret changed; status failure,
   description and journal naming the serving version or requiring an operator decision; the state file is kept.
 - `state_conflict`: an unfinished-run state file does not match the newest deployment (or cannot be read); status
-  failure, failed `restore` step naming the state file and requiring an operator decision; nothing is deployed and
+  failure, failed `restore` step naming the target and requiring an operator decision; nothing is deployed and
   the state file is kept.
 - `interrupted`: SIGTERM/SIGINT at a step boundary or during verification; old version restored at 100%, status
   failure. An interrupt between upload and staging deploys nothing.
@@ -299,8 +300,9 @@ cidd rollback --forge <url> --repo <owner/name> --commit <commit of the current 
 `--to-version` is required. Reads the deployments (accepting a split newest deployment), deploys `[to-version 100]`
 with compare-and-swap, verifies the identity path without the override header answers with that version id or the
 commit in its message, runs the checks (retrying failures within the deadline) without the header, clears the
-unfinished-run state file of that Worker after the confirmed rollback and records a `state` step saying so, and
-journals outcome `rolled_back_by_hand` with status success `<worker> <version first 8> live`.
+unfinished-run state file of that Worker after the confirmed rollback and records a `state` step naming the target
+(never the state path or account id), and journals outcome `rolled_back_by_hand` with status success
+`<worker> <version first 8> live`.
 
 ## Credentials
 

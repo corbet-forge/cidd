@@ -961,6 +961,7 @@ where
     let lock = match acquire_lock(&lock_path) {
         Ok(lock) => lock,
         Err(e) => {
+            eprintln!("lock error for target {}: {e}", req.target);
             return early_failure(
                 deps,
                 &req.repo,
@@ -972,7 +973,7 @@ where
                 started,
                 None,
                 "lock",
-                e.to_string(),
+                format!("cannot take the exclusive lock for target {}", req.target),
             );
         }
     };
@@ -1616,6 +1617,7 @@ where
     let lock = match acquire_lock(&lock_path) {
         Ok(lock) => lock,
         Err(e) => {
+            eprintln!("lock error for target {}: {e}", req.target);
             return early_failure(
                 deps,
                 &req.repo,
@@ -1627,7 +1629,7 @@ where
                 started,
                 None,
                 "lock",
-                e.to_string(),
+                format!("cannot take the exclusive lock for target {}", req.target),
             );
         }
     };
@@ -1866,19 +1868,24 @@ where
         Ok(()) => r.ok(
             "state",
             format!(
-                "cleared unfinished-run state file {} after the confirmed rollback",
-                r.state_path.display()
+                "cleared unfinished-run state file for target {} after the confirmed rollback",
+                r.target.name
             ),
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             r.ok("state", "no unfinished-run state file to clear");
         }
         Err(e) => {
+            eprintln!(
+                "cannot clear unfinished-run state file for target {}: {e}: {}",
+                r.target.name,
+                r.state_path.display()
+            );
             r.fail(
                 "state",
                 format!(
-                    "cannot clear unfinished-run state file {}: {e}",
-                    r.state_path.display()
+                    "cannot clear unfinished-run state file for target {}: {e}",
+                    r.target.name
                 ),
             );
             return r.failure(
@@ -1917,7 +1924,7 @@ mod tests {
     const OLD_VERSION: &str = "old-version";
     const NEW_VERSION: &str = "new-version-1111-2222-3333-444444444444";
     const TOKEN: &str = "cf-secret-token-XYZ";
-    const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+    const ACCOUNT: &str = "fedcba9876543210fedcba9876543210";
     const HOST: &str = "site.example.com";
     const IDENTITY_URL: &str = "https://site.example.com/__release.txt";
 
@@ -2666,6 +2673,43 @@ mod tests {
             .into_iter()
             .filter(|(_, _, _, file, _)| file.starts_with("delivery-"))
             .collect()
+    }
+
+    fn assert_no_state_path_or_account(fixture: &Fixture, result: &RunResult) {
+        let journal_text = serde_json::to_string(&result.journal).unwrap();
+        let status_text = fixture
+            .api
+            .statuses()
+            .iter()
+            .map(|status| format!("{} {}", status.context, status.description))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let state_path = fixture.state_file().display().to_string();
+        let state_dir = fixture.req.state_dir.display().to_string();
+        let file_name = fixture
+            .state_file()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for (label, text) in [("journal", journal_text), ("status", status_text)] {
+            assert!(
+                !text.contains(ACCOUNT),
+                "{label} contains the account id: {text}"
+            );
+            assert!(
+                !text.contains(&state_path),
+                "{label} contains the state path: {text}"
+            );
+            assert!(
+                !text.contains(&state_dir),
+                "{label} contains the state directory: {text}"
+            );
+            assert!(
+                !text.contains(&file_name),
+                "{label} contains the state file name: {text}"
+            );
+        }
     }
 
     fn expect_sums_file(api: &FakeApi, include: &[&str], path: &Path) {
@@ -3882,6 +3926,7 @@ mod tests {
             "{}",
             state.detail
         );
+        assert_no_state_path_or_account(&fixture, &result);
     }
 
     #[test]
@@ -4098,6 +4143,7 @@ mod tests {
         assert_eq!(statuses[0].state, StatusState::Failure);
         assert!(statuses[0].description.contains("state_conflict"));
         assert_eq!(journal_puts(&fixture.api).len(), 1);
+        assert_no_state_path_or_account(&fixture, &result);
     }
 
     #[test]
@@ -4183,6 +4229,39 @@ mod tests {
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].state, StatusState::Failure);
         assert_eq!(statuses[0].description, "interrupted");
+    }
+
+    #[test]
+    fn lock_error_writes_a_failed_journal_without_the_state_path_or_account() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_json(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let lock_path = fixture.req.state_dir.join(format!("{ACCOUNT}__site.lock"));
+        fs::create_dir_all(&lock_path).unwrap();
+        let result = fixture.run(&noop).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.journal.outcome, "failed");
+        let lock = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "lock")
+            .unwrap();
+        assert!(!lock.ok);
+        assert!(
+            lock.detail.contains("site") && lock.detail.contains("lock"),
+            "{}",
+            lock.detail
+        );
+        assert_eq!(fixture.api.statuses().len(), 1);
+        assert_eq!(fixture.api.statuses()[0].state, StatusState::Failure);
+        assert_eq!(journal_puts(&fixture.api).len(), 1);
+        assert!(fixture.provider.calls().is_empty());
+        assert_no_state_path_or_account(&fixture, &result);
     }
 
     #[test]
