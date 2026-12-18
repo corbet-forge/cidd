@@ -83,7 +83,7 @@ pub enum Binding {
     R2Bucket {
         name: String,
         bucket_name: String,
-        /// `eu` or `fedramp`; `None` for the default jurisdiction.
+        /// `eu`, `fedramp`, `fedramp-high` or `us`; `None` for the default jurisdiction.
         jurisdiction: Option<String>,
     },
     Service {

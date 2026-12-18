@@ -14,7 +14,7 @@
 
 ### Added: R2 jurisdiction (2026-12-18)
 
-- An R2 binding may carry `jurisdiction` (`eu` or `fedramp`); it is sent in the version metadata. The permit names
+- An R2 binding may carry `jurisdiction` (`eu`, `fedramp`, `fedramp-high` or `us`); it is sent in the version metadata. The permit names
   buckets as `"bucket"` (no jurisdiction) or `{ bucket = "...", jurisdiction = "eu" }` (exactly that jurisdiction).
   A jurisdiction the permit does not name, a missing one, or another one is refused.
 
