@@ -387,16 +387,34 @@ pub trait PermitSource {
     fn read(&self, path: &str) -> Result<PermitFile>;
 }
 
-/// The most statuses `cidf` lists for a commit: 20 pages of 50, newest first; older ones are dropped silently.
+/// The most statuses `cidf` lists for a commit: 20 pages of 50, newest first. Kept as a fallback: a list this long is
+/// refused even when the client did not say it was cut, in case a forge's answer hides that.
 pub const STATUS_LIST_CAP: usize = 1000;
 
-/// A list that reaches the cap may be cut short, and a conflict or a failure may sit in the part that is cut off
-/// (a writer can push an old status out of the list with junk statuses), so such a list is not trusted.
+/// A list that may be cut short is not trusted: a conflict or a failure may sit in the part that is missing (a
+/// writer can push an old status out of the list with junk statuses). The list is refused when the client says it
+/// stopped with a next page left (`truncated`), when the forge's own total (`X-Total-Count`) is larger than the rows
+/// read, and, as a fallback, when it reaches [`STATUS_LIST_CAP`].
 fn status_list_is_complete(
-    statuses: &[cidf::model::CommitStatus],
+    list: &cidf::StatusList,
     commit: &str,
 ) -> std::result::Result<(), Refusal> {
-    if statuses.len() >= STATUS_LIST_CAP {
+    if list.truncated {
+        return Err(Refusal(format!(
+            "commit {} has more statuses than the forge's list returned (the list is cut short); cidd cannot see every one",
+            short(commit)
+        )));
+    }
+    if let Some(total) = list.total {
+        if total > list.items.len() as u64 {
+            return Err(Refusal(format!(
+                "commit {} has {total} statuses but the forge's list returned {}; cidd cannot see every one",
+                short(commit),
+                list.items.len()
+            )));
+        }
+    }
+    if list.items.len() >= STATUS_LIST_CAP {
         return Err(Refusal(format!(
             "commit {} has {} or more statuses; the forge's list may be cut short and cidd cannot see every one",
             short(commit),
@@ -414,10 +432,11 @@ pub fn check_statuses(
     commit: &str,
     required: &[String],
 ) -> Result<std::result::Result<time::OffsetDateTime, Refusal>> {
-    let statuses = api.statuses(repo, commit)?;
-    if let Err(refusal) = status_list_is_complete(&statuses, commit) {
+    let listing = api.statuses_listing(repo, commit)?;
+    if let Err(refusal) = status_list_is_complete(&listing, commit) {
         return Ok(Err(refusal));
     }
+    let statuses = listing.items;
     let mut latest: Option<time::OffsetDateTime> = None;
     for context in required {
         // The newest status of the context decides. Do not rely on the forge's order or on the text of the
@@ -483,10 +502,11 @@ pub fn check_release_sums(
     digest: &str,
 ) -> Result<std::result::Result<(), Refusal>> {
     let wanted = release_sums_description(digest);
-    let statuses = api.statuses(repo, commit)?;
-    if let Err(refusal) = status_list_is_complete(&statuses, commit) {
+    let listing = api.statuses_listing(repo, commit)?;
+    if let Err(refusal) = status_list_is_complete(&listing, commit) {
         return Ok(Err(refusal));
     }
+    let statuses = listing.items;
     let mut any_success = false;
     let mut seen = 0usize;
     for status in statuses

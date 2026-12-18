@@ -305,7 +305,7 @@ description `sha256:<64 lower-case hex digits of the SHA256SUMS bytes>`. `cidd` 
 context on the commit carries the digest of the `SHA256SUMS` it fetched, and that at least one is `success`; none, a
 conflicting one, or none `success` refuses the delivery (journal step `sums_binding`). Statuses cannot be deleted on
 the forge, so a later replacement of the release can only add a conflicting status and the delivery is refused:
-this is **tamper-evident, not tamper-proof**, because the same job token can write both the release and the status. A commit whose status list reaches 1000 entries (the most `cidf` reads) is refused, since a conflicting status could have been pushed off a list that long.
+this is **tamper-evident, not tamper-proof**, because the same job token can write both the release and the status. A status list that may be incomplete is refused, since a conflicting status could have been pushed off it: `cidf` says so itself (`truncated`, reading stopped with a next page left, and the forge's `X-Total-Count` larger than the rows read), and a list of 1000 entries (the most `cidf` reads) is refused as a fallback.
 Further, no asset of the release (`release.json`, `SHA256SUMS`, `bundle.tar.gz`) may have been created after the
 newest required status (the deciding status of each of the permit's `required_statuses`) turned `success`: a file
 uploaded after the CI went green is not what the run produced. The permit's `release_authors` can name the accounts

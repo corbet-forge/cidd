@@ -1926,6 +1926,8 @@ class_name = "Room"
         /// The `release-sums` statuses: `None` records the digest of the current SHA256SUMS (the release job did
         /// its work); `Some(list)` is exactly what the forge reports for that context.
         release_sums: Mutex<Option<Vec<CommitStatus>>>,
+        /// What the forge says about the completeness of the status list: (`truncated`, `total`).
+        listing: Mutex<(bool, Option<u64>)>,
     }
 
     impl FakeApi {
@@ -1944,6 +1946,7 @@ class_name = "Room"
                 status_fails: Mutex::new(false),
                 asset_lookups: Mutex::new(Vec::new()),
                 release_sums: Mutex::new(None),
+                listing: Mutex::new((false, None)),
                 ci: Mutex::new(vec![CommitStatus {
                     state: StatusState::Success,
                     context: "ci / release (push)".into(),
@@ -2084,6 +2087,16 @@ class_name = "Room"
                 }
             }
             Ok(all)
+        }
+
+        fn statuses_listing(&self, repo: &RepoId, sha: &str) -> cidf::Result<cidf::StatusList> {
+            let items = cidf::Api::statuses(self, repo, sha)?;
+            let (truncated, total) = *self.listing.lock().unwrap();
+            Ok(cidf::StatusList {
+                items,
+                truncated,
+                total,
+            })
         }
 
         fn package_get(&self, file: &cidf::PackageFile) -> cidf::Result<Option<Vec<u8>>> {
@@ -5901,6 +5914,41 @@ class_name = "Room"
         let mut statuses = vec![sums_status(&right, StatusState::Success)];
         statuses.extend(junk(guard::STATUS_LIST_CAP - 3));
         set_release_sums(&fixture, statuses);
+        assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
+    }
+
+    #[test]
+    fn a_status_list_the_client_says_is_cut_or_short_of_the_total_is_not_trusted() {
+        // The client's own flag and the forge's total refuse even a short list, for both readers of statuses.
+        for (truncated, total, what) in [
+            (true, None, "cut short"),
+            (false, Some(7u64), "has 7 statuses"),
+        ] {
+            let fixture = guard_fixture();
+            *fixture.api.listing.lock().unwrap() = (truncated, total);
+            let result = fixture.run(&noop).unwrap();
+            assert_eq!(result.journal.outcome, "refused", "{what}");
+            let step = result
+                .journal
+                .steps
+                .iter()
+                .find(|s| s.step == "guard")
+                .unwrap();
+            assert!(step.detail.contains(what), "{}", step.detail);
+            assert_eq!(fixture.token_opened(), 0, "{what}");
+
+            let fixture = release_source_fixture();
+            *fixture.api.listing.lock().unwrap() = (truncated, total);
+            let result = fixture.run(&noop).unwrap();
+            assert_eq!(result.journal.outcome, "refused", "release-sums, {what}");
+            assert_eq!(fixture.token_opened(), 0, "release-sums, {what}");
+        }
+        // A total that agrees with the rows read is fine.
+        let fixture = release_source_fixture();
+        let rows = cidf::Api::statuses(&*fixture.api, &RepoId::new("o", "r"), &"a".repeat(40))
+            .unwrap()
+            .len();
+        *fixture.api.listing.lock().unwrap() = (false, Some(rows as u64));
         assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
     }
 }

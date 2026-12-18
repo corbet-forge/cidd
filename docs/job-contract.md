@@ -105,8 +105,9 @@ leaving out `--expect-sums`.
 **`required_statuses` must name the release job's own status** (the one that turns `success` after the assets are
 uploaded): `cidd` refuses a release whose assets are newer than the newest required success, so a required job that
 finishes before the assets exist makes every delivery fail. For `source = "release"` the permit should always set
-`release_authors`; an empty list accepts any creator. A commit with 1000 or more statuses is refused (the forge's
-list is cut at 1000 and a conflicting status could hide behind junk).
+`release_authors`; an empty list accepts any creator. A status list that may be incomplete is refused (the client reports a
+cut list or a forge total beyond the rows read, and 1000 or more rows are refused as a fallback; a conflicting status could
+hide behind junk).
 
 **The binding the release job must write (`source = "release"`).** After it publishes the release, the job sets a commit
 status on the delivered commit: context **`release-sums`**, state `success`, description

@@ -178,7 +178,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "blake3",
- "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf.git?rev=cb3781acbdc1686d46df8313833b8bb940ca61f0)",
+ "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf.git?rev=f3b1377687ebabb310b54403e815d23c35b053c0)",
  "cidr",
  "clap",
  "flate2",
@@ -197,7 +197,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf.git?rev=cb3781acbdc1686d46df8313833b8bb940ca61f0#cb3781acbdc1686d46df8313833b8bb940ca61f0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf.git?rev=f3b1377687ebabb310b54403e815d23c35b053c0#f3b1377687ebabb310b54403e815d23c35b053c0"
 dependencies = [
  "getrandom 0.3.4",
  "rustls",

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed: an incomplete status list is refused (2026-12-18)
+
+- Both readers of commit statuses (the CI gate and the `release-sums` binding) use `cidf`'s `statuses_listing` and refuse a list
+  that `cidf` reports as cut (`truncated`) or whose forge total (`X-Total-Count`) is larger than the rows read. The 1000-row
+  refusal stays as a fallback. `cidf` is pinned to the commit that adds the flag.
+
 ### Added: the `spool` source (2026-12-18)
 
 - A permit target may say `source = "spool"`: `cidd deliver --bundle-dir <dir> --bundle-owner <account|uid>` reads
