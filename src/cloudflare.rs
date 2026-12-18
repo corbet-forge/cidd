@@ -22,6 +22,18 @@ pub struct Deployment {
     pub versions: Vec<Version>,
 }
 
+/// The provider factory of a delivery: opens the Cloudflare token from the credentials when `deliver` or
+/// `rollback` calls it, which they do only after every gate has passed.
+pub fn provider_factory(
+    http: Arc<dyn Http>,
+    tokens: crate::secret::TokenSource,
+) -> impl FnOnce(&crate::permit::PermitTarget) -> Result<Box<dyn Provider>> {
+    move |_permit| {
+        let credential = tokens.open(crate::secret::Credential::Cloudflare)?;
+        Ok(Box::new(Cloudflare::new(http, credential)))
+    }
+}
+
 /// The provider operations delivery needs. Tests use a recording fake.
 pub trait Provider: Send + Sync {
     /// Deployments of the Worker, newest first. An empty list means the Worker has never been deployed.

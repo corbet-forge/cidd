@@ -21,6 +21,9 @@ pub struct Permit {
     pub repository: String,
     /// SSH key fingerprints (`SHA256:...`) whose signature on a commit lets it be delivered.
     pub allowed_signers: Vec<String>,
+    /// Commit status contexts that must be `success` on the commit before it is delivered (the release job's
+    /// status, as the forge names it).
+    pub required_statuses: Vec<String>,
     #[serde(default, rename = "target")]
     pub targets: Vec<PermitTarget>,
 }
@@ -202,6 +205,21 @@ impl Permit {
             if !is_fingerprint(signer) {
                 return Err(Error::Permit(format!(
                     "allowed_signers entry {signer:?} must be an SSH key fingerprint (SHA256:<43 base64 characters>)"
+                )));
+            }
+        }
+        if self.required_statuses.is_empty() {
+            return Err(Error::Permit(
+                "required_statuses must list at least one commit status context".into(),
+            ));
+        }
+        for context in &self.required_statuses {
+            if context.trim().is_empty()
+                || context.len() > 200
+                || context.chars().any(char::is_control)
+            {
+                return Err(Error::Permit(format!(
+                    "required_statuses entry {context:?} must be a commit status context of 1 to 200 characters"
                 )));
             }
         }
@@ -738,6 +756,7 @@ mod tests {
 schema = 1
 repository = "owner/repo"
 allowed_signers = ["SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+required_statuses = ["ci / release (push)"]
 
 [[target]]
 name = "site"
@@ -1103,6 +1122,21 @@ class_name = "Room"
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn required_statuses_must_name_at_least_one_context() {
+        for bad in ["required_statuses = []", "required_statuses = [\"\"]"] {
+            let text = PERMIT.replace("required_statuses = [\"ci / release (push)\"]", bad);
+            assert!(parse(&text).is_err(), "{bad}");
+        }
+        let missing = PERMIT.replace("required_statuses = [\"ci / release (push)\"]\n", "");
+        let err = parse(&missing).unwrap_err().to_string();
+        assert!(err.contains("required_statuses"), "{err}");
+        assert_eq!(
+            parse(PERMIT).unwrap().required_statuses,
+            vec!["ci / release (push)"]
         );
     }
 }

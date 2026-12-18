@@ -6,10 +6,21 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-/// The one environment variable that holds the Cloudflare API token of a delivery or rollback job.
+/// Test and development fallback only: the Cloudflare API token as an environment variable, used when no
+/// credentials directory is given. A delivery unit reads it from [`CLOUDFLARE_TOKEN_FILE`].
 pub const CLOUDFLARE_TOKEN_VAR: &str = "CIDD_CLOUDFLARE_TOKEN";
-/// The job's forge token (statuses, release files, the journal, ancestry, branch facts).
+/// Test and development fallback only: the forge token as an environment variable.
 pub const FORGE_TOKEN_VAR: &str = "CIDD_FORGE_TOKEN";
+/// Test and development fallback only: the package-write token as an environment variable.
+pub const PACKAGE_TOKEN_VAR: &str = "CIDD_PACKAGE_TOKEN";
+/// The credentials directory a systemd unit provides (`LoadCredential=`, `ImportCredential=`).
+pub const CREDENTIALS_DIRECTORY_VAR: &str = "CREDENTIALS_DIRECTORY";
+/// The Cloudflare API token, a file of the credentials directory.
+pub const CLOUDFLARE_TOKEN_FILE: &str = "cloudflare-token";
+/// The forge token that reads the repository and the release and sets commit statuses.
+pub const FORGE_TOKEN_FILE: &str = "forge-token";
+/// The forge token that may write generic packages (the journal). When absent, the forge token is used.
+pub const PACKAGE_TOKEN_FILE: &str = "package-token";
 /// The SSH command (read-only fetch key, pinned host keys) that `ccid`'s job runtime sets for the job.
 pub const SSH_COMMAND_VAR: &str = "GIT_SSH_COMMAND";
 
@@ -93,6 +104,87 @@ impl Secret {
             text.to_owned()
         } else {
             text.replace(&self.0, "[redacted]")
+        }
+    }
+}
+
+/// Which credential of a delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential {
+    Cloudflare,
+    Forge,
+    Package,
+}
+
+impl Credential {
+    fn file(self) -> &'static str {
+        match self {
+            Credential::Cloudflare => CLOUDFLARE_TOKEN_FILE,
+            Credential::Forge => FORGE_TOKEN_FILE,
+            Credential::Package => PACKAGE_TOKEN_FILE,
+        }
+    }
+
+    fn variable(self) -> &'static str {
+        match self {
+            Credential::Cloudflare => CLOUDFLARE_TOKEN_VAR,
+            Credential::Forge => FORGE_TOKEN_VAR,
+            Credential::Package => PACKAGE_TOKEN_VAR,
+        }
+    }
+}
+
+/// Where the credentials of a delivery are read from, and only when asked: nothing is read when the source is
+/// built, so a token that a gate never reaches is never opened.
+///
+/// A delivery unit has a credentials directory (`$CREDENTIALS_DIRECTORY`, or `--credentials-dir`): each credential
+/// is the file of that directory named for it, which must not be accessible to group or others. Without a
+/// directory the environment variables are used; that is for tests and development only. With a directory a
+/// missing file is an error: there is no fallback to the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenSource {
+    Directory(std::path::PathBuf),
+    Environment,
+}
+
+impl TokenSource {
+    /// The directory given, else `$CREDENTIALS_DIRECTORY`, else the environment.
+    pub fn resolve(directory: Option<std::path::PathBuf>) -> Self {
+        match directory.or_else(|| {
+            std::env::var_os(CREDENTIALS_DIRECTORY_VAR)
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+        }) {
+            Some(directory) => TokenSource::Directory(directory),
+            None => TokenSource::Environment,
+        }
+    }
+
+    /// Open one credential now.
+    pub fn open(&self, credential: Credential) -> Result<Secret> {
+        match self {
+            TokenSource::Directory(directory) => {
+                Secret::from_file(directory.join(credential.file()))
+            }
+            TokenSource::Environment => Secret::from_env(credential.variable()),
+        }
+    }
+
+    /// Open the package-write credential: the forge credential when the unit has no separate one.
+    pub fn open_package(&self) -> Result<Secret> {
+        match self {
+            TokenSource::Directory(directory) => {
+                let path = directory.join(PACKAGE_TOKEN_FILE);
+                if path.exists() {
+                    Secret::from_file(path)
+                } else {
+                    self.open(Credential::Forge)
+                }
+            }
+            TokenSource::Environment => match std::env::var_os(PACKAGE_TOKEN_VAR) {
+                Some(_) => Secret::from_env(PACKAGE_TOKEN_VAR),
+                None => self.open(Credential::Forge),
+            },
         }
     }
 }

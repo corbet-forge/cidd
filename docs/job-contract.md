@@ -1,95 +1,87 @@
-# The deliver and rollback job: contract for the ccid builder
+# The delivery unit: contract for the pipeline (ccid) and the host
 
-This is the exact contract between `ccid` (which renders the job) and `cidd` (which the job runs). The behaviour
-of `cidd` itself is in the README.
+Delivery takes the same shape as publication. The pipeline job builds, tests and creates the release with the job
+token; **no provider token is an Actions secret**. The job's last step starts a unit on the delivery host. The unit
+holds the Cloudflare token and the package-write token as credential files and runs `cidd`. The unit is not
+deployed yet; this page is what it and the pipeline must provide. The behaviour of `cidd` itself is in the README.
 
-## Command line
+## What the pipeline job must do
+
+| Step | Rule |
+|---|---|
+| build and test | in the job, which holds no provider token (no Cloudflare token, no package-write token, no `fetch` key besides ccid's own) |
+| release | created for the commit with the job token: `release.json`, `bundle.tar.gz` and `SHA256SUMS` in the generic package registry, and the `SHA256SUMS` also kept as a release asset or artifact the starter can read (the sums `cidd` compares against must not be fetched from the registry copy it checks) |
+| statuses | the release job's commit status is the one named in the permit's `required_statuses` (the context as Forgejo writes it, e.g. `ci / release (push)`); it must be `success` before the unit is started, and `cidd` checks it again |
+| start | the last step starts one unit instance per (commit, target). How is the pipeline's side (not decided yet); a rollback is the same start with `cidd rollback` |
+
+The job needs no `GITHUB_*` facts passed on: `cidd` takes the commit and the target on its command line, and when
+`GITHUB_EVENT_NAME` and `GITHUB_REF` are present (a job runner) it checks them, when absent (a unit) the commit's
+place on `main`, its signature and the required statuses carry the guard.
+
+## Command line the unit runs
 
 ```
 cidd deliver  --forge <https url> --repo <owner/name> --commit <40 lower hex> --target <name> --run <id>
               --permit-repo <ssh://git@host[:port]/owner/name.git> --expect-sums <file>
-              [--deadline-secs <n=120>] [--dry-run]
+              [--credentials-dir <dir>] [--deadline-secs <n=120>] [--dry-run]
 cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --target <name> --run <id>
-              --permit-repo <ssh url> --to-version <version id> [--deadline-secs <n>]
+              --permit-repo <ssh url> --to-version <version id> [--credentials-dir <dir>] [--deadline-secs <n>]
 ```
 
-| Argument | Value in the rendered job |
+| Argument | Value |
 |---|---|
-| `--forge` | `$GITHUB_SERVER_URL`. Must be https and a forge `cidf::known`/`cidf::detect` recognises as Forgejo (or Gitea); the guard's branch and signature calls speak Forgejo's API only |
-| `--repo` | `$GITHUB_REPOSITORY` |
-| `--commit` | deliver: `$GITHUB_SHA`. rollback: the job's own `$GITHUB_SHA` (a `workflow_dispatch` on main, so main's head); it names where the journal and status are written, not the version rolled back to |
-| `--target` | the target name of `.ci/delivery.toml` |
-| `--run` | `"$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"`: unique per attempt, because the journal is an immutable generic package file |
-| `--permit-repo` | the product family's private declarations repository as an `ssh://` URL (only that form is accepted) |
-| `--expect-sums` | the release job's own `SHA256SUMS` of the same run, as a file |
-| `--to-version` | a rollback input of the `workflow_dispatch` (`${{ inputs.version }}`) |
+| `--forge` | the forge's https address; it must be a Forgejo (or Gitea): the gates read branch heads and signatures from that API |
+| `--repo`, `--target` | the delivered repository and the target of its `.ci/delivery.toml` |
+| `--commit` | the commit of the release. A rollback: the commit of the current version (it names where the journal and status are written, not the version rolled back to) |
+| `--run` | unique per start (the journal is an immutable generic package file): for example the release's id plus the attempt |
+| `--permit-repo` | the product family's private declarations repository, as an `ssh://` URL (only that form is accepted) |
+| `--expect-sums` | the release's own `SHA256SUMS`, as a file the starter wrote from the release asset (see above) |
+| `--credentials-dir` | default `$CREDENTIALS_DIRECTORY` |
 
-## Environment
+## Credentials and environment of the unit
 
-| Variable | Set by | Notes |
+| What | How | Notes |
 |---|---|---|
-| `CIDD_CLOUDFLARE_TOKEN` | the cidd step's `env:` only, from the Actions secret | the one Cloudflare variable; read only after the guard, the permit and the first activation passed |
-| `CIDD_FORGE_TOKEN` | the same step, `${{ github.token }}` | see "Job token permissions" |
-| `GIT_SSH_COMMAND` | `ccid job-run` from `fetch_keys` | read-only deploy key of the declarations repository, `StrictHostKeyChecking=yes`, pinned `known_hosts`; `ccid` must strip `CCID_FETCH_KEY_*` from cidd's environment; cidd refuses to start without it and has no ssh fallback |
-| `GITHUB_EVENT_NAME`, `GITHUB_REF` | the runner | `push` and `refs/heads/main` for deliver; `workflow_dispatch` and `refs/heads/main` for rollback |
+| Cloudflare token | file `cloudflare-token` in the credentials directory (`LoadCredential=`) | read **only after every gate** has passed; mode must not allow group or others |
+| forge token | file `forge-token` | reads the repository, the release, branches, commit signatures and statuses; sets commit statuses |
+| package-write token | file `package-token` (optional; the forge token is used when absent) | writes the journal. The job token cannot write packages (tested), so this is a separate credential |
+| declarations repository key | read-only deploy key as a file, used through `Environment=GIT_SSH_COMMAND=ssh -i %d/<key> -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<pinned known_hosts>` | `GIT_SSH_COMMAND` is required; there is no fallback to an ambient ssh |
+| environment variables `CIDD_CLOUDFLARE_TOKEN`, `CIDD_FORGE_TOKEN`, `CIDD_PACKAGE_TOKEN` | **tests and development only**, used only when there is no credentials directory | with a directory, a missing file is an error: no fallback to the environment |
+| `TimeoutStopSec=300` | the unit | one rollback needs at most 300 s; SIGTERM makes `cidd` roll the new version back |
 
-## Job shape (deliver; one job per target)
+## What `cidd` verifies, in this order, before it reads `cloudflare-token`
 
-```yaml
-deliver-<target>:
-  runs-on: linux
-  needs: [release]                         # the release job of this run, green
-  if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-  timeout-minutes: <deadline + 300 s, rounded up>
-  concurrency: { group: deliver-<target>, cancel-in-progress: false }
-  steps:
-    - cidd:   # no secret: the pinned release from the channel, sha256 checked -> $RUNNER_TEMP/cidd
-    - sums:   # no secret: the SHA256SUMS artifact of the release job of THIS run -> $RUNNER_TEMP/SHA256SUMS
-    - deliver:                              # the ONLY step with a secret
-        env:
-          CIDD_CLOUDFLARE_TOKEN: ${{ secrets.<name> }}
-          CIDD_FORGE_TOKEN: ${{ github.token }}
-          CCID_FETCH_KEY_<READ_KEY>: ${{ secrets.<READ_KEY> }}
-        run: <started through ccid job-run> "$RUNNER_TEMP/cidd" deliver --forge "$GITHUB_SERVER_URL" \
-               --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --target <target> \
-               --run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --permit-repo <ssh url> \
-               --expect-sums "$RUNNER_TEMP/SHA256SUMS"
-```
+1. the event and ref, when a job runner provided them (`push` or `workflow_dispatch`, `refs/heads/main`);
+2. the commit is the head of `main` or an ancestor of it;
+3. the permit, read with git over SSH from the declarations repository's `main` (`delivery/<repository name>.toml`);
+4. the commit's signature is verified by the forge, is an SSH signature, and its key is in the permit's
+   `allowed_signers`;
+5. every context in the permit's `required_statuses` is `success` on the commit (not for a rollback);
+6. the target has a permit row and its `first_activation` line;
+7. the declaration `.ci/delivery.toml` at the commit and its agreement with the permit;
+8. the release: the registry's `SHA256SUMS` is byte-identical to `--expect-sums`, `release.json` and
+   `bundle.tar.gz` match it, the release metadata and the bundle's files (size caps, no dotfiles, no links);
+9. the bindings and settings of the release against the permit.
 
-The rollback job has the same shape without `needs:` and the push condition, on `workflow_dispatch` (restricted to
-main), running `cidd rollback ... --to-version ${{ inputs.version }}`.
+A refusal in 1 to 5 sets a failure status `refused: <reason>` and writes no journal; a refusal in 6 to 9 writes a
+journal and a status. None of them reads the token file (a test runs each with an unreadable token file and checks
+that it was never opened).
 
-## What `ccid render --check` must enforce (golden cases)
+## Outcomes and exit codes
 
-1. The Cloudflare secret appears only in the `deliver` step's `env`: not at job level, not in another step, not in a
-   step that runs project code. A golden case that injects it into a build step must be refused.
-2. The job has no checkout and runs no project or dependency code; no `set -x`.
-3. The job declares `fetch_keys` and the top-level `known_hosts`.
-4. The `sums` step takes the artifact of the release job of the same run (`needs: release`), never the registry
-   copy: the check proves nothing if both come from the registry. The `cidd` step fetches the pinned release by
-   sha256 as `ccid` does for its own channel.
-5. `--run` includes the run attempt.
-6. The job timeout covers the delivery deadline plus 300 s, and the runner gives SIGTERM time before SIGKILL (a
-   hard kill between promote and the end of verification leaves the new version live and unverified until the next
-   delivery or a rollback).
-
-## Job token permissions (a render requirement)
-
-The job token (`CIDD_FORGE_TOKEN`) must be able to: write commit statuses on the delivered repository; read its
-branches, commits (with the signature verification) and compare; read and write generic packages of the
-organisation (the release is read, the journal `delivery-<target>-<run>.json` is written); read the repository's
-`.ci/delivery.toml` at the commit.
-
-## Exit codes and the run summary
-
-| Outcome | Exit | Job |
+| Outcome | Exit | Meaning |
 |---|---|---|
-| `delivered`, `already_live`, `superseded`, `dry_run`, `rolled_back_by_hand` | 0 | green |
-| `not_permitted`, `not_activated` | 0 | green, but nothing was delivered: the commit status `delivery/<target>` is `pending` with `awaiting the permit` or `awaiting first activation`; ccid should surface that description in the run summary |
-| `refused`, `failed`, `stopped`, `rolled_back`, `rollback_failed`, `interrupted` | 1 | red |
-| bad arguments or a missing environment variable | 1 | red, nothing written |
+| `delivered`, `already_live`, `superseded`, `dry_run`, `rolled_back_by_hand` | 0 | done or nothing to do |
+| `not_permitted`, `not_activated` | 0 | nothing delivered: the commit status `delivery/<target>` is `pending` with `awaiting the permit` or `awaiting first activation`; surface it in the run summary |
+| `refused`, `failed`, `stopped`, `rolled_back`, `rollback_failed`, `interrupted` | 1 | nothing delivered or rolled back |
+| bad arguments, a missing credential file or variable | 1 | nothing written |
 
-## Open for ccid
+## Open points
 
-The exact `ccid job-run` invocation that wraps a step command (cidd only needs `GIT_SSH_COMMAND` in its
-environment and no `CCID_FETCH_KEY_*`).
+- How the job starts the unit, and where the starter gets `--expect-sums` (a release asset of the commit's release;
+  `cidd` does not know the release's tag).
+- The fetch key for the declarations repository on the host: a credential file plus a pinned `known_hosts`.
+- The exact status context of the release job (`required_statuses`) as Forgejo names it.
+- The first real run (the pilot) checks: the forge token can set statuses and read the release; the package token
+  can write generic packages; Forgejo's `branches/main` and `git/commits/<sha>` answers have the shape the gates
+  read; the permit file exists with `allowed_signers`, `required_statuses` and the target's `first_activation`.

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed: delivery runs in a host unit with credential files (2026-12-18)
+
+- The Cloudflare token is the file `cloudflare-token` of the unit's credentials directory (`$CREDENTIALS_DIRECTORY`
+  or `--credentials-dir`), read only after every gate has passed; the forge token is `forge-token` and the
+  journal's package-write token is `package-token` (the job token cannot write packages). The environment variables
+  remain as a fallback for tests and development only, used only when there is no directory.
+- New gate: the permit's `required_statuses` must all be `success` on the commit (the CI status). The release is
+  fetched and verified (sums, metadata, bindings) before the token is read.
+- `GITHUB_EVENT_NAME` and `GITHUB_REF` are optional (absent in a unit); checked when present.
+
 ### Added: R2 jurisdiction (2026-12-18)
 
 - An R2 binding may carry `jurisdiction` (`eu` or `fedramp`); it is sent in the version metadata. The permit names

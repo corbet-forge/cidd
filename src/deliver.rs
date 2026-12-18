@@ -29,6 +29,9 @@ pub struct Dependencies<'a> {
     pub facts: &'a dyn ForgeFacts,
     /// The private declarations repository, which holds the permit.
     pub permit: &'a dyn PermitSource,
+    /// The client that writes the journal (a generic package file). In a delivery unit its credential is a
+    /// file of its own: the job token cannot write packages.
+    pub journal: &'a dyn Api,
     /// The client for the live target's identity path and checks.
     pub http: &'a dyn Http,
 }
@@ -36,10 +39,10 @@ pub struct Dependencies<'a> {
 /// The facts the job's environment gives about the run.
 #[derive(Debug, Clone)]
 pub struct Origin {
-    /// `GITHUB_EVENT_NAME`.
-    pub event: String,
-    /// `GITHUB_REF`.
-    pub git_ref: String,
+    /// `GITHUB_EVENT_NAME`; `None` when no job started the run (a delivery unit).
+    pub event: Option<String>,
+    /// `GITHUB_REF`; `None` when no job started the run (a delivery unit).
+    pub git_ref: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -374,7 +377,7 @@ fn publish_journal(
     let bytes = serde_json::to_vec_pretty(journal)?;
     let file = journal::file_name(target, run);
     let package_file = PackageFile::new(&repo.owner, program, commit, file)?;
-    deps.api.package_put(&package_file, &bytes)?;
+    deps.journal.package_put(&package_file, &bytes)?;
     if let Some((state, description)) = status {
         let new_status = NewStatus {
             state,
@@ -418,13 +421,14 @@ fn admit(
     ids: &Ids<'_>,
     origin: &Origin,
     expected_event: &str,
+    check_ci: bool,
     started: &str,
 ) -> Result<Admission> {
     let request = GuardRequest {
         repo: ids.repo,
         commit: ids.commit,
-        event: &origin.event,
-        git_ref: &origin.git_ref,
+        event: origin.event.as_deref(),
+        git_ref: origin.git_ref.as_deref(),
         expected_event,
     };
     if let Err(refusal) = guard::check_origin(&request, deps.api, deps.facts)? {
@@ -450,25 +454,36 @@ fn admit(
             deps, ids, started, "guard", refusal.0,
         ))));
     }
-    let steps = vec![
-        Step::ok(
-            "guard",
-            format!(
-                "{} on {}; commit {} is on main and its signature is verified by an allowed key",
-                origin.event,
-                origin.git_ref,
-                &ids.commit[..12]
+    if check_ci {
+        if let Err(refusal) =
+            guard::check_statuses(deps.api, ids.repo, ids.commit, &permit.required_statuses)?
+        {
+            return Ok(Admission::Done(Box::new(refused(
+                deps, ids, started, "guard", refusal.0,
+            ))));
+        }
+    }
+    let steps =
+        vec![
+            Step::ok(
+                "guard",
+                format!(
+                "{} on {}; commit {} is on main and its signature is verified by an allowed key{}",
+                origin.event.as_deref().unwrap_or("no event"),
+                origin.git_ref.as_deref().unwrap_or("no ref"),
+                &ids.commit[..12],
+                if check_ci { "; the required statuses are success" } else { "" }
             ),
-        ),
-        Step::ok(
-            "permit",
-            format!(
-                "permit for {} read from the declarations repository at main ({})",
-                ids.repo,
-                &permit_head[..12]
             ),
-        ),
-    ];
+            Step::ok(
+                "permit",
+                format!(
+                    "permit for {} read from the declarations repository at main ({})",
+                    ids.repo,
+                    &permit_head[..12]
+                ),
+            ),
+        ];
     let Some(entry) = permit.find(ids.target).cloned() else {
         return waiting(
             deps,
@@ -883,7 +898,7 @@ where
         target: &req.target,
         run: &req.run,
     };
-    let (permit, admission_steps) = match admit(deps, &ids, &req.origin, "push", &started)? {
+    let (permit, admission_steps) = match admit(deps, &ids, &req.origin, "push", true, &started)? {
         Admission::Go(permit, steps) => (*permit, steps),
         Admission::Done(result) => return Ok(*result),
     };
@@ -989,6 +1004,53 @@ where
         ),
     );
 
+    // Every check of the release (the release job's sums, the metadata, the bindings against the permit) comes
+    // before the Cloudflare token is opened.
+    let release = match release::fetch_and_unpack(
+        deps.api,
+        &req.repo.owner,
+        &target.program,
+        &req.commit,
+        &permit.worker,
+        &req.expect_sums,
+    ) {
+        Ok(release) => release,
+        Err(e) => {
+            r.fail("release", e.to_string());
+            return r.failure("failed", None, None, "failed");
+        }
+    };
+    let mut release_detail = format!(
+        "release {} verified and unpacked ({} files)",
+        req.commit,
+        release.files.len()
+    );
+    if let Some(routes) = &release.routes_declared {
+        release_detail.push_str(&format!(
+            "; note: routes declared ({routes}) are held by OpenTofu and not deployed by cidd"
+        ));
+    }
+    r.ok("release", release_detail);
+
+    let bindings = match permit::permitted_bindings(&release.wrangler, &permit) {
+        Ok(bindings) => {
+            r.ok("bindings", "all release bindings are permitted");
+            bindings
+        }
+        Err(e) => {
+            r.fail("bindings", e.to_string());
+            return r.failure("failed", None, None, "failed");
+        }
+    };
+    let (main, compatibility_date, compatibility_flags, assets) =
+        match release::upload_shape(&release.wrangler) {
+            Ok(shape) => shape,
+            Err(e) => {
+                r.fail("bindings", e);
+                return r.failure("failed", None, None, "failed");
+            }
+        };
+
     match make_provider(&permit) {
         Ok(provider) => r.provider = Some(provider),
         Err(e) => {
@@ -1093,51 +1155,6 @@ where
             format!("live version {old} has no commit recorded; continuing"),
         );
     }
-
-    let release = match release::fetch_and_unpack(
-        deps.api,
-        &req.repo.owner,
-        &target.program,
-        &req.commit,
-        &permit.worker,
-        &req.expect_sums,
-    ) {
-        Ok(release) => release,
-        Err(e) => {
-            r.fail("release", e.to_string());
-            return r.failure("failed", Some(old), None, "failed");
-        }
-    };
-    let mut release_detail = format!(
-        "release {} verified and unpacked ({} files)",
-        req.commit,
-        release.files.len()
-    );
-    if let Some(routes) = &release.routes_declared {
-        release_detail.push_str(&format!(
-            "; note: routes declared ({routes}) are held by OpenTofu and not deployed by cidd"
-        ));
-    }
-    r.ok("release", release_detail);
-
-    let bindings = match permit::permitted_bindings(&release.wrangler, &permit) {
-        Ok(bindings) => {
-            r.ok("bindings", "all release bindings are permitted");
-            bindings
-        }
-        Err(e) => {
-            r.fail("bindings", e.to_string());
-            return r.failure("failed", Some(old), None, "failed");
-        }
-    };
-    let (main, compatibility_date, compatibility_flags, assets) =
-        match release::upload_shape(&release.wrangler) {
-            Ok(shape) => shape,
-            Err(e) => {
-                r.fail("bindings", e);
-                return r.failure("failed", Some(old), None, "failed");
-            }
-        };
 
     if let Some(result) = r.interrupt_if_requested(Some(&old), None) {
         return result;
@@ -1398,11 +1415,17 @@ where
         target: &req.target,
         run: &req.run,
     };
-    let (permit, admission_steps) =
-        match admit(deps, &ids, &req.origin, "workflow_dispatch", &started)? {
-            Admission::Go(permit, steps) => (*permit, steps),
-            Admission::Done(result) => return Ok(*result),
-        };
+    let (permit, admission_steps) = match admit(
+        deps,
+        &ids,
+        &req.origin,
+        "workflow_dispatch",
+        false,
+        &started,
+    )? {
+        Admission::Go(permit, steps) => (*permit, steps),
+        Admission::Done(result) => return Ok(*result),
+    };
 
     let raw = match read_declaration(deps, &req.repo, &req.commit) {
         Ok(raw) => raw,
@@ -1635,6 +1658,7 @@ mod tests {
     use super::*;
     use crate::cloudflare::Version;
     use crate::guard::{BranchInfo, CommitSignature};
+    use crate::secret::{TokenSource, CLOUDFLARE_TOKEN_FILE};
     use cidf::http::{Request, Response};
     use cidf::model::CommitStatus;
     use cidf::{Forge, Kind};
@@ -1674,6 +1698,7 @@ mod tests {
 schema = 1
 repository = "owner/repo"
 allowed_signers = ["{FINGERPRINT}"]
+required_statuses = ["ci / release (push)"]
 
 [[target]]
 name = "site"
@@ -1744,6 +1769,8 @@ class_name = "Room"
         file_calls: Mutex<usize>,
         events: Mutex<Vec<String>>,
         status_fails: Mutex<bool>,
+        /// The statuses the forge reports for the commit, newest first.
+        ci: Mutex<Vec<CommitStatus>>,
     }
 
     impl FakeApi {
@@ -1760,6 +1787,13 @@ class_name = "Room"
                 file_calls: Mutex::new(0),
                 events: Mutex::new(Vec::new()),
                 status_fails: Mutex::new(false),
+                ci: Mutex::new(vec![CommitStatus {
+                    state: StatusState::Success,
+                    context: "ci / release (push)".into(),
+                    description: "green".into(),
+                    target_url: None,
+                    created: "2026-12-17T00:00:00Z".into(),
+                }]),
             }
         }
         fn statuses(&self) -> Vec<NewStatus> {
@@ -1793,6 +1827,18 @@ class_name = "Room"
                 .lock()
                 .unwrap()
                 .push((ancestor.to_owned(), descendant.to_owned()));
+        }
+        fn set_ci(&self, statuses: &[(&str, StatusState)]) {
+            *self.ci.lock().unwrap() = statuses
+                .iter()
+                .map(|(context, state)| CommitStatus {
+                    state: *state,
+                    context: (*context).into(),
+                    description: String::new(),
+                    target_url: None,
+                    created: "2026-12-17T00:00:00Z".into(),
+                })
+                .collect();
         }
         fn fail_statuses(&self) {
             *self.status_fails.lock().unwrap() = true;
@@ -1837,6 +1883,10 @@ class_name = "Room"
                 target_url: status.target_url.clone(),
                 created: "2026-12-17T00:00:00Z".into(),
             })
+        }
+
+        fn statuses(&self, _repo: &RepoId, _sha: &str) -> cidf::Result<Vec<CommitStatus>> {
+            Ok(self.ci.lock().unwrap().clone())
         }
 
         fn package_get(&self, file: &cidf::PackageFile) -> cidf::Result<Option<Vec<u8>>> {
@@ -2447,8 +2497,8 @@ class_name = "Room"
                 target: "site".to_owned(),
                 run: "run-42".to_owned(),
                 origin: Origin {
-                    event: "push".to_owned(),
-                    git_ref: "refs/heads/main".to_owned(),
+                    event: Some("push".to_owned()),
+                    git_ref: Some("refs/heads/main".to_owned()),
                 },
                 dry_run,
                 expect_sums: sums_path,
@@ -2474,6 +2524,7 @@ class_name = "Room"
                 api: self.api.as_ref(),
                 facts: self.facts.as_ref(),
                 permit: self.permit.as_ref(),
+                journal: self.api.as_ref(),
                 http: self.http.as_ref(),
             }
         }
@@ -2493,14 +2544,25 @@ class_name = "Room"
         }
 
         fn run(&self, wait: &dyn Fn(Duration)) -> Result<RunResult> {
+            let provider = self.provider.clone();
+            let opened = self.opened.clone();
+            self.run_with(wait, move |_permit| {
+                opened.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(provider.clone()) as Box<dyn Provider>)
+            })
+        }
+
+        /// Run with the given provider factory (the point where the Cloudflare token is opened).
+        fn run_with<F>(&self, wait: &dyn Fn(Duration), make_provider: F) -> Result<RunResult>
+        where
+            F: FnOnce(&PermitTarget) -> Result<Box<dyn Provider>>,
+        {
             // The default sums stand for the release job's own SHA256SUMS: they follow a test's re-seeded
             // release. A test that sets its own sums file keeps it unchanged.
             let default_sums = self.root.path().join("expected.sums");
             if self.req.expect_sums == default_sums {
                 expect_sums_file(&self.api, &default_sums);
             }
-            let provider = self.provider.clone();
-            let opened = self.opened.clone();
             let elapsed = Mutex::new(Duration::ZERO);
             let clock = || *elapsed.lock().unwrap();
             let timed_wait = |duration: Duration| {
@@ -2510,10 +2572,7 @@ class_name = "Room"
             deliver_with_clock(
                 &self.req,
                 &self.deps(),
-                move |_permit| {
-                    opened.fetch_add(1, Ordering::SeqCst);
-                    Ok(Box::new(provider.clone()) as Box<dyn Provider>)
-                },
+                make_provider,
                 &self.uploader,
                 &timed_wait,
                 &clock,
@@ -3220,7 +3279,8 @@ class_name = "Room"
         assert!(fixture.provider.calls().is_empty());
         assert!(fixture.uploader.calls().is_empty());
         assert!(fixture.http.seen().is_empty());
-        assert!(fixture.api.gets().is_empty());
+        // The release is verified before the token is opened, so it was fetched; nothing was uploaded.
+        assert!(fixture.api.gets().iter().any(|f| f == "release.json"));
     }
 
     #[test]
@@ -3315,7 +3375,6 @@ class_name = "Room"
         assert!(fixture.provider.calls().is_empty());
         assert!(fixture.uploader.calls().is_empty());
         assert!(fixture.http.seen().is_empty());
-        assert!(!fixture.api.gets().iter().any(|f| f == "release.json"));
         let statuses = fixture.api.statuses();
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].state, StatusState::Success);
@@ -3610,7 +3669,7 @@ class_name = "Room"
         let commit_of_target = "a".repeat(40);
         fixture.provider.set_commit(OLD_VERSION, &commit_of_target);
         let mut origin = fixture.req.origin.clone();
-        origin.event = "workflow_dispatch".to_owned();
+        origin.event = Some("workflow_dispatch".to_owned());
         let req = RollbackRequest {
             repo: fixture.req.repo.clone(),
             commit: COMMIT.to_owned(),
@@ -4083,7 +4142,7 @@ class_name = "Room"
     fn a_pull_request_or_any_other_event_is_refused_before_the_permit_is_read() {
         for event in ["pull_request", "workflow_dispatch", "schedule", "Push", ""] {
             let mut fixture = guard_fixture();
-            fixture.req.origin.event = event.to_owned();
+            fixture.req.origin.event = Some(event.to_owned());
             let result = fixture.run(&noop).unwrap();
             assert_refused(&fixture, &result, "not \"push\"");
             assert!(fixture.permit.reads().is_empty(), "{event}");
@@ -4102,7 +4161,7 @@ class_name = "Room"
             "",
         ] {
             let mut fixture = guard_fixture();
-            fixture.req.origin.git_ref = git_ref.to_owned();
+            fixture.req.origin.git_ref = Some(git_ref.to_owned());
             let result = fixture.run(&noop).unwrap();
             assert_refused(&fixture, &result, "refs/heads/main");
             assert!(fixture.permit.reads().is_empty(), "{git_ref}");
@@ -4272,8 +4331,8 @@ class_name = "Room"
         ] {
             let fixture = guard_fixture();
             let mut origin = fixture.req.origin.clone();
-            origin.event = event.to_owned();
-            origin.git_ref = git_ref.to_owned();
+            origin.event = Some(event.to_owned());
+            origin.git_ref = Some(git_ref.to_owned());
             let req = RollbackRequest {
                 repo: fixture.req.repo.clone(),
                 commit: COMMIT.to_owned(),
@@ -4304,7 +4363,7 @@ class_name = "Room"
     fn a_status_that_cannot_be_written_does_not_hide_the_refusal() {
         // `refused` writes its status best effort: a failing forge changes nothing about the outcome.
         let mut fixture = guard_fixture();
-        fixture.req.origin.event = "pull_request".to_owned();
+        fixture.req.origin.event = Some("pull_request".to_owned());
         fixture.api.fail_statuses();
         let result = fixture.run(&noop).unwrap();
         assert!(!result.ok);
@@ -4371,5 +4430,288 @@ class_name = "Room"
         );
         assert!(fixture.uploader.calls().is_empty());
         assert!(fixture.provider.calls().is_empty());
+    }
+
+    // ---- the CI gate, the unit's credentials and the journal client ----
+
+    #[test]
+    fn a_required_status_that_is_not_success_refuses_before_the_token() {
+        for (case, ci, expect) in [
+            ("missing", vec![], "no status"),
+            (
+                "other context only",
+                vec![("lint", StatusState::Success)],
+                "no status",
+            ),
+            (
+                "pending",
+                vec![("ci / release (push)", StatusState::Pending)],
+                "is pending",
+            ),
+            (
+                "failure",
+                vec![("ci / release (push)", StatusState::Failure)],
+                "is failure",
+            ),
+            (
+                "error",
+                vec![("ci / release (push)", StatusState::Error)],
+                "is error",
+            ),
+            (
+                // newest first: the newest update of the context decides
+                "newest is failure",
+                vec![
+                    ("ci / release (push)", StatusState::Failure),
+                    ("ci / release (push)", StatusState::Success),
+                ],
+                "is failure",
+            ),
+        ] {
+            let fixture = guard_fixture();
+            fixture.api.set_ci(&ci);
+            let result = fixture.run(&noop).unwrap();
+            assert!(!result.ok, "{case}");
+            assert_eq!(result.journal.outcome, "refused", "{case}");
+            let step = result
+                .journal
+                .steps
+                .iter()
+                .find(|s| s.step == "guard")
+                .unwrap();
+            assert!(step.detail.contains(expect), "{case}: {}", step.detail);
+            fixture.assert_untouched();
+        }
+    }
+
+    #[test]
+    fn the_newest_success_of_a_required_status_passes_even_after_older_failures() {
+        let fixture = guard_fixture();
+        fixture.api.set_ci(&[
+            ("ci / release (push)", StatusState::Success),
+            ("ci / release (push)", StatusState::Failure),
+        ]);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+    }
+
+    #[test]
+    fn a_rollback_does_not_need_the_release_status() {
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit_toml(),
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            |request, _| {
+                if request.url == IDENTITY_URL {
+                    (200, OLD_VERSION.to_owned())
+                } else {
+                    (200, "<title>ok</title>".to_owned())
+                }
+            },
+            false,
+        );
+        fixture.api.set_ci(&[]);
+        let mut origin = fixture.req.origin.clone();
+        origin.event = Some("workflow_dispatch".to_owned());
+        let req = RollbackRequest {
+            repo: fixture.req.repo.clone(),
+            commit: COMMIT.to_owned(),
+            target: "site".to_owned(),
+            run: "run-rollback".to_owned(),
+            to_version: OLD_VERSION.to_owned(),
+            origin,
+            deadline_secs: 120,
+            interrupt: None,
+        };
+        let provider = fixture.provider.clone();
+        let result = rollback(
+            &req,
+            &fixture.deps(),
+            move |_permit| Ok(Box::new(provider.clone()) as Box<dyn Provider>),
+            &noop,
+        )
+        .unwrap();
+        assert_eq!(result.journal.outcome, "rolled_back_by_hand");
+    }
+
+    #[test]
+    fn a_unit_has_no_job_event_and_the_other_gates_still_hold() {
+        let mut fixture = guard_fixture();
+        fixture.req.origin.event = None;
+        fixture.req.origin.git_ref = None;
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+        // Without an event the commit must still be main's head or an ancestor of it.
+        let mut fixture = guard_fixture();
+        fixture.req.origin.event = None;
+        fixture.req.origin.git_ref = None;
+        fixture.facts.set_head("owner/repo", HEAD_OF_MAIN);
+        let result = fixture.run(&noop).unwrap();
+        assert_refused(
+            &fixture,
+            &result,
+            "neither the head of main nor an ancestor",
+        );
+    }
+
+    #[test]
+    fn the_journal_is_written_through_the_journal_client_only() {
+        let fixture = guard_fixture();
+        let journal_api = FakeApi::new(&decl_text());
+        let deps = Dependencies {
+            journal: &journal_api,
+            ..fixture.deps()
+        };
+        let provider = fixture.provider.clone();
+        let result = deliver(
+            &fixture.req,
+            &deps,
+            move |_permit| Ok(Box::new(provider.clone()) as Box<dyn Provider>),
+            &fixture.uploader,
+            &noop,
+        )
+        .unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+        assert_eq!(journal_puts(&journal_api).len(), 1);
+        assert!(journal_puts(&fixture.api).is_empty());
+        // The release is still read with the reading client.
+        assert!(fixture.api.gets().iter().any(|f| f == "release.json"));
+    }
+
+    /// A credentials directory whose Cloudflare token file would be refused if it were opened (group-readable).
+    fn poisoned_tokens(fixture: &Fixture) -> TokenSource {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture.root.path().join("credentials");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CLOUDFLARE_TOKEN_FILE);
+        std::fs::write(&file, "cf-secret-token\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        TokenSource::Directory(dir)
+    }
+
+    fn run_with_poisoned_token(fixture: &Fixture) -> RunResult {
+        let http: Arc<dyn Http> = fixture.http.clone();
+        fixture
+            .run_with(
+                &noop,
+                crate::cloudflare::provider_factory(http, poisoned_tokens(fixture)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn the_token_file_is_opened_when_every_gate_has_passed() {
+        // The proof that the poisoned file would be noticed: the run reaches it and fails on it.
+        let fixture = guard_fixture();
+        let result = run_with_poisoned_token(&fixture);
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "current")
+            .unwrap();
+        assert!(step.detail.contains("group or others"), "{}", step.detail);
+        assert!(!step.detail.contains("cf-secret-token"));
+        // Everything before it ran: the release was fetched and its bindings were checked.
+        assert!(result
+            .journal
+            .steps
+            .iter()
+            .any(|s| s.step == "bindings" && s.ok));
+    }
+
+    #[test]
+    fn the_token_file_is_never_opened_when_a_gate_refuses() {
+        type Setup = fn(&mut Fixture);
+        let gates: Vec<(&str, Setup, &str)> = vec![
+            (
+                "event",
+                |f| f.req.origin.event = Some("pull_request".into()),
+                "refused",
+            ),
+            (
+                "ref",
+                |f| f.req.origin.git_ref = Some("refs/heads/x".into()),
+                "refused",
+            ),
+            (
+                "ancestry",
+                |f| f.facts.set_head("owner/repo", HEAD_OF_MAIN),
+                "refused",
+            ),
+            (
+                "signature",
+                |f| {
+                    f.facts.set_signature(CommitSignature {
+                        verified: false,
+                        reason: String::new(),
+                        fingerprint: None,
+                    })
+                },
+                "refused",
+            ),
+            (
+                "signer",
+                |f| {
+                    f.facts.set_signature(CommitSignature {
+                        verified: true,
+                        reason: String::new(),
+                        fingerprint: Some(OTHER_FINGERPRINT.into()),
+                    })
+                },
+                "refused",
+            ),
+            ("ci", |f| f.api.set_ci(&[]), "refused"),
+            (
+                "permit",
+                |f| *f.permit.permit.lock().unwrap() = None,
+                "refused",
+            ),
+            (
+                "first activation",
+                |f| {
+                    let text = permit_toml().replace(
+                        "first_activation = \"register 2026-12-18: the site goes live on landing\"\n",
+                        "",
+                    );
+                    *f.permit.permit.lock().unwrap() = Some(text.into_bytes());
+                },
+                "not_activated",
+            ),
+            ("declaration", |f| f.api.remove_declaration(), "failed"),
+            (
+                "sums",
+                |f| {
+                    let path = f.root.path().join("other.sums");
+                    std::fs::write(&path, "x\n").unwrap();
+                    f.req.expect_sums = path;
+                },
+                "failed",
+            ),
+            (
+                "bindings",
+                |f| {
+                    let mut wrangler = default_wrangler("site");
+                    wrangler["kv_namespaces"] =
+                        json!([{"binding": "KV", "id": "not-in-the-permit"}]);
+                    seed_release_with(&f.api, "site", wrangler, json!(false));
+                },
+                "failed",
+            ),
+        ];
+        for (gate, setup, outcome) in gates {
+            let mut fixture = guard_fixture();
+            setup(&mut fixture);
+            let result = run_with_poisoned_token(&fixture);
+            assert_eq!(result.journal.outcome, outcome, "{gate}");
+            let text = serde_json::to_string(&result.journal).unwrap();
+            assert!(
+                !text.contains("group or others"),
+                "{gate}: the token file was opened: {text}"
+            );
+            assert!(fixture.provider.calls().is_empty(), "{gate}");
+            assert!(fixture.uploader.calls().is_empty(), "{gate}");
+        }
     }
 }

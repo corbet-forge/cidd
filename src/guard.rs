@@ -214,10 +214,11 @@ pub fn ssh_signature_fingerprint(armored: &str) -> Option<String> {
 pub struct GuardRequest<'a> {
     pub repo: &'a RepoId,
     pub commit: &'a str,
-    /// The event that started the job (`GITHUB_EVENT_NAME`).
-    pub event: &'a str,
-    /// The ref the job runs for (`GITHUB_REF`).
-    pub git_ref: &'a str,
+    /// The event that started the job (`GITHUB_EVENT_NAME`); `None` in a delivery unit, which no job event
+    /// starts. A given event is always checked.
+    pub event: Option<&'a str>,
+    /// The ref the job runs for (`GITHUB_REF`); `None` in a delivery unit. A given ref is always checked.
+    pub git_ref: Option<&'a str>,
     /// The only event this run accepts: `push` for a delivery, `workflow_dispatch` for a rollback.
     pub expected_event: &'a str,
 }
@@ -238,17 +239,20 @@ pub fn check_origin(
     api: &dyn Api,
     facts: &dyn ForgeFacts,
 ) -> Result<std::result::Result<(), Refusal>> {
-    if request.event != request.expected_event {
-        return Ok(Err(Refusal(format!(
-            "the event is {:?}, not {:?}",
-            request.event, request.expected_event
-        ))));
+    if let Some(event) = request.event {
+        if event != request.expected_event {
+            return Ok(Err(Refusal(format!(
+                "the event is {event:?}, not {:?}",
+                request.expected_event
+            ))));
+        }
     }
-    if request.git_ref != MAIN_REF {
-        return Ok(Err(Refusal(format!(
-            "the ref is {:?}, not {MAIN_REF:?}",
-            request.git_ref
-        ))));
+    if let Some(git_ref) = request.git_ref {
+        if git_ref != MAIN_REF {
+            return Ok(Err(Refusal(format!(
+                "the ref is {git_ref:?}, not {MAIN_REF:?}"
+            ))));
+        }
     }
     let Some(main) = facts.branch(request.repo, MAIN_BRANCH)? else {
         return Ok(Err(Refusal("the forge has no main branch".into())));
@@ -316,6 +320,37 @@ pub struct PermitFile {
 pub trait PermitSource {
     /// Read `path` at the head of `main`. The head commit is resolved once and the file read at that commit.
     fn read(&self, path: &str) -> Result<PermitFile>;
+}
+
+/// The CI gate: every status context the permit requires must be `success` on the commit (the newest status of
+/// each context decides). A missing, pending, failed or errored context refuses the delivery.
+pub fn check_statuses(
+    api: &dyn Api,
+    repo: &RepoId,
+    commit: &str,
+    required: &[String],
+) -> Result<std::result::Result<(), Refusal>> {
+    let statuses = api.statuses(repo, commit)?;
+    for context in required {
+        // Newest first: the first one of the context is its current state.
+        match statuses.iter().find(|status| &status.context == context) {
+            Some(status) if status.state == cidf::model::StatusState::Success => {}
+            Some(status) => {
+                return Ok(Err(Refusal(format!(
+                    "the status {context:?} of commit {} is {}, not success",
+                    short(commit),
+                    status.state.as_str()
+                ))))
+            }
+            None => {
+                return Ok(Err(Refusal(format!(
+                    "commit {} has no status {context:?}",
+                    short(commit)
+                ))))
+            }
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// Section (b): the permit of `repo`, read from `delivery/<name>.toml` at the head of the declarations repository's
@@ -934,7 +969,7 @@ mod tests {
 
     #[test]
     fn read_permit_parses_the_file_for_the_repository_and_names_a_missing_one() {
-        let text = "schema = 1\nrepository = \"owner/repo\"\nallowed_signers = [\"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]\n";
+        let text = "schema = 1\nrepository = \"owner/repo\"\nallowed_signers = [\"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]\nrequired_statuses = [\"ci\"]\n";
         let head = "d".repeat(40);
         let ok = Fixed(PermitFile {
             head: head.clone(),

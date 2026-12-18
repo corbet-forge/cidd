@@ -27,6 +27,42 @@ pub trait Uploader {
     fn upload(&self, req: &UploadRequest) -> Result<String>;
 }
 
+/// Uploads through Cloudflare's API (`crate::upload`). The token is opened from the credentials at the moment of
+/// the upload, never before.
+pub struct ApiUploader {
+    pub http: std::sync::Arc<dyn cidf::http::Http>,
+    pub tokens: crate::secret::TokenSource,
+}
+
+impl Uploader for ApiUploader {
+    fn upload(&self, req: &UploadRequest) -> Result<String> {
+        let token = self.tokens.open(crate::secret::Credential::Cloudflare)?;
+        let date = req.compatibility_date.as_deref().ok_or_else(|| {
+            crate::Error::Uploader("the release has no compatibility_date".into())
+        })?;
+        let main = req
+            .main
+            .as_deref()
+            .map(|path| path.strip_prefix("worker/").unwrap_or(path));
+        crate::upload::upload_version(
+            self.http.as_ref(),
+            &token,
+            &crate::upload::VersionUpload {
+                account: &req.account,
+                script: &req.worker,
+                dir: &req.dir,
+                main_module: main,
+                compatibility_date: date,
+                compatibility_flags: &req.compatibility_flags,
+                bindings: &req.bindings,
+                assets_config: req.assets_config.clone(),
+                tag: &req.tag,
+                message: &req.message,
+            },
+        )
+    }
+}
+
 /// The version message: the full commit, a space, and the run truncated so the whole message is at most 100
 /// characters.
 pub fn version_message(commit: &str, run: &str) -> String {

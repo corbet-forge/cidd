@@ -25,7 +25,8 @@ fn base_with(subcommand: &str, permit_repo: &str) -> Command {
         .env_remove("CIDD_FORGE_TOKEN")
         .env_remove("GIT_SSH_COMMAND")
         .env_remove("GITHUB_EVENT_NAME")
-        .env_remove("GITHUB_REF");
+        .env_remove("GITHUB_REF")
+        .env_remove("CREDENTIALS_DIRECTORY");
     command
 }
 
@@ -43,7 +44,6 @@ fn stderr(output: &Output) -> String {
 fn the_operator_options_are_gone() {
     for (flag, value) in [
         ("--state-dir", "/state"),
-        ("--credentials-dir", "/creds"),
         ("--forge-token-file", "/token"),
         ("--permit", "/permit.json"),
         ("--mode", "ci"),
@@ -92,11 +92,12 @@ fn the_declarations_repository_is_required() {
 }
 
 #[test]
-fn without_the_runner_event_nothing_runs() {
+fn without_a_job_event_the_run_still_starts_but_needs_its_fetch_key() {
+    // A delivery unit has no GITHUB_EVENT_NAME or GITHUB_REF: they are optional, the fetch key is not.
     let output = deliver().output().unwrap();
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("GITHUB_EVENT_NAME"),
+        stderr(&output).contains("GIT_SSH_COMMAND"),
         "{}",
         stderr(&output)
     );
@@ -178,7 +179,55 @@ fn a_rollback_takes_the_same_contract() {
         .unwrap();
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("GITHUB_EVENT_NAME"),
+        stderr(&output).contains("GIT_SSH_COMMAND"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_credentials_directory_is_read_without_any_fallback_to_the_environment() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // The directory has no forge-token: the environment variable must not stand in for it.
+    let output = deliver()
+        .args(["--credentials-dir", dir.path().to_str().unwrap()])
+        .env("GIT_SSH_COMMAND", "ssh -i /nonexistent")
+        .env("CIDD_FORGE_TOKEN", "forge-secret-value-456")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let text = stderr(&output);
+    assert!(text.contains("forge-token"), "{text}");
+    assert!(!text.contains("forge-secret-value-456"), "{text}");
+
+    // A token file that group or others can read is refused, and its value is never printed.
+    let file = dir.path().join("forge-token");
+    std::fs::write(&file, "file-secret-value-789\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let output = deliver()
+        .args(["--credentials-dir", dir.path().to_str().unwrap()])
+        .env("GIT_SSH_COMMAND", "ssh -i /nonexistent")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let text = stderr(&output);
+    assert!(text.contains("group or others"), "{text}");
+    assert!(!text.contains("file-secret-value-789"), "{text}");
+}
+
+#[test]
+fn the_credentials_directory_of_a_unit_is_taken_from_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = deliver()
+        .env("CREDENTIALS_DIRECTORY", dir.path())
+        .env("GIT_SSH_COMMAND", "ssh -i /nonexistent")
+        .env("CIDD_FORGE_TOKEN", "forge-secret-value-456")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("forge-token"),
         "{}",
         stderr(&output)
     );

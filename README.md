@@ -3,10 +3,15 @@
 `cidd` delivers a published release to its target, proves the target serves it, records the run in a journal and
 commit status, and rolls back when verification fails. Its first driver is `cloudflare-worker`.
 
-Delivery has **one mode: a job of the repository's own pipeline**. The job is rendered by `ccid`, runs on a push to
-`main` after the release job of the same commit is green, and starts `cidd deliver`. There is no delivery host,
-no service unit, no state directory and no second ("operator") mode: the job's `concurrency` and `cidd`'s own
-comparison with the live version replace the file lock and the state files of the old design.
+Delivery has **one mode: a host unit that the repository's pipeline starts**, the same shape as publication. The
+pipeline job builds, tests and creates the release with the job token; its last step starts a systemd unit on the
+delivery host. No provider token is an Actions secret: the unit holds the Cloudflare token (and the package-write
+token) as credential files, and `cidd` reads them only after every gate has passed. There is no state directory and
+no second ("operator") mode: the unit's own start (one per commit and target) and `cidd`'s comparison with the live
+version replace the file lock and the state files of the old design.
+
+(For tests and development, `cidd` also runs in a job with the same checks, reading the tokens from environment
+variables instead of files; that is not a delivery path.)
 
 `cidd` downloads the release, verifies it, uploads it and promotes it. It runs no project code: `deliver`,
 `rollback` and `probe` never execute anything from the repository or the release (`check` does; see below). The
@@ -15,28 +20,34 @@ delivery logic is built over small traits (`cidf::Api`, `guard::ForgeFacts`, `cl
 
 ## The secret-isolation rule
 
-`cidd` works when it is the **only step of the job that sees the Cloudflare token**. It downloads the release,
-verifies it against the release job's sums, uploads the version through Cloudflare's API and promotes it; it
-starts no other program except one `git fetch` of the declarations repository over SSH (see "The permit"; that git has a cleared environment, so it never sees a token). No `node`, no `wrangler`, no shell. So the rendered job maps the token into the
-environment of exactly the `cidd deliver` step, never into job-level `env` and never into a step that builds,
-tests or runs repository or dependency code. Everything that does (cargo, npm, build scripts, packing) runs in the
-release job, which has no such token and hands over its files and their `SHA256SUMS`.
+`cidd` works when it is the **only program that sees the Cloudflare token**. It downloads the release, verifies it
+against the release job's sums, uploads the version through Cloudflare's API and promotes it; it starts no other
+program except one `git fetch` of the declarations repository over SSH (see "The permit"; that git has a cleared
+environment, so it never sees a token). No `node`, no `wrangler`, no shell. Everything that builds, tests or runs
+repository or dependency code (cargo, npm, build scripts, packing) runs in the pipeline job, which has no provider
+token at all: the unit alone holds it.
 
-`cidd` reads the token only after the guard, the permit and the first activation have passed (see "The run"), so a
-refused delivery never opens it.
+## Credentials
 
-## Environment contract
+A delivery unit gets its credentials from systemd (`LoadCredential=`), a directory named by
+`$CREDENTIALS_DIRECTORY` (or `--credentials-dir <dir>`). Each credential is the file of that name, which must not be
+readable or writable by group or others; one trailing newline is removed.
 
-| Variable | Set by | Holds | Read |
-|---|---|---|---|
-| `CIDD_CLOUDFLARE_TOKEN` | the `cidd deliver` / `cidd rollback` step's `env:` and nowhere else, mapped from the Actions secret | the Cloudflare API token (the one deploy token) | only after the guard, the permit and the first activation passed; by the version upload and every Cloudflare request |
-| `CIDD_FORGE_TOKEN` | the same step, from the job token (`${{ github.token }}`) | the forge token for commit statuses, the journal, the release files, the ancestry compare, branch and signature facts | at start |
-| `GIT_SSH_COMMAND` | `ccid`'s job runtime (`fetch_keys`): the read-only deploy key of the declarations repository with `StrictHostKeyChecking=yes` and a pinned `known_hosts`; `ccid` removes the `CCID_FETCH_KEY_*` variable from the step's environment | the SSH command `git` uses to read the permit; unset is refused (there is no fallback to an ambient ssh) | at start |
-| `GITHUB_EVENT_NAME` | the runner | the event that started the job | at start |
-| `GITHUB_REF` | the runner | the ref the job runs for | at start |
+| File | Holds | Opened |
+|---|---|---|
+| `cloudflare-token` | the Cloudflare API token | **only after every gate has passed** (the permit, the commit's place on main and its signature, the required statuses, the first activation, the declaration, the sums and release metadata, the bindings): by the provider and the version upload |
+| `forge-token` | a forge token that reads the repository and the release, sets commit statuses, and reads branch and signature facts | at start |
+| `package-token` (optional) | a forge token that may write generic packages: the journal. The job token cannot. When the file is absent the forge token is used | at start |
 
-An unset or empty variable is refused with an error that names the variable, never its value. Values are never
-put in argv, a log line, a journal, an error string or a URL.
+With a credentials directory a missing or too-open file is an error: **there is no fallback to the environment**. Only
+without a directory (tests and development) are the variables `CIDD_CLOUDFLARE_TOKEN`, `CIDD_FORGE_TOKEN` and
+`CIDD_PACKAGE_TOKEN` read. An error names the file or variable, never its value; values are never put in argv, a
+log line, a journal, an error string or a URL.
+
+| Other input | Notes |
+|---|---|
+| `GIT_SSH_COMMAND` | required: the SSH command `git` uses to read the permit, with the read-only deploy key of the declarations repository, `StrictHostKeyChecking=yes` and a pinned `known_hosts` (in a unit `Environment=GIT_SSH_COMMAND=ssh -i %d/<key> ...`, `%d` being the credentials directory). There is no fallback to an ambient ssh |
+| `GITHUB_EVENT_NAME`, `GITHUB_REF` | optional: set by a job runner, absent in a unit. When present they are checked (`push` and `refs/heads/main`; `workflow_dispatch` for a rollback). In a unit the commit's place on main, its signature and the required statuses carry the guard |
 
 ## The permit
 
@@ -45,7 +56,7 @@ the product family's private declarations repository, `delivery/<repository name
 `delivery/site.toml`), and `cidd` reads it with git over SSH: a shallow fetch of that repository's `main` into a
 scratch repository, the head commit id resolved once, and the file read from that commit (nothing is checked out,
 so no hook, filter or submodule runs; only a regular file counts, not a symlink). It uses the read-only fetch key
-the job already has (`GIT_SSH_COMMAND`); no new key, no API token. `git` runs with a cleared environment, no system
+(`GIT_SSH_COMMAND`, see "Credentials"); no new key, no API token. `git` runs with a cleared environment, no system
 or user configuration, no prompt, only the SSH transport and a 60 s limit per call. The declarations repository is
 given with `--permit-repo ssh://git@host:port/owner/name.git` (only `ssh://` URLs are accepted). Protection of its
 `main` is declared by forge-state, not checked here. A branch of the delivered repository cannot edit the permit:
@@ -56,6 +67,7 @@ Unknown keys are refused at every level (`deny_unknown_fields`).
 schema = 1
 repository = "owner/name"                       # must equal --repo
 allowed_signers = ["SHA256:<43 base64 characters>"]  # SSH key fingerprints (ssh-keygen -l) that may sign a delivered commit
+required_statuses = ["<context>"]               # commit statuses that must be success: the release job's, as the forge names it
 
 [[target]]
 name = "site"                                   # a target of .ci/delivery.toml
@@ -197,39 +209,26 @@ Exit codes: `0` when the Worker was deleted (even if a fact was negative, such a
 
 All HTTP clients `cidd` builds (deliver, rollback and probe) set `ambient_proxy: false`. The job environment must not set proxy variables or CA-bundle variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`): cidd trusts the platform roots and must not be handed a proxy or CA that can intercept TLS to Cloudflare or the forge. The token never appears in a step detail or the JSON output.
 
-## The job
+## The unit
 
-`ccid` renders the job from `.ci/delivery.toml`. This is the shape `cidd` expects (one job per target):
+The job's last step starts the unit (a template unit, one instance per commit and target; it is not deployed yet,
+and how the job starts it is the pipeline's side). The unit supplies the command line and the environment. A sketch:
 
-```yaml
-deliver-site:
-  runs-on: linux
-  needs: [release]                         # the release job of this run, green
-  if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-  concurrency:
-    group: deliver-site                    # one delivery per target at a time
-    cancel-in-progress: false              # a newer run waits, then ends "superseded"
-  steps:
-    - name: cidd                           # no secret: the pinned release, sha256 checked against the channel
-      run: ...                             # puts cidd at $RUNNER_TEMP/cidd
-    - name: release sums                   # no secret: the release job's SHA256SUMS (a job artifact)
-      uses: <download-artifact> ...        # puts it at $RUNNER_TEMP/SHA256SUMS
-    - name: deliver                        # the ONLY step with a secret
-      env:
-        CIDD_CLOUDFLARE_TOKEN: ${{ secrets.<CLOUDFLARE DEPLOY TOKEN> }}
-        CIDD_FORGE_TOKEN: ${{ github.token }}
-        CCID_FETCH_KEY_<READ_KEY>: ${{ secrets.<READ_KEY> }}   # the fetch_keys secret (read-only deploy key)
-      run: >                               # started through ccid's job-run, which sets GIT_SSH_COMMAND from the
-        "$RUNNER_TEMP/cidd" deliver        # fetch key and removes CCID_FETCH_KEY_* from cidd's environment
-        --forge "$GITHUB_SERVER_URL" --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA"
-        --target site --run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-        --permit-repo ssh://git@<host>:<port>/<owner>/<declarations>.git
-        --expect-sums "$RUNNER_TEMP/SHA256SUMS"
+```ini
+[Service]
+Type=oneshot
+LoadCredential=cloudflare-token:/etc/credstore/cidd/cloudflare-token
+LoadCredential=forge-token:/etc/credstore/cidd/forge-token
+LoadCredential=package-token:/etc/credstore/cidd/package-token
+Environment=GIT_SSH_COMMAND=ssh -i %d/permit-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/cidd/known_hosts
+ExecStart=cidd deliver --forge https://forge.example --repo <owner/name> --commit <sha> --target <name> \
+  --run <id> --permit-repo ssh://git@<host>:<port>/<owner>/<declarations>.git --expect-sums <file>
+TimeoutStopSec=300
 ```
 
-The run id must differ for each attempt: the journal is a generic package file, which is immutable, so a re-run
-with the same run id would fail to store its journal. A rollback is the same job shape on `workflow_dispatch` on
-`main` with `cidd rollback ... --to-version <id>`.
+`--run` must differ for each start: the journal is a generic package file, which is immutable, so a second start
+with the same run id would fail to store its journal. `TimeoutStopSec=300`: one rollback needs at most 300 s (see
+"Job timeout and a killed run"). A rollback is `cidd rollback ... --to-version <id>` started the same way.
 
 ## The run
 
@@ -241,35 +240,43 @@ cidd deliver --forge <url> --repo <owner/name> --commit <40hex> --target <name> 
 `--run` (letters, digits, `.`, `_`, `-`, at most 64) and `--target` are validated before anything else, including
 journal names. `--commit` must be exactly 40 lower-case hex characters. `--expect-sums` is required.
 
-`--expect-sums` is the `SHA256SUMS` file **the release job of the same commit produced** (cidr writes lines for
-`release.json` and `bundle.tar.gz`). `cidd` fetches `release.json`, `SHA256SUMS` and `bundle.tar.gz` of the commit
+`--expect-sums` is the `SHA256SUMS` file **of the release the pipeline job created for the same commit** (cidr
+writes lines for `release.json` and `bundle.tar.gz`); whoever starts the unit supplies it from that release, not from
+the package registry. `cidd` fetches `release.json`, `SHA256SUMS` and `bundle.tar.gz` of the commit
 from the forge's generic package registry (through `cidf`) and requires the registry's `SHA256SUMS` to be
 byte-identical to this file and the other two files to match its lines. The bytes delivered are therefore the
-bytes the release job published. The file must come from the release job (a job artifact), not from the registry
-in the deliver job, or the check proves nothing.
+bytes the release job published. The file must come from the release the job created, not from the package registry copy it is compared with, or
+the check proves nothing.
 
-### Section (a): the guard, before the token is opened
+### Section (a): the gates, before the Cloudflare token is read
 
 `cidd` refuses unless all of these hold; each refusal sets a failure commit status `delivery/<target>` with
-`refused: <reason>` (best effort: the job token may be read-only), writes no journal, exits 1, and never opens the
-Cloudflare token:
+`refused: <reason>` (best effort: the token may be read-only), writes no journal, exits 1, and never reads the
+`cloudflare-token` file:
 
-1. `GITHUB_EVENT_NAME` is `push` (`workflow_dispatch` for `rollback`);
-2. `GITHUB_REF` is `refs/heads/main`;
+1. `GITHUB_EVENT_NAME`, when present, is `push` (`workflow_dispatch` for `rollback`);
+2. `GITHUB_REF`, when present, is `refs/heads/main`;
 3. the commit is the forge's current `main` head (branches endpoint) or an ancestor of it (compare API through
    `cidf`), so a branch cannot pretend to be main; a commit the forge does not know is refused;
 4. the forge reports the commit's signature as verified (`verification.verified`), the signature is an SSH
    signature, and the fingerprint of its key is one of the permit's `allowed_signers`. A GPG signature, including
-   the forge's own web-signing key, is refused.
+   the forge's own web-signing key, is refused;
+5. every context in the permit's `required_statuses` is `success` on the commit (the newest status of each
+   context decides; a missing, pending, failed or errored one refuses). This is the CI gate: the release job must
+   have succeeded. A rollback does not need it.
 
 The permit (section b) is read between 3 and 4, because it holds the allowed keys. A permit that cannot be read
 (no such file, a failing fetch or a missing `main` of the declarations repository, a file for another repository, a
 parse error) is a refusal too: outcome `refused` with a failed `permit` step, a failure status and no journal
 (the signature has not been checked, so the commit is not accepted yet), before the token.
 
-`--commit` is not bound to `GITHUB_SHA` inside `cidd`: the guard accepts any signed commit that is the head of
-`main` or an ancestor of it on a `push` to main. The rendered job passes `$GITHUB_SHA`; the supersede check stops
-an older commit from replacing a newer live version.
+`--commit` is not bound to the job's `GITHUB_SHA` inside `cidd`: the gates accept any signed commit with its required
+statuses green that is the head of `main` or an ancestor of it. The starter passes the commit of the release; the
+supersede check stops an older commit from replacing a newer live version.
+
+After the permit, the first activation and the declaration, the release is fetched and verified (the sums, the
+metadata, the bindings against the permit) **before** the token is read; a bad release ends `failed` with the token
+file untouched.
 
 This stops a delivery from a branch. It does not protect the token from a workflow file edited on a branch, which
 can read the secret itself: that residual risk is accepted.
@@ -282,7 +289,7 @@ descriptions name the target or Worker, never the account id.
 2. **declaration**: reads and validates `.ci/delivery.toml` at the commit, checks the target against the permit
    (driver, program, check hosts). A missing or unparsable declaration or an undeclared target uploads a failed
    journal (`failed` outcome, failure status); the journal's package name is the permit's `program`.
-3. **current**: opens the Cloudflare token and reads the Worker's deployments; the newest deployment must have
+3. **current**: reads the Cloudflare token file and reads the Worker's deployments; the newest deployment must have
    exactly one version at 100% and no split traffic (a `[old 100, new 0]` staging left by an earlier killed run
    reads as `old` and is fine). Percentages are read as `f64`. A split deployment in progress is refused. A Worker
    with no deployment at all is refused with
@@ -293,7 +300,7 @@ descriptions name the target or Worker, never the account id.
    stops with outcome `superseded` and status success `superseded by <live commit first 12>`, and nothing is
    uploaded. A hand-deployed live version (no commit in its message), or a live commit that is not a descendant of
    this run's commit, continues. An unknown live commit (the forge's compare answers 404) also continues with a
-   note and never fails the run. This check, together with the job's `concurrency`, is what keeps two pushes in
+   note and never fails the run. This check, together with the unit's one-start-per-target instance, is what keeps two pushes in
    quick succession from delivering out of order.
 5. **release**: fetches `release.json`, `SHA256SUMS` and `bundle.tar.gz` from the generic package registry, verifies
    them against `--expect-sums` and each other, and verifies the release metadata (`kind`, `program`, `commit`,
@@ -361,13 +368,13 @@ actually serves. If Cloudflare refuses a rollback because a secret changed since
 or a "secrets have changed" message), `cidd` does not pass `force`; it ends `rollback_failed` with a reason saying
 a secret changed and a person must decide.
 
-### Job timeout and a killed job
+### Job timeout and a killed run
 
 One rollback needs at most 300 s (four attempts of at most three 10 s Cloudflare requests, the 1, 4 and 10 s waits,
-one 10 s read, and the journal upload plus commit status at most 2 x 60 s), so give the job a timeout of at
-least 300 s beyond its delivery deadline, and let the runner send SIGTERM and wait before SIGKILL.
+one 10 s read, and the journal upload plus commit status at most 2 x 60 s), so set `TimeoutStopSec=300` in the unit
+and allow the run at least 300 s beyond its delivery deadline; systemd sends SIGTERM and waits before SIGKILL.
 
-There is no state file. A job killed hard (SIGKILL, a lost runner) between stage and promote leaves
+There is no state file. A run killed hard (SIGKILL, a lost host) between stage and promote leaves
 `[old 100, new 0]`, which the next run reads as `old` and continues from; between promote and the end of
 `verify_promoted` it leaves the new version live and unverified until the next delivery or a rollback.
 
@@ -426,7 +433,8 @@ outcome `rolled_back_by_hand` with status success `<worker> <version first 8> li
   above), never in the deliver job.
 - It never lets the delivered repository choose the account, Worker, program, bindings, signers or activation; the
   permit in the declarations repository decides.
-- It never opens the Cloudflare token before the guard, the permit and the first activation have passed.
+- It never reads the Cloudflare token before every gate (guard, permit, required statuses, first activation,
+  declaration, sums, release metadata, bindings) has passed.
 - It never puts a credential in argv, a log line, a journal, an error string or a URL.
 - It never accepts a bundle with absolute paths, `..`, dotfiles (except `.well-known` under `assets/`), symlinks,
   hardlinks or device files, more files or larger files than `release.json` declares, or more than the declared

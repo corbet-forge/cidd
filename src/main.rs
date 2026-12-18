@@ -1,12 +1,11 @@
 use anyhow::{Context, Result};
 use cidd::check;
-use cidd::cloudflare::{Cloudflare, Provider};
+use cidd::cloudflare::provider_factory;
 use cidd::deliver::{self, DeliverRequest, Dependencies, Origin, RollbackRequest, RunResult};
 use cidd::guard::{ForgejoFacts, GitPermitSource};
-use cidd::permit::PermitTarget;
 use cidd::probe;
-use cidd::secret::{Secret, CLOUDFLARE_TOKEN_VAR, FORGE_TOKEN_VAR, SSH_COMMAND_VAR};
-use cidd::uploader::{UploadRequest, Uploader};
+use cidd::secret::{Credential, Secret, TokenSource, SSH_COMMAND_VAR};
+use cidd::uploader::ApiUploader;
 use cidf::http::{Client, Http, Redirects, Settings};
 use cidf::{Api, RepoId, Token};
 use clap::{Args, Parser, Subcommand};
@@ -81,6 +80,11 @@ struct CommonArgs {
     /// Read with git over the job's read-only fetch key (GIT_SSH_COMMAND).
     #[arg(long)]
     permit_repo: String,
+    /// Directory with the credential files `cloudflare-token`, `forge-token` and (optional) `package-token`;
+    /// default `$CREDENTIALS_DIRECTORY`. Without either, the environment variables CIDD_CLOUDFLARE_TOKEN,
+    /// CIDD_FORGE_TOKEN and CIDD_PACKAGE_TOKEN are read (tests and development only).
+    #[arg(long)]
+    credentials_dir: Option<PathBuf>,
     /// Seconds to wait for the new version to answer at the identity path.
     #[arg(long, default_value_t = 120)]
     deadline_secs: u64,
@@ -186,33 +190,35 @@ fn run_check(args: CheckArgs) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-/// The job's environment: what the runner says about the run and the tokens the job maps in.
+/// The run's environment: what a job runner says about the run (absent in a delivery unit) and the SSH command
+/// that reads the permit.
 struct JobEnvironment {
-    event: String,
-    git_ref: String,
-    /// `GIT_SSH_COMMAND`: the job's read-only fetch key with pinned host keys.
+    event: Option<String>,
+    git_ref: Option<String>,
+    /// `GIT_SSH_COMMAND`: the read-only fetch key with pinned host keys.
     ssh_command: String,
 }
 
 impl JobEnvironment {
     fn read() -> Result<Self> {
-        let var = |name: &str| {
-            std::env::var(name)
-                .with_context(|| format!("the environment variable {name} is not set"))
-        };
+        let optional = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         Ok(Self {
-            event: var("GITHUB_EVENT_NAME")?,
-            git_ref: var("GITHUB_REF")?,
-            ssh_command: var(SSH_COMMAND_VAR)?,
+            event: optional("GITHUB_EVENT_NAME"),
+            git_ref: optional("GITHUB_REF"),
+            ssh_command: std::env::var(SSH_COMMAND_VAR).with_context(|| {
+                format!("the environment variable {SSH_COMMAND_VAR} is not set")
+            })?,
         })
     }
 }
 
 struct ForgeSetup {
     api: Box<dyn Api>,
+    journal: Box<dyn Api>,
     facts: ForgejoFacts,
     permit: GitPermitSource,
     repo: RepoId,
+    tokens: TokenSource,
 }
 
 fn validate_inputs(common: &CommonArgs) -> Result<()> {
@@ -233,14 +239,19 @@ fn http_client(timeout: Duration) -> Arc<dyn Http> {
     }))
 }
 
-/// Connect to the forge with the job's token and prepare the permit source (git over SSH). The Cloudflare token
-/// is not read here.
+/// Connect to the forge with the forge token (the package-write token for the journal) and prepare the permit
+/// source (git over SSH). The Cloudflare token is not read here.
 fn connect(common: &CommonArgs, environment: &JobEnvironment) -> Result<ForgeSetup> {
     let repo = RepoId::parse(&common.repo)
         .with_context(|| format!("cannot read repository {:?}", common.repo))?;
     let permit = GitPermitSource::new(&common.permit_repo, &environment.ssh_command)?;
-    let forge_token =
-        Secret::from_env(FORGE_TOKEN_VAR).with_context(|| "cannot read the forge token")?;
+    let tokens = TokenSource::resolve(common.credentials_dir.clone());
+    let forge_token = tokens
+        .open(Credential::Forge)
+        .with_context(|| "cannot read the forge token")?;
+    let package_token = tokens
+        .open_package()
+        .with_context(|| "cannot read the package token")?;
     let http = http_client(Duration::from_secs(60));
     let forge = match cidf::known(&common.forge, None)? {
         Some(forge) => forge,
@@ -251,60 +262,20 @@ fn connect(common: &CommonArgs, environment: &JobEnvironment) -> Result<ForgeSet
         http.clone(),
         Some(Token::new(forge_token.expose())),
     );
+    let journal = cidf::connect(
+        forge.clone(),
+        http.clone(),
+        Some(Token::new(package_token.expose())),
+    );
     let facts = ForgejoFacts::new(&forge, http, forge_token.expose())?;
     Ok(ForgeSetup {
         api,
+        journal,
         facts,
         permit,
         repo,
+        tokens,
     })
-}
-
-/// Opens the Cloudflare token from its one environment variable. Called only after the guard, the permit and
-/// the first activation have passed.
-fn provider_factory(
-    http: Arc<dyn Http>,
-) -> impl FnOnce(&PermitTarget) -> cidd::Result<Box<dyn Provider>> {
-    move |_permit: &PermitTarget| {
-        let credential = Secret::from_env(CLOUDFLARE_TOKEN_VAR)?;
-        Ok(Box::new(Cloudflare::new(http.clone(), credential)))
-    }
-}
-
-/// Uploads through Cloudflare's API (`cidd::upload`), with the token read from its environment variable at the
-/// moment of the upload.
-struct ApiUploader {
-    http: Arc<dyn Http>,
-}
-
-impl Uploader for ApiUploader {
-    fn upload(&self, req: &UploadRequest) -> cidd::Result<String> {
-        let token = Secret::from_env(CLOUDFLARE_TOKEN_VAR)?;
-        let date = req
-            .compatibility_date
-            .as_deref()
-            .ok_or_else(|| cidd::Error::Uploader("the release has no compatibility_date".into()))?;
-        let main = req
-            .main
-            .as_deref()
-            .map(|path| path.strip_prefix("worker/").unwrap_or(path));
-        cidd::upload::upload_version(
-            self.http.as_ref(),
-            &token,
-            &cidd::upload::VersionUpload {
-                account: &req.account,
-                script: &req.worker,
-                dir: &req.dir,
-                main_module: main,
-                compatibility_date: date,
-                compatibility_flags: &req.compatibility_flags,
-                bindings: &req.bindings,
-                assets_config: req.assets_config.clone(),
-                tag: &req.tag,
-                message: &req.message,
-            },
-        )
-    }
 }
 
 fn install_signals() -> Result<Arc<AtomicBool>> {
@@ -340,12 +311,14 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
         api: setup.api.as_ref(),
         facts: &setup.facts,
         permit: &setup.permit,
+        journal: setup.journal.as_ref(),
         http: checks_http.as_ref(),
     };
     let uploader = ApiUploader {
         http: http_client(Duration::from_secs(60)),
+        tokens: setup.tokens.clone(),
     };
-    let make_provider = provider_factory(cloudflare_http);
+    let make_provider = provider_factory(cloudflare_http, setup.tokens.clone());
     let result = deliver::deliver(
         &request,
         &deps,
@@ -381,9 +354,10 @@ fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
         api: setup.api.as_ref(),
         facts: &setup.facts,
         permit: &setup.permit,
+        journal: setup.journal.as_ref(),
         http: checks_http.as_ref(),
     };
-    let make_provider = provider_factory(cloudflare_http);
+    let make_provider = provider_factory(cloudflare_http, setup.tokens.clone());
     let result = deliver::rollback(&request, &deps, make_provider, &|delay: Duration| {
         std::thread::sleep(delay)
     })?;
