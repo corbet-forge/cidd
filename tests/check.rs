@@ -46,7 +46,7 @@ JSON
     fake_node
 }
 
-/// A target as the product declares it. Where it goes (account, Worker, credential) is the operator's permit, not here.
+/// A target as the product declares it. Where it goes (account, Worker) is the permit in the declarations repository, not here.
 fn target_block(name: &str, program: &str, identity: Option<&str>) -> String {
     let identity = identity
         .map(|path| format!("identity = \"{path}\"\n"))

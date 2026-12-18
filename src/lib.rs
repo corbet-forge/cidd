@@ -9,6 +9,7 @@ pub mod checks;
 pub mod cloudflare;
 pub mod decl;
 pub mod deliver;
+pub mod guard;
 pub mod journal;
 pub mod permit;
 pub mod probe;
@@ -36,8 +37,6 @@ pub enum Error {
     Permit(String),
     #[error("secret: {0}")]
     Secret(String),
-    #[error("lock: {0}")]
-    Lock(String),
     #[error("release: {0}")]
     Release(String),
     #[error("store: {0}")]

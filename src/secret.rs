@@ -6,6 +6,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// The one environment variable that holds the Cloudflare API token of a delivery or rollback job.
+pub const CLOUDFLARE_TOKEN_VAR: &str = "CIDD_CLOUDFLARE_TOKEN";
+/// The job's forge token (statuses, release files, the journal, ancestry, branch facts).
+pub const FORGE_TOKEN_VAR: &str = "CIDD_FORGE_TOKEN";
+/// The SSH command (read-only fetch key, pinned host keys) that `ccid`'s job runtime sets for the job.
+pub const SSH_COMMAND_VAR: &str = "GIT_SSH_COMMAND";
+
 /// A credential value. It is never printed through `Debug`, `Display` or serialization.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
@@ -51,6 +58,30 @@ impl Secret {
             return Err(Error::Secret(format!(
                 "credential {} is empty",
                 path.display()
+            )));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Read a credential from the environment variable `name`. An unset, empty or non-UTF-8 variable is refused;
+    /// the error names the variable, never its value.
+    pub fn from_env(name: &str) -> Result<Self> {
+        Self::from_env_value(name, std::env::var_os(name))
+    }
+
+    fn from_env_value(name: &str, value: Option<std::ffi::OsString>) -> Result<Self> {
+        let Some(value) = value else {
+            return Err(Error::Secret(format!(
+                "the environment variable {name} is not set"
+            )));
+        };
+        let text = value
+            .into_string()
+            .map_err(|_| Error::Secret(format!("the environment variable {name} is not UTF-8")))?;
+        let trimmed = text.trim_end_matches(['\n', '\r']);
+        if trimmed.is_empty() {
+            return Err(Error::Secret(format!(
+                "the environment variable {name} is empty"
             )));
         }
         Ok(Self(trimmed.to_owned()))
@@ -112,5 +143,22 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let s = Secret::from_file(&path).unwrap();
         assert_eq!(s.expose(), "token-value");
+    }
+
+    #[test]
+    fn environment_value_is_read_and_refused_without_naming_a_value() {
+        let ok = Secret::from_env_value("CIDD_X", Some("token-value\n".into())).unwrap();
+        assert_eq!(ok.expose(), "token-value");
+        let unset = Secret::from_env_value("CIDD_X", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unset.contains("CIDD_X") && unset.contains("not set"),
+            "{unset}"
+        );
+        let empty = Secret::from_env_value("CIDD_X", Some("\n".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(empty.contains("empty"), "{empty}");
     }
 }

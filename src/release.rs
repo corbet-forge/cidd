@@ -53,7 +53,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Fetch `release.json`, `SHA256SUMS` and `bundle.tar.gz`, verify them and unpack the bundle into a fresh temp dir.
-/// Each fetched file's sha256 must match the line for it in `expect_sums`, the build journal.
+/// `expect_sums` is the `SHA256SUMS` the release job of the same commit produced; see [`verify_expected_sums`].
 pub fn fetch_and_unpack(
     api: &dyn Api,
     owner: &str,
@@ -81,40 +81,54 @@ pub fn fetch_and_unpack(
     )
 }
 
+/// The registry's copies must be the bytes the release job of the same commit produced: `expected` is that job's
+/// own `SHA256SUMS`. The registry's `SHA256SUMS` must be byte-identical to it, and `release.json` and
+/// `bundle.tar.gz` must match its lines.
 fn verify_expected_sums(
     path: &Path,
     release_bytes: &[u8],
     sums_bytes: &[u8],
     bundle_bytes: &[u8],
 ) -> Result<()> {
-    let text = fs::read_to_string(path).map_err(|e| {
+    let expected_bytes = fs::read(path).map_err(|e| {
         Error::Release(format!(
-            "release bytes differ from the build journal: cannot read {}: {e}",
+            "release bytes differ from the release job's SHA256SUMS: cannot read {}: {e}",
+            path.display()
+        ))
+    })?;
+    let text = String::from_utf8(expected_bytes.clone()).map_err(|_| {
+        Error::Release(format!(
+            "release bytes differ from the release job's SHA256SUMS: {} is not UTF-8",
             path.display()
         ))
     })?;
     let expected = parse_sums(&text).map_err(|e| {
         Error::Release(format!(
-            "release bytes differ from the build journal: {}: {e}",
+            "release bytes differ from the release job's SHA256SUMS: {}: {e}",
             path.display()
         ))
     })?;
+    if sums_bytes != expected_bytes.as_slice() {
+        return Err(Error::Release(
+            "release bytes differ from the release job's SHA256SUMS: the SHA256SUMS in the registry is not the one the release job produced"
+                .into(),
+        ));
+    }
     let actual = [
         ("release.json", sha256_hex(release_bytes)),
         ("bundle.tar.gz", sha256_hex(bundle_bytes)),
-        ("SHA256SUMS", sha256_hex(sums_bytes)),
     ];
     for (name, hash) in actual {
         match expected.get(name) {
             Some(want) if want == &hash => {}
             Some(want) => {
                 return Err(Error::Release(format!(
-                    "release bytes differ from the build journal: {name} is {hash}, build journal says {want}"
+                    "release bytes differ from the release job's SHA256SUMS: {name} is {hash}, the release job says {want}"
                 )))
             }
             None => {
                 return Err(Error::Release(format!(
-                    "release bytes differ from the build journal: {} has no {name} line",
+                    "release bytes differ from the release job's SHA256SUMS: {} has no {name} line",
                     path.display()
                 )))
             }
@@ -966,16 +980,7 @@ mod tests {
 
         let expected_dir = tempfile::tempdir().unwrap();
         let expected = expected_dir.path().join("SHA256SUMS");
-        fs::write(
-            &expected,
-            format!(
-                "{}  release.json\n{}  bundle.tar.gz\n{}  SHA256SUMS\n",
-                sha256_hex(&release),
-                sha256_hex(&bundle),
-                sha256_hex(&sums)
-            ),
-        )
-        .unwrap();
+        fs::write(&expected, &sums).unwrap();
         let api = FakeApi {
             files: [
                 ("release.json".to_owned(), release),
@@ -995,16 +1000,14 @@ mod tests {
         let (release, sums, bundle) = package(&good_entries(), "site");
         let dir = tempfile::tempdir().unwrap();
         let expected = dir.path().join("SHA256SUMS");
-        fs::write(
-            &expected,
-            format!(
-                "{}  release.json\n{}  bundle.tar.gz\n{}  SHA256SUMS\n",
-                "0".repeat(64),
-                sha256_hex(&bundle),
-                sha256_hex(&sums)
-            ),
-        )
-        .unwrap();
+        // The release job's sums disagree with the registry's copy.
+        let other = format!(
+            "{}  release.json\n{}  bundle.tar.gz\n",
+            "0".repeat(64),
+            sha256_hex(&bundle)
+        );
+        assert_ne!(other.as_bytes(), sums.as_slice());
+        fs::write(&expected, other).unwrap();
         let api = FakeApi {
             files: [
                 ("release.json".to_owned(), release),
@@ -1018,7 +1021,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("build journal"), "{err}");
+        assert!(err.contains("release job"), "{err}");
     }
 
     #[test]

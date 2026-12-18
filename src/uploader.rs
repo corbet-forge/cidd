@@ -11,8 +11,6 @@ use std::path::PathBuf;
 pub struct UploadRequest {
     pub account: String,
     pub worker: String,
-    /// The permit's credential name: a file in the operator's credentials directory.
-    pub credential: String,
     pub dir: PathBuf,
     pub main: Option<String>,
     pub compatibility_date: Option<String>,

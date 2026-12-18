@@ -1,0 +1,24 @@
+# Changelog
+
+## Unreleased
+
+### Changed: delivery has one mode, a job of the repository's pipeline (2026-12-18)
+
+`cidd` is the same program; only its host changes. Delivery runs as a job rendered by `ccid` on a push to `main`
+after the release job of the same commit is green.
+
+- Removed: `--state-dir` with its state files, the unfinished-run restore, the `state_conflict` outcome and the
+  file lock; `--credentials-dir`, `--forge-token-file` and `--permit <file>`; the `--mode operator|ci` option
+  (there is one mode); the `TimeoutStopSec` and unit documentation. Concurrency is the job's `concurrency:` plus
+  the existing comparison with the live version (supersede check), which stays.
+- Added: the environment contract (`CIDD_CLOUDFLARE_TOKEN`, `CIDD_FORGE_TOKEN`, `GIT_SSH_COMMAND` from the job's
+  fetch key, `GITHUB_EVENT_NAME`, `GITHUB_REF`) and `--permit-repo <ssh url>`.
+- Added: the guard before the Cloudflare token is opened (push on `refs/heads/main`, the commit is the head of
+  `main` or an ancestor of it, the forge reports the signature verified by an SSH key in the permit's
+  `allowed_signers`); outcome `refused`.
+- Changed: the permit is TOML, read from `delivery/<repository>.toml` at `main` of the private
+  declarations repository with git over SSH and the job's read-only fetch key (no new key); `credential` is gone; `allowed_signers` and `first_activation`
+  are new; outcome `not_activated` for a target without `first_activation`.
+- Changed: `--expect-sums` is the release job's own `SHA256SUMS` of the same commit; the registry's copy must be
+  byte-identical and the other two files must match its lines.
+- Docs: the secret-isolation rule (`cidd` is the only step that sees the token and runs no project code).

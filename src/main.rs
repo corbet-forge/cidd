@@ -1,14 +1,15 @@
 use anyhow::{Context, Result};
 use cidd::check;
 use cidd::cloudflare::{Cloudflare, Provider};
-use cidd::deliver::{self, DeliverRequest, Dependencies, Mode, RollbackRequest, RunResult};
-use cidd::permit::{Permit, PermitTarget};
+use cidd::deliver::{self, DeliverRequest, Dependencies, Origin, RollbackRequest, RunResult};
+use cidd::guard::{ForgejoFacts, GitPermitSource};
+use cidd::permit::PermitTarget;
 use cidd::probe;
-use cidd::secret::Secret;
+use cidd::secret::{Secret, CLOUDFLARE_TOKEN_VAR, FORGE_TOKEN_VAR, SSH_COMMAND_VAR};
 use cidd::uploader::{UploadRequest, Uploader};
 use cidf::http::{Client, Http, Redirects, Settings};
 use cidf::{Api, RepoId, Token};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -76,27 +77,13 @@ struct CommonArgs {
     /// Run identifier.
     #[arg(long)]
     run: String,
-    /// Operator-owned permit JSON file.
+    /// The product family's private declarations repository as an ssh:// URL; it holds delivery/<repository>.toml.
+    /// Read with git over the job's read-only fetch key (GIT_SSH_COMMAND).
     #[arg(long)]
-    permit: PathBuf,
-    /// Directory holding credential files named by the permit.
-    #[arg(long)]
-    credentials_dir: PathBuf,
-    /// Directory holding the lock and unfinished-run state files.
-    #[arg(long)]
-    state_dir: PathBuf,
-    /// File holding the forge token.
-    #[arg(long)]
-    forge_token_file: PathBuf,
+    permit_repo: String,
     /// Seconds to wait for the new version to answer at the identity path.
     #[arg(long, default_value_t = 120)]
     deadline_secs: u64,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ModeArg {
-    Operator,
-    Ci,
 }
 
 #[derive(Args)]
@@ -106,12 +93,9 @@ struct DeliverArgs {
     /// Upload and stop without staging, verifying, promoting or writing a journal.
     #[arg(long)]
     dry_run: bool,
-    /// Build journal SHA256SUMS expected from the release builder (required in every mode).
+    /// The SHA256SUMS of the same commit's release, as the release job published them.
     #[arg(long)]
-    expect_sums: Option<PathBuf>,
-    /// Delivery mode (operator or ci); --expect-sums is required in both.
-    #[arg(long, value_enum, default_value_t = ModeArg::Operator)]
-    mode: ModeArg,
+    expect_sums: PathBuf,
 }
 
 #[derive(Args)]
@@ -202,9 +186,32 @@ fn run_check(args: CheckArgs) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
+/// The job's environment: what the runner says about the run and the tokens the job maps in.
+struct JobEnvironment {
+    event: String,
+    git_ref: String,
+    /// `GIT_SSH_COMMAND`: the job's read-only fetch key with pinned host keys.
+    ssh_command: String,
+}
+
+impl JobEnvironment {
+    fn read() -> Result<Self> {
+        let var = |name: &str| {
+            std::env::var(name)
+                .with_context(|| format!("the environment variable {name} is not set"))
+        };
+        Ok(Self {
+            event: var("GITHUB_EVENT_NAME")?,
+            git_ref: var("GITHUB_REF")?,
+            ssh_command: var(SSH_COMMAND_VAR)?,
+        })
+    }
+}
+
 struct ForgeSetup {
     api: Box<dyn Api>,
-    http: Arc<dyn Http>,
+    facts: ForgejoFacts,
+    permit: GitPermitSource,
     repo: RepoId,
 }
 
@@ -215,47 +222,64 @@ fn validate_inputs(common: &CommonArgs) -> Result<()> {
     Ok(())
 }
 
-fn connect(common: &CommonArgs) -> Result<ForgeSetup> {
-    let repo = RepoId::parse(&common.repo)
-        .with_context(|| format!("cannot read repository {:?}", common.repo))?;
-    let token = Secret::from_file(&common.forge_token_file)
-        .with_context(|| "cannot read the forge token")?;
-    let http: Arc<dyn Http> = Arc::new(Client::with(Settings {
+fn http_client(timeout: Duration) -> Arc<dyn Http> {
+    Arc::new(Client::with(Settings {
         user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
-        timeout: Duration::from_secs(60),
+        timeout,
         redirects: Redirects::None,
         https_only: true,
         ambient_proxy: false,
         ..Settings::default()
-    }));
+    }))
+}
+
+/// Connect to the forge with the job's token and prepare the permit source (git over SSH). The Cloudflare token
+/// is not read here.
+fn connect(common: &CommonArgs, environment: &JobEnvironment) -> Result<ForgeSetup> {
+    let repo = RepoId::parse(&common.repo)
+        .with_context(|| format!("cannot read repository {:?}", common.repo))?;
+    let permit = GitPermitSource::new(&common.permit_repo, &environment.ssh_command)?;
+    let forge_token =
+        Secret::from_env(FORGE_TOKEN_VAR).with_context(|| "cannot read the forge token")?;
+    let http = http_client(Duration::from_secs(60));
     let forge = match cidf::known(&common.forge, None)? {
         Some(forge) => forge,
         None => cidf::detect(http.as_ref(), &common.forge, None)?,
     };
-    let api = cidf::connect(forge, http.clone(), Some(Token::new(token.expose())));
-    Ok(ForgeSetup { api, http, repo })
+    let api = cidf::connect(
+        forge.clone(),
+        http.clone(),
+        Some(Token::new(forge_token.expose())),
+    );
+    let facts = ForgejoFacts::new(&forge, http, forge_token.expose())?;
+    Ok(ForgeSetup {
+        api,
+        facts,
+        permit,
+        repo,
+    })
 }
 
+/// Opens the Cloudflare token from its one environment variable. Called only after the guard, the permit and
+/// the first activation have passed.
 fn provider_factory(
-    credentials_dir: PathBuf,
     http: Arc<dyn Http>,
 ) -> impl FnOnce(&PermitTarget) -> cidd::Result<Box<dyn Provider>> {
-    move |permit: &PermitTarget| {
-        let credential = Secret::from_file(credentials_dir.join(&permit.credential))?;
+    move |_permit: &PermitTarget| {
+        let credential = Secret::from_env(CLOUDFLARE_TOKEN_VAR)?;
         Ok(Box::new(Cloudflare::new(http.clone(), credential)))
     }
 }
 
-/// Uploads through Cloudflare's API (`cidd::upload`), with the permit's credential read from the operator's
-/// credentials directory at the moment of the upload.
+/// Uploads through Cloudflare's API (`cidd::upload`), with the token read from its environment variable at the
+/// moment of the upload.
 struct ApiUploader {
     http: Arc<dyn Http>,
-    credentials_dir: PathBuf,
 }
 
 impl Uploader for ApiUploader {
     fn upload(&self, req: &UploadRequest) -> cidd::Result<String> {
-        let token = Secret::from_file(self.credentials_dir.join(&req.credential))?;
+        let token = Secret::from_env(CLOUDFLARE_TOKEN_VAR)?;
         let date = req
             .compatibility_date
             .as_deref()
@@ -293,54 +317,35 @@ fn install_signals() -> Result<Arc<AtomicBool>> {
 fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
     let common = args.common;
     validate_inputs(&common)?;
-    if args.expect_sums.is_none() {
-        anyhow::bail!("--expect-sums is required in every mode");
-    }
-    let permit = Permit::from_file(&common.permit)?;
-    let setup = connect(&common)?;
-    let checks_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
-        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
-        timeout: cidd::checks::CHECK_REQUEST_TIMEOUT,
-        redirects: Redirects::None,
-        https_only: true,
-        ambient_proxy: false,
-        ..Settings::default()
-    }));
-    let cloudflare_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
-        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
-        timeout: Duration::from_secs(10),
-        redirects: Redirects::None,
-        https_only: true,
-        ambient_proxy: false,
-        ..Settings::default()
-    }));
+    let environment = JobEnvironment::read()?;
+    let setup = connect(&common, &environment)?;
+    let checks_http = http_client(cidd::checks::CHECK_REQUEST_TIMEOUT);
+    let cloudflare_http = http_client(Duration::from_secs(10));
     let interrupted = install_signals()?;
     let request = DeliverRequest {
         repo: setup.repo.clone(),
         commit: common.commit,
         target: common.target,
         run: common.run,
-        permit,
-        credentials_dir: common.credentials_dir.clone(),
-        state_dir: common.state_dir,
+        origin: Origin {
+            event: environment.event,
+            git_ref: environment.git_ref,
+        },
         dry_run: args.dry_run,
         expect_sums: args.expect_sums,
-        mode: match args.mode {
-            ModeArg::Operator => Mode::Operator,
-            ModeArg::Ci => Mode::Ci,
-        },
         deadline_secs: common.deadline_secs,
         interrupt: Some(interrupted),
     };
     let deps = Dependencies {
         api: setup.api.as_ref(),
+        facts: &setup.facts,
+        permit: &setup.permit,
         http: checks_http.as_ref(),
     };
     let uploader = ApiUploader {
-        http: setup.http.clone(),
-        credentials_dir: common.credentials_dir.clone(),
+        http: http_client(Duration::from_secs(60)),
     };
-    let make_provider = provider_factory(common.credentials_dir, cloudflare_http);
+    let make_provider = provider_factory(cloudflare_http);
     let result = deliver::deliver(
         &request,
         &deps,
@@ -354,24 +359,10 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
 fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
     let common = args.common;
     validate_inputs(&common)?;
-    let permit = Permit::from_file(&common.permit)?;
-    let setup = connect(&common)?;
-    let checks_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
-        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
-        timeout: cidd::checks::CHECK_REQUEST_TIMEOUT,
-        redirects: Redirects::None,
-        https_only: true,
-        ambient_proxy: false,
-        ..Settings::default()
-    }));
-    let cloudflare_http: Arc<dyn Http> = Arc::new(Client::with(Settings {
-        user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
-        timeout: Duration::from_secs(10),
-        redirects: Redirects::None,
-        https_only: true,
-        ambient_proxy: false,
-        ..Settings::default()
-    }));
+    let environment = JobEnvironment::read()?;
+    let setup = connect(&common, &environment)?;
+    let checks_http = http_client(cidd::checks::CHECK_REQUEST_TIMEOUT);
+    let cloudflare_http = http_client(Duration::from_secs(10));
     let interrupted = install_signals()?;
     let request = RollbackRequest {
         repo: setup.repo.clone(),
@@ -379,17 +370,20 @@ fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
         target: common.target,
         run: common.run,
         to_version: args.to_version,
-        permit,
-        credentials_dir: common.credentials_dir.clone(),
-        state_dir: common.state_dir,
+        origin: Origin {
+            event: environment.event,
+            git_ref: environment.git_ref,
+        },
         deadline_secs: common.deadline_secs,
         interrupt: Some(interrupted),
     };
     let deps = Dependencies {
         api: setup.api.as_ref(),
+        facts: &setup.facts,
+        permit: &setup.permit,
         http: checks_http.as_ref(),
     };
-    let make_provider = provider_factory(common.credentials_dir, cloudflare_http);
+    let make_provider = provider_factory(cloudflare_http);
     let result = deliver::rollback(&request, &deps, make_provider, &|delay: Duration| {
         std::thread::sleep(delay)
     })?;

@@ -1,5 +1,5 @@
 //! The declaration `.ci/delivery.toml` read from the forge at the commit. It only says what the
-//! product owns; where and how to release is in the operator's permit.
+//! product owns; where and how to release is in the permit.
 
 use crate::{Error, Result};
 use serde::Deserialize;

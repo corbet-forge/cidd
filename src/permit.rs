@@ -1,39 +1,48 @@
-//! The operator's permit: an operator-owned JSON file naming where a repository's target may be released,
-//! with which credential, what a release may bind, and which hosts checks may call.
+//! The permit: where a repository's targets may be delivered, with which bindings, and which hosts checks may
+//! call. It is a TOML file, `delivery/<repository name>.toml`, in the product family's private declarations
+//! repository, read with git over SSH at that repository's `main` head (see `crate::guard`).
 //!
-//! Nothing in a repository can add to or change a permit.
+//! Nothing in the delivered repository can add to or change a permit: it is another repository.
 
 use crate::decl::is_name;
 use crate::upload::Binding;
 use crate::{Error, Result};
+use cidf::RepoId;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs;
-use std::path::Path;
 
+/// One permit file: every target one repository may deliver.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Permit {
     pub schema: u32,
-    #[serde(default)]
+    /// The delivered repository, `owner/name`. A file for another repository is refused.
+    pub repository: String,
+    /// SSH key fingerprints (`SHA256:...`) whose signature on a commit lets it be delivered.
+    pub allowed_signers: Vec<String>,
+    #[serde(default, rename = "target")]
     pub targets: Vec<PermitTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermitTarget {
-    pub repository: String,
-    pub target: String,
+    /// The target's name in the repository's `.ci/delivery.toml`.
+    pub name: String,
     pub program: String,
     pub account: String,
     pub worker: String,
-    pub credential: String,
+    /// The register entry that records the owner's word for the first delivery of this target. Without it
+    /// the target is refused.
+    #[serde(default)]
+    pub first_activation: Option<String>,
+    #[serde(default)]
     pub bindings: Bindings,
     pub hosts: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bindings {
     #[serde(default)]
@@ -112,26 +121,31 @@ impl HasBindings for Bindings {
     }
 }
 
+/// The path of a repository's permit in the declarations repository.
+pub fn permit_path(repo: &RepoId) -> String {
+    format!("delivery/{}.toml", repo.name)
+}
+
 impl Permit {
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let permit: Permit = serde_json::from_slice(bytes)
+    /// Parse the TOML of a permit file. It must be for `repo`: a permit read for another repository is refused.
+    pub fn parse(bytes: &[u8], repo: &RepoId) -> Result<Self> {
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| Error::Permit("permit is not UTF-8".into()))?;
+        let permit: Permit = toml::from_str(text)
             .map_err(|e| Error::Permit(format!("permit does not parse: {e}")))?;
         permit.validate()?;
+        if permit.repository != repo.to_string() {
+            return Err(Error::Permit(format!(
+                "the permit file is for repository {:?}, not {repo}",
+                permit.repository
+            )));
+        }
         Ok(permit)
     }
 
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let bytes = fs::read(path)
-            .map_err(|e| Error::Permit(format!("cannot read permit {}: {e}", path.display())))?;
-        Self::parse(&bytes)
-    }
-
-    /// The permit entry for a repository and target, or `None` when the target is not activated.
-    pub fn find(&self, repository: &str, target: &str) -> Option<&PermitTarget> {
-        self.targets
-            .iter()
-            .find(|entry| entry.repository == repository && entry.target == target)
+    /// The permit entry for a target, or `None` when the target has no entry.
+    pub fn find(&self, target: &str) -> Option<&PermitTarget> {
+        self.targets.iter().find(|entry| entry.name == target)
     }
 
     fn validate(&self) -> Result<()> {
@@ -141,50 +155,65 @@ impl Permit {
                 self.schema
             )));
         }
+        validate_repository(&self.repository)?;
+        if self.allowed_signers.is_empty() {
+            return Err(Error::Permit(
+                "allowed_signers must list at least one SSH key fingerprint".into(),
+            ));
+        }
+        for signer in &self.allowed_signers {
+            if !is_fingerprint(signer) {
+                return Err(Error::Permit(format!(
+                    "allowed_signers entry {signer:?} must be an SSH key fingerprint (SHA256:<43 base64 characters>)"
+                )));
+            }
+        }
         let mut seen = HashSet::new();
         for entry in &self.targets {
-            validate_repository(&entry.repository)?;
-            if !is_name(&entry.target) {
+            if !is_name(&entry.name) {
                 return Err(Error::Permit(format!(
                     "permit target {:?} must match [a-z0-9-]+",
-                    entry.target
+                    entry.name
                 )));
             }
             if !is_name(&entry.program) {
                 return Err(Error::Permit(format!(
                     "permit target {}: program {:?} must match [a-z0-9-]+",
-                    entry.target, entry.program
+                    entry.name, entry.program
                 )));
             }
             if !is_account(&entry.account) {
                 return Err(Error::Permit(format!(
                     "permit target {}: account {:?} must be 32 hex characters",
-                    entry.target, entry.account
+                    entry.name, entry.account
                 )));
             }
             if !is_worker_name(&entry.worker) {
                 return Err(Error::Permit(format!(
                     "permit target {}: worker {:?} must match ^[a-z][a-z0-9-]{{0,62}}$",
-                    entry.target, entry.worker
+                    entry.name, entry.worker
                 )));
             }
-            if !is_name(&entry.credential) {
-                return Err(Error::Permit(format!(
-                    "permit target {}: credential {:?} must match [a-z0-9-]+",
-                    entry.target, entry.credential
-                )));
+            if let Some(line) = &entry.first_activation {
+                if line.trim().is_empty() || line.len() > 300 || line.chars().any(char::is_control)
+                {
+                    return Err(Error::Permit(format!(
+                        "permit target {}: first_activation must be one line (1 to 300 characters) citing the register entry",
+                        entry.name
+                    )));
+                }
             }
             if entry.hosts.is_empty() {
                 return Err(Error::Permit(format!(
                     "permit target {}: at least one host is required",
-                    entry.target
+                    entry.name
                 )));
             }
             for host in &entry.hosts {
                 if !is_host(host) {
                     return Err(Error::Permit(format!(
                         "permit target {}: host {:?} is not a valid host name",
-                        entry.target, host
+                        entry.name, host
                     )));
                 }
             }
@@ -199,7 +228,7 @@ impl Permit {
                 if list.iter().any(|item| item.trim().is_empty()) {
                     return Err(Error::Permit(format!(
                         "permit target {}: bindings.{label} contains an empty id",
-                        entry.target
+                        entry.name
                     )));
                 }
             }
@@ -207,21 +236,23 @@ impl Permit {
                 if object.class_name.trim().is_empty() {
                     return Err(Error::Permit(format!(
                         "permit target {}: durable_objects class_name must not be empty",
-                        entry.target
+                        entry.name
                     )));
                 }
                 if let Some(script) = &object.script_name {
                     if !is_worker_name(script) {
                         return Err(Error::Permit(format!(
                             "permit target {}: durable_objects script_name {:?} must match ^[a-z][a-z0-9-]{{0,62}}$",
-                            entry.target, script
+                            entry.name, script
                         )));
                     }
                 }
             }
-            let key = format!("{}:{}", entry.repository, entry.target);
-            if !seen.insert(key.clone()) {
-                return Err(Error::Permit(format!("permit lists {key} more than once")));
+            if !seen.insert(entry.name.clone()) {
+                return Err(Error::Permit(format!(
+                    "permit lists target {} more than once",
+                    entry.name
+                )));
             }
         }
         Ok(())
@@ -264,6 +295,16 @@ fn validate_repository(value: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// An SSH key fingerprint as `ssh-keygen -l` prints it: `SHA256:` and 43 unpadded base64 characters.
+pub fn is_fingerprint(value: &str) -> bool {
+    value.strip_prefix("SHA256:").is_some_and(|rest| {
+        rest.len() == 43
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    })
 }
 
 fn valid_repo_part(value: &str) -> bool {
@@ -617,67 +658,154 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const PERMIT: &str = r#"{
-      "schema": 1,
-      "targets": [{
-        "repository": "owner/repo",
-        "target": "site",
-        "program": "site",
-        "account": "0123456789abcdef0123456789abcdef",
-        "worker": "site",
-        "credential": "cloudflare-deploy",
-        "bindings": {
-          "plain_text": true, "json": true, "assets": true, "version_metadata": true, "ai": false,
-          "d1": ["db-1"], "kv": ["kv-1"], "r2": ["bucket-1"], "services": ["api"],
-          "queues": ["jobs"], "analytics_engine": ["metrics"],
-          "durable_objects": [{"class_name": "Room", "script_name": null}]
-        },
-        "hosts": ["site.example.com"]
-      }]
-    }"#;
+    const FINGERPRINT: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    const PERMIT: &str = r#"
+schema = 1
+repository = "owner/repo"
+allowed_signers = ["SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+
+[[target]]
+name = "site"
+program = "site"
+account = "0123456789abcdef0123456789abcdef"
+worker = "site"
+first_activation = "register 2026-12-18: the style site goes live on landing"
+hosts = ["site.example.com"]
+
+[target.bindings]
+plain_text = true
+json = true
+assets = true
+version_metadata = true
+ai = false
+d1 = ["db-1"]
+kv = ["kv-1"]
+r2 = ["bucket-1"]
+services = ["api"]
+queues = ["jobs"]
+analytics_engine = ["metrics"]
+
+[[target.bindings.durable_objects]]
+class_name = "Room"
+"#;
+
+    fn repo() -> RepoId {
+        RepoId::new("owner", "repo")
+    }
+
+    fn parse(text: &str) -> Result<Permit> {
+        Permit::parse(text.as_bytes(), &repo())
+    }
+
+    #[test]
+    fn the_permit_lives_at_a_path_named_by_the_repository() {
+        assert_eq!(permit_path(&repo()), "delivery/repo.toml");
+    }
 
     #[test]
     fn parses_a_valid_permit_and_finds_targets() {
-        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
-        let entry = permit.find("owner/repo", "site").unwrap();
+        let permit = parse(PERMIT).unwrap();
+        assert_eq!(permit.allowed_signers, vec![FINGERPRINT]);
+        let entry = permit.find("site").unwrap();
         assert_eq!(entry.worker, "site");
         assert_eq!(entry.bindings.kv, vec!["kv-1"]);
-        assert!(permit.find("owner/repo", "other").is_none());
-        assert!(permit.find("owner/other", "site").is_none());
+        assert!(entry
+            .first_activation
+            .as_deref()
+            .unwrap()
+            .starts_with("register 2026-12-18"));
+        assert!(permit.find("other").is_none());
+    }
+
+    #[test]
+    fn a_permit_for_another_repository_is_refused() {
+        let err = Permit::parse(PERMIT.as_bytes(), &RepoId::new("owner", "other"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("owner/repo") && err.contains("owner/other"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_target_without_first_activation_parses_and_says_so() {
+        let text = PERMIT.replace(
+            "first_activation = \"register 2026-12-18: the style site goes live on landing\"\n",
+            "",
+        );
+        let permit = parse(&text).unwrap();
+        assert!(permit.find("site").unwrap().first_activation.is_none());
+        let blank = PERMIT.replace(
+            "register 2026-12-18: the style site goes live on landing",
+            " ",
+        );
+        assert!(parse(&blank).is_err());
     }
 
     #[test]
     fn refuses_unknown_permit_keys() {
         for extra in [
-            r#","checks":[]"#,
-            r#","migrations":[]"#,
-            r#","approved":true"#,
+            "checks = []\n",
+            "migrations = []\n",
+            "approved = true\n",
+            "credential = \"cloudflare-deploy\"\n",
         ] {
-            let text = PERMIT.replacen('}', extra, 1);
-            let err = Permit::parse(text.as_bytes()).unwrap_err().to_string();
+            let top = PERMIT.replacen("schema = 1\n", &format!("schema = 1\n{extra}"), 1);
+            let err = parse(&top).unwrap_err().to_string();
+            assert!(err.contains("unknown field"), "{extra}: {err}");
+            let in_target =
+                PERMIT.replacen("name = \"site\"\n", &format!("name = \"site\"\n{extra}"), 1);
+            let err = parse(&in_target).unwrap_err().to_string();
             assert!(err.contains("unknown field"), "{extra}: {err}");
         }
-        let inner = PERMIT.replace(r#""ai": false"#, r#""ai": false, "secrets": []"#);
-        assert!(Permit::parse(inner.as_bytes()).is_err());
+        let inner = PERMIT.replace("ai = false", "ai = false\nsecrets = []");
+        assert!(parse(&inner).is_err());
+    }
+
+    #[test]
+    fn allowed_signers_must_be_fingerprints_and_not_empty() {
+        for bad in [
+            "allowed_signers = []",
+            "allowed_signers = [\"ssh-ed25519 AAAA\"]",
+            "allowed_signers = [\"SHA256:short\"]",
+        ] {
+            let text = PERMIT.replace(
+                "allowed_signers = [\"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]",
+                bad,
+            );
+            assert!(parse(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]
     fn refuses_invalid_worker_and_account() {
-        let bad_worker = PERMIT.replace(r#""worker": "site""#, r#""worker": "2fa-api""#);
-        assert!(Permit::parse(bad_worker.as_bytes()).is_err());
+        let bad_worker = PERMIT.replace("worker = \"site\"", "worker = \"2fa-api\"");
+        assert!(parse(&bad_worker).is_err());
         let long_worker = PERMIT.replace(
-            r#""worker": "site""#,
-            &format!(r#""worker": "{}""#, "a".repeat(64)),
+            "worker = \"site\"",
+            &format!("worker = \"{}\"", "a".repeat(64)),
         );
-        assert!(Permit::parse(long_worker.as_bytes()).is_err());
+        assert!(parse(&long_worker).is_err());
         let bad_account = PERMIT.replace("0123456789abcdef0123456789abcdef", "not-an-account");
-        assert!(Permit::parse(bad_account.as_bytes()).is_err());
+        assert!(parse(&bad_account).is_err());
+    }
+
+    #[test]
+    fn a_target_listed_twice_is_refused() {
+        let twice = format!(
+            "{PERMIT}\n{}",
+            &PERMIT[PERMIT.find("[[target]]").unwrap()..]
+        );
+        let err = parse(&twice).unwrap_err().to_string();
+        assert!(err.contains("more than once"), "{err}");
     }
 
     #[test]
     fn permitted_bindings_accepts_and_filters() {
-        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
-        let entry = permit.find("owner/repo", "site").unwrap();
+        let permit = parse(PERMIT).unwrap();
+        let entry = permit.find("site").unwrap();
         let flat = json!({
             "name": "site",
             "main": "worker/index.js",
@@ -714,8 +842,8 @@ mod tests {
 
     #[test]
     fn a_binding_cannot_carry_a_second_id() {
-        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
-        let entry = permit.find("owner/repo", "site").unwrap();
+        let permit = parse(PERMIT).unwrap();
+        let entry = permit.find("site").unwrap();
         let flat =
             json!({"d1_databases": [{"binding": "DB", "database_id": "db-1", "id": "db-other"}]});
         let err = permitted_bindings(&flat, entry).unwrap_err().to_string();
@@ -726,8 +854,8 @@ mod tests {
 
     #[test]
     fn worker_settings_and_double_names_are_refused() {
-        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
-        let entry = permit.find("owner/repo", "site").unwrap();
+        let permit = parse(PERMIT).unwrap();
+        let entry = permit.find("site").unwrap();
         for flat in [
             json!({"triggers": {"crons": ["* * * * *"]}}),
             json!({"queues": {"consumers": [{"queue": "jobs"}]}}),
@@ -742,8 +870,8 @@ mod tests {
 
     #[test]
     fn permitted_bindings_refuses_a_binding_not_in_the_permit() {
-        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
-        let entry = permit.find("owner/repo", "site").unwrap();
+        let permit = parse(PERMIT).unwrap();
+        let entry = permit.find("site").unwrap();
         let flat = json!({"kv_namespaces": [{"binding": "KV", "id": "kv-other"}]});
         let err = permitted_bindings(&flat, entry).unwrap_err().to_string();
         assert!(
@@ -761,8 +889,8 @@ mod tests {
 
     #[test]
     fn service_binding_environment_is_refused() {
-        let permit = Permit::parse(PERMIT.as_bytes()).unwrap();
-        let entry = permit.find("owner/repo", "site").unwrap();
+        let permit = parse(PERMIT).unwrap();
+        let entry = permit.find("site").unwrap();
         let flat = json!({
             "services": [{"binding": "API", "service": "api", "environment": "staging"}]
         });
