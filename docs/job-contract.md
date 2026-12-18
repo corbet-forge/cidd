@@ -86,10 +86,15 @@ The permit's `sums` setting decides, per target, whether the release's own sums 
 a unit) or an outside copy is mandatory (`"external"`, the default), so a caller cannot choose the weaker level by
 leaving out `--expect-sums`.
 
-A tighter binding is possible but not built (recommended before the first production Worker): the release job writes
-a commit status such as `release-sums` whose description is `sha256:<digest of SHA256SUMS>`; the unit requires that
-every status of that context carries the same digest and that it equals the digest of the release's `SHA256SUMS`, so a
-later replacement conflicts and is refused (tamper-evident, not tamper-proof). The earlier note stands: the release job records the digest of `SHA256SUMS` as the description of
+**The binding the release job must write (`source = "release"`).** After it publishes the release, the job sets a commit
+status on the delivered commit: context **`release-sums`**, state `success`, description
+**`sha256:<lower-case hex SHA-256 of the SHA256SUMS bytes>`** (for example `sha256:9f86d081...`, 64 hex digits). `cidd`
+requires every status of that context on the commit to carry the digest of the `SHA256SUMS` it fetched, and at least
+one to be `success`. Statuses cannot be deleted on the forge, so a later replacement of the release can only add a
+conflicting status and the delivery is refused: **tamper-evident, not tamper-proof**, because the same job token can
+write both. `cidd` also refuses when any of the three assets was created after the newest required status turned
+`success`. The permit's `release_authors` (optional) list the accounts whose releases are accepted. The earlier note
+stands: the release job records the digest of `SHA256SUMS` as the description of
 a commit status on the `main` commit and the unit compares it. A status can be set by anyone with a write token, so
 it is the same trust set.
 

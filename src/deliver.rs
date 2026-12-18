@@ -413,7 +413,7 @@ struct Ids<'a> {
 
 /// The outcome of the guard and the permit: a permitted target and the steps that led to it, or a finished run.
 enum Admission {
-    Go(Box<PermitTarget>, Vec<Step>),
+    Go(Box<PermitTarget>, Vec<Step>, Option<time::OffsetDateTime>),
     Done(Box<RunResult>),
 }
 
@@ -457,13 +457,16 @@ fn admit(
             deps, ids, started, "guard", refusal.0,
         ))));
     }
+    // When the newest required status turned success: nothing the run produced is newer than that.
+    let mut green_at = None;
     if check_ci {
-        if let Err(refusal) =
-            guard::check_statuses(deps.api, ids.repo, ids.commit, &permit.required_statuses)?
-        {
-            return Ok(Admission::Done(Box::new(refused(
-                deps, ids, started, "guard", refusal.0,
-            ))));
+        match guard::check_statuses(deps.api, ids.repo, ids.commit, &permit.required_statuses)? {
+            Ok(time) => green_at = Some(time),
+            Err(refusal) => {
+                return Ok(Admission::Done(Box::new(refused(
+                    deps, ids, started, "guard", refusal.0,
+                ))));
+            }
         }
     }
     let steps =
@@ -514,7 +517,7 @@ fn admit(
         )
         .map(|result| Admission::Done(Box::new(result)));
     }
-    Ok(Admission::Go(Box::new(entry), steps))
+    Ok(Admission::Go(Box::new(entry), steps, green_at))
 }
 
 /// The guard refused, or the permit that supplies the allowed keys could not be read: a failure status on the
@@ -901,10 +904,11 @@ where
         target: &req.target,
         run: &req.run,
     };
-    let (permit, admission_steps) = match admit(deps, &ids, &req.origin, "push", true, &started)? {
-        Admission::Go(permit, steps) => (*permit, steps),
-        Admission::Done(result) => return Ok(*result),
-    };
+    let (permit, admission_steps, green_at) =
+        match admit(deps, &ids, &req.origin, "push", true, &started)? {
+            Admission::Go(permit, steps, green_at) => (*permit, steps, green_at),
+            Admission::Done(result) => return Ok(*result),
+        };
 
     let raw = match read_declaration(deps, &req.repo, &req.commit) {
         Ok(raw) => raw,
@@ -1047,19 +1051,32 @@ where
                     );
                     return r.failure("failed", None, None, "failed");
                 }
-                Ok(Some(info)) if !info.draft => r.ok(
-                    "source",
-                    format!(
-                        "release {} of the delivered repository, created by {}{}",
-                        asset_source.tag,
-                        info.author,
-                        if req.expect_sums.is_some() {
-                            "; its SHA256SUMS is held to --expect-sums"
-                        } else {
-                            "; its own SHA256SUMS is the reference (no --expect-sums)"
+                Ok(Some(info)) if !info.draft => {
+                    // No asset may be newer than the newest required status that turned success.
+                    if let Some(green_at) = green_at {
+                        if let Err(refusal) = guard::check_assets_not_newer(
+                            &info,
+                            &["release.json", "SHA256SUMS", "bundle.tar.gz"],
+                            green_at,
+                        ) {
+                            r.fail("source", refusal.0);
+                            return r.failure("failed", None, None, "failed");
                         }
-                    ),
-                ),
+                    }
+                    r.ok(
+                        "source",
+                        format!(
+                            "release {} of the delivered repository, created by {}{}",
+                            asset_source.tag,
+                            info.author,
+                            if req.expect_sums.is_some() {
+                                "; its SHA256SUMS is held to --expect-sums"
+                            } else {
+                                "; its own SHA256SUMS is the reference (no --expect-sums)"
+                            }
+                        ),
+                    )
+                }
                 Ok(Some(_)) => {
                     r.fail(
                         "source",
@@ -1106,6 +1123,30 @@ where
         ));
     }
     r.ok("release", release_detail);
+
+    // The tamper-evident binding: the release job recorded the digest of the SHA256SUMS it published as the
+    // `release-sums` status of this commit; any conflicting status, or none, refuses (a release in the forge can
+    // be rewritten by the job token, so the digest on the commit is what a later replacement would contradict).
+    if permit.source == permit::ReleaseOrigin::Release {
+        match guard::check_release_sums(deps.api, &req.repo, &req.commit, &release.sums_digest) {
+            Ok(Ok(())) => r.ok(
+                "sums_binding",
+                format!(
+                    "the status {:?} of the commit records sha256:{}",
+                    guard::RELEASE_SUMS_CONTEXT,
+                    &release.sums_digest[..12]
+                ),
+            ),
+            Ok(Err(refusal)) => {
+                r.fail("sums_binding", refusal.0);
+                return r.failure("failed", None, None, "failed");
+            }
+            Err(e) => {
+                r.fail("sums_binding", e.to_string());
+                return r.failure("failed", None, None, "failed");
+            }
+        }
+    }
 
     let bindings = match permit::permitted_bindings(&release.wrangler, &permit) {
         Ok(bindings) => {
@@ -1490,7 +1531,7 @@ where
         target: &req.target,
         run: &req.run,
     };
-    let (permit, admission_steps) = match admit(
+    let (permit, admission_steps, _) = match admit(
         deps,
         &ids,
         &req.origin,
@@ -1498,7 +1539,7 @@ where
         false,
         &started,
     )? {
-        Admission::Go(permit, steps) => (*permit, steps),
+        Admission::Go(permit, steps, green_at) => (*permit, steps, green_at),
         Admission::Done(result) => return Ok(*result),
     };
 
@@ -1848,6 +1889,9 @@ class_name = "Room"
         ci: Mutex<Vec<CommitStatus>>,
         /// The release assets looked up, in order: (tag, name).
         asset_lookups: Mutex<Vec<(String, String)>>,
+        /// The `release-sums` statuses: `None` records the digest of the current SHA256SUMS (the release job did
+        /// its work); `Some(list)` is exactly what the forge reports for that context.
+        release_sums: Mutex<Option<Vec<CommitStatus>>>,
     }
 
     impl FakeApi {
@@ -1865,6 +1909,7 @@ class_name = "Room"
                 events: Mutex::new(Vec::new()),
                 status_fails: Mutex::new(false),
                 asset_lookups: Mutex::new(Vec::new()),
+                release_sums: Mutex::new(None),
                 ci: Mutex::new(vec![CommitStatus {
                     state: StatusState::Success,
                     context: "ci / release (push)".into(),
@@ -1992,7 +2037,19 @@ class_name = "Room"
         }
 
         fn statuses(&self, _repo: &RepoId, _sha: &str) -> cidf::Result<Vec<CommitStatus>> {
-            Ok(self.ci.lock().unwrap().clone())
+            let mut all = self.ci.lock().unwrap().clone();
+            match self.release_sums.lock().unwrap().clone() {
+                Some(list) => all.extend(list),
+                None => {
+                    if let Some(sums) = self.files.lock().unwrap().get("SHA256SUMS") {
+                        all.push(sums_status(
+                            &format!("sha256:{}", release::sha256_hex(sums)),
+                            StatusState::Success,
+                        ));
+                    }
+                }
+            }
+            Ok(all)
         }
 
         fn package_get(&self, file: &cidf::PackageFile) -> cidf::Result<Option<Vec<u8>>> {
@@ -2037,6 +2094,16 @@ class_name = "Room"
                 .unwrap()
                 .iter()
                 .any(|(a, d)| a == ancestor && d == descendant))
+        }
+    }
+
+    fn sums_status(description: &str, state: StatusState) -> CommitStatus {
+        CommitStatus {
+            state,
+            context: "release-sums".into(),
+            description: description.into(),
+            target_url: None,
+            created: "2026-12-17T00:00:00Z".into(),
         }
     }
 
@@ -2152,6 +2219,13 @@ class_name = "Room"
                 guard::ReleaseInfo {
                     author: "job-token-identity".into(),
                     draft: false,
+                    assets: ["release.json", "SHA256SUMS", "bundle.tar.gz"]
+                        .iter()
+                        .map(|name| guard::ReleaseAssetInfo {
+                            name: (*name).into(),
+                            created_at: "2026-12-17T00:00:00Z".into(),
+                        })
+                        .collect(),
                 },
             );
             Self {
@@ -5165,7 +5239,8 @@ class_name = "Room"
     #[test]
     fn a_release_replaced_consistently_is_delivered_without_expect_sums_and_refused_with_it() {
         // The stated limit: whoever can write the release can replace release.json, SHA256SUMS and the bundle
-        // together, and a unit with no other copy of the sums cannot tell. The writers of the repository and its job tokens can do that; the package source is stricter.
+        // together, and a unit with no other copy of the sums cannot tell (here the `release-sums` status is
+        // written for the replaced digest too: the same job token can write both). The writers of the repository and its job tokens can do that; the package source is stricter.
         let fixture = release_source_fixture();
         let original_sums = fixture.root.path().join("original.sums");
         expect_sums_file(&fixture.api, &original_sums);
@@ -5243,6 +5318,7 @@ class_name = "Room"
             guard::ReleaseInfo {
                 author: "someone".into(),
                 draft: true,
+                assets: Vec::new(),
             },
         );
         let result = fixture.run(&noop).unwrap();
@@ -5340,5 +5416,205 @@ class_name = "Room"
         );
         let result = fixture.run(&noop).unwrap();
         assert_eq!(result.journal.outcome, "delivered");
+    }
+
+    // ---- the tamper-evident binding: the `release-sums` status ----
+
+    fn set_release_sums(fixture: &Fixture, statuses: Vec<CommitStatus>) {
+        *fixture.api.release_sums.lock().unwrap() = Some(statuses);
+    }
+
+    fn sums_digest(fixture: &Fixture) -> String {
+        release::sha256_hex(&fixture.api.file_bytes("SHA256SUMS"))
+    }
+
+    #[test]
+    fn a_release_whose_digest_is_recorded_on_the_commit_is_delivered_and_the_journal_says_so() {
+        let fixture = release_source_fixture();
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "sums_binding")
+            .unwrap();
+        assert!(
+            step.ok && step.detail.contains("release-sums"),
+            "{}",
+            step.detail
+        );
+    }
+
+    #[test]
+    fn a_release_without_a_release_sums_status_is_refused_before_the_token() {
+        let fixture = release_source_fixture();
+        set_release_sums(&fixture, vec![]);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "sums_binding")
+            .unwrap();
+        assert!(step.detail.contains("did not record"), "{}", step.detail);
+        assert_eq!(fixture.token_opened(), 0);
+        assert!(fixture.uploader.calls().is_empty());
+    }
+
+    #[test]
+    fn a_digest_that_is_not_the_releases_is_refused() {
+        let fixture = release_source_fixture();
+        set_release_sums(
+            &fixture,
+            vec![sums_status(
+                &format!("sha256:{}", "0".repeat(64)),
+                StatusState::Success,
+            )],
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "sums_binding")
+            .unwrap();
+        assert!(step.detail.contains("not the digest"), "{}", step.detail);
+        assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn one_conflicting_status_among_correct_ones_refuses_the_delivery() {
+        // A later replacement of the release can only ADD a status (statuses cannot be deleted): the conflict
+        // is what makes it visible.
+        let fixture = release_source_fixture();
+        let right = format!("sha256:{}", sums_digest(&fixture));
+        set_release_sums(
+            &fixture,
+            vec![
+                sums_status(&format!("sha256:{}", "f".repeat(64)), StatusState::Success),
+                sums_status(&right, StatusState::Success),
+            ],
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        assert_eq!(fixture.token_opened(), 0);
+        // The same digest written twice is no conflict.
+        let fixture = release_source_fixture();
+        let right = format!("sha256:{}", sums_digest(&fixture));
+        set_release_sums(
+            &fixture,
+            vec![
+                sums_status(&right, StatusState::Success),
+                sums_status(&right, StatusState::Success),
+            ],
+        );
+        assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
+    }
+
+    #[test]
+    fn a_release_sums_status_that_is_not_success_does_not_count() {
+        let fixture = release_source_fixture();
+        let right = format!("sha256:{}", sums_digest(&fixture));
+        set_release_sums(&fixture, vec![sums_status(&right, StatusState::Pending)]);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "sums_binding")
+            .unwrap();
+        assert!(step.detail.contains("is success"), "{}", step.detail);
+    }
+
+    #[test]
+    fn an_asset_newer_than_the_newest_required_success_is_refused() {
+        let fixture = release_source_fixture();
+        let mut info = fixture
+            .facts
+            .releases
+            .lock()
+            .unwrap()
+            .get(&tag())
+            .cloned()
+            .unwrap();
+        // The bundle was uploaded after the CI went green (00:00:00Z).
+        info.assets[2].created_at = "2026-12-17T00:00:01Z".into();
+        fixture.facts.releases.lock().unwrap().insert(tag(), info);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "source")
+            .unwrap();
+        assert!(
+            step.detail.contains("bundle.tar.gz")
+                && step.detail.contains("after the newest required status"),
+            "{}",
+            step.detail
+        );
+        assert!(fixture.download.served().is_empty());
+        assert_eq!(fixture.token_opened(), 0);
+        // An unreadable asset time refuses too, and a missing asset entry.
+        for broken in ["", "soon"] {
+            let fixture = release_source_fixture();
+            let mut info = fixture
+                .facts
+                .releases
+                .lock()
+                .unwrap()
+                .get(&tag())
+                .cloned()
+                .unwrap();
+            info.assets[0].created_at = broken.into();
+            fixture.facts.releases.lock().unwrap().insert(tag(), info);
+            assert_eq!(
+                fixture.run(&noop).unwrap().journal.outcome,
+                "failed",
+                "{broken:?}"
+            );
+        }
+        let fixture = release_source_fixture();
+        let mut info = fixture
+            .facts
+            .releases
+            .lock()
+            .unwrap()
+            .get(&tag())
+            .cloned()
+            .unwrap();
+        info.assets.pop();
+        fixture.facts.releases.lock().unwrap().insert(tag(), info);
+        assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "failed");
+    }
+
+    #[test]
+    fn an_asset_created_with_the_green_status_or_before_it_passes() {
+        let fixture = release_source_fixture();
+        let mut info = fixture
+            .facts
+            .releases
+            .lock()
+            .unwrap()
+            .get(&tag())
+            .cloned()
+            .unwrap();
+        for asset in &mut info.assets {
+            asset.created_at = "2026-12-16T23:59:59+00:00".into();
+        }
+        fixture.facts.releases.lock().unwrap().insert(tag(), info);
+        assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
+    }
+
+    #[test]
+    fn the_package_source_needs_no_release_sums_status() {
+        let fixture = guard_fixture();
+        set_release_sums(&fixture, vec![]);
+        assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
     }
 }

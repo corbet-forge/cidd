@@ -286,9 +286,17 @@ so a job-mode run that forgets the flag cannot silently downgrade; `sums = "rele
 release's own `SHA256SUMS` is the reference (a host unit has no channel for outside sums), and the journal says so.
 When `--expect-sums` is given it is always honoured, whatever the permit says.
 
-A cheaper tighter binding is possible but not built: the release job could record the digest of `SHA256SUMS` as the
-description of a commit status on the `main` commit, which the unit compares. A status can be set by anyone with a
-write token, so it is the same trust set as above.
+**The tamper-evident binding (`source = "release"` always).** The release job records the digest of the `SHA256SUMS`
+it published as a commit status on the delivered commit: context `release-sums` (fixed), state `success`,
+description `sha256:<64 lower-case hex digits of the SHA256SUMS bytes>`. `cidd` requires that **every** status of that
+context on the commit carries the digest of the `SHA256SUMS` it fetched, and that at least one is `success`; none, a
+conflicting one, or none `success` refuses the delivery (journal step `sums_binding`). Statuses cannot be deleted on
+the forge, so a later replacement of the release can only add a conflicting status and the delivery is refused:
+this is **tamper-evident, not tamper-proof**, because the same job token can write both the release and the status.
+Further, no asset of the release (`release.json`, `SHA256SUMS`, `bundle.tar.gz`) may have been created after the
+newest required status (the deciding status of each of the permit's `required_statuses`) turned `success`: a file
+uploaded after the CI went green is not what the run produced. The permit's `release_authors` can name the accounts
+whose releases are accepted at all.
 
 ## The run
 

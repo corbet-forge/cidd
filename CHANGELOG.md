@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added: the `release-sums` status binding (2026-12-18)
+
+- For `source = "release"`, every status of the context `release-sums` on the delivered commit must carry
+  `sha256:<digest of the fetched SHA256SUMS>` and at least one must be `success`; a conflicting or missing one refuses
+  the delivery (tamper-evident, not tamper-proof). No asset may be newer than the newest required success status.
+
 ### Added: `release_authors` (2026-12-18)
 
 - A permit target may list `release_authors`: with `source = "release"`, a release created by another account is

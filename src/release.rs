@@ -46,6 +46,8 @@ pub struct Release {
     pub wrangler: Value,
     /// A note describing the routes `release.json` declares (held by OpenTofu, not deployed here).
     pub routes_declared: Option<String>,
+    /// The SHA-256 (lower-case hex) of the `SHA256SUMS` bytes this release was verified against.
+    pub sums_digest: String,
     pub dir: tempfile::TempDir,
 }
 
@@ -443,6 +445,7 @@ pub fn verify_and_unpack(
         files,
         wrangler,
         routes_declared,
+        sums_digest: sha256_hex(sums_bytes),
         dir,
     })
 }

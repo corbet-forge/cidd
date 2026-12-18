@@ -74,6 +74,15 @@ pub struct ReleaseInfo {
     pub author: String,
     /// A draft is not published.
     pub draft: bool,
+    /// The release's assets with the time each was created (RFC 3339, as the forge writes it).
+    pub assets: Vec<ReleaseAssetInfo>,
+}
+
+/// One asset of a release as the forge lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAssetInfo {
+    pub name: String,
+    pub created_at: String,
 }
 
 /// [`ForgeFacts`] over Forgejo's REST API.
@@ -165,7 +174,29 @@ impl ForgeFacts for ForgejoFacts {
                     .unwrap_or("unknown")
                     .to_owned();
                 let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
-                Ok(Some(ReleaseInfo { author, draft }))
+                let assets = body
+                    .get("assets")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|asset| {
+                                Some(ReleaseAssetInfo {
+                                    name: asset.get("name")?.as_str()?.to_owned(),
+                                    created_at: asset
+                                        .get("created_at")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(Some(ReleaseInfo {
+                    author,
+                    draft,
+                    assets,
+                }))
             }
             404 => Ok(None),
             _ => Err(failure(&answer)),
@@ -363,8 +394,9 @@ pub fn check_statuses(
     repo: &RepoId,
     commit: &str,
     required: &[String],
-) -> Result<std::result::Result<(), Refusal>> {
+) -> Result<std::result::Result<time::OffsetDateTime, Refusal>> {
     let statuses = api.statuses(repo, commit)?;
+    let mut latest: Option<time::OffsetDateTime> = None;
     for context in required {
         // The newest status of the context decides. Do not rely on the forge's order or on the text of the
         // time: parse every `created` (RFC 3339, any offset) and take the latest instant; on equal instants the
@@ -385,9 +417,11 @@ pub fn check_statuses(
                 newest = Some((created, status));
             }
         }
-        match newest.map(|(_, status)| status) {
-            Some(status) if status.state == cidf::model::StatusState::Success => {}
-            Some(status) => {
+        match newest {
+            Some((created, status)) if status.state == cidf::model::StatusState::Success => {
+                latest = Some(latest.map_or(created, |best| best.max(created)));
+            }
+            Some((_, status)) => {
                 return Ok(Err(Refusal(format!(
                     "the status {context:?} of commit {} is {}, not success",
                     short(commit),
@@ -402,7 +436,93 @@ pub fn check_statuses(
             }
         }
     }
+    // `required` is never empty (the permit insists), so there is a latest time; the epoch is a safe floor.
+    Ok(Ok(latest.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)))
+}
+
+/// The fixed commit status context under which the release job records the digest of the release's `SHA256SUMS`.
+pub const RELEASE_SUMS_CONTEXT: &str = "release-sums";
+
+/// The description of a `release-sums` status: `sha256:` and the lower-case hex SHA-256 of the `SHA256SUMS` bytes.
+pub fn release_sums_description(digest: &str) -> String {
+    format!("sha256:{digest}")
+}
+
+/// The tamper-evident binding of a release to the run that was green: the release job wrote a status
+/// `release-sums` on the delivered commit whose description is the digest of the `SHA256SUMS` it published.
+/// Every status of that context on the commit must carry the same digest and it must equal the digest of the
+/// `SHA256SUMS` cidd fetched, and at least one must be `success`. A statuses cannot be deleted on the forge, so a
+/// later replacement of the release can only add a conflicting status: tamper-evident, not tamper-proof (the same
+/// job token can write both).
+pub fn check_release_sums(
+    api: &dyn Api,
+    repo: &RepoId,
+    commit: &str,
+    digest: &str,
+) -> Result<std::result::Result<(), Refusal>> {
+    let wanted = release_sums_description(digest);
+    let statuses = api.statuses(repo, commit)?;
+    let mut any_success = false;
+    let mut seen = 0usize;
+    for status in statuses
+        .iter()
+        .filter(|s| s.context == RELEASE_SUMS_CONTEXT)
+    {
+        seen += 1;
+        if status.description.trim() != wanted {
+            return Ok(Err(Refusal(format!(
+                "a status {RELEASE_SUMS_CONTEXT:?} of commit {} says {:?}, not the digest of the release's SHA256SUMS ({wanted})",
+                short(commit),
+                status.description
+            ))));
+        }
+        if status.state == cidf::model::StatusState::Success {
+            any_success = true;
+        }
+    }
+    if seen == 0 {
+        return Ok(Err(Refusal(format!(
+            "commit {} has no status {RELEASE_SUMS_CONTEXT:?}: the release job did not record its SHA256SUMS",
+            short(commit)
+        ))));
+    }
+    if !any_success {
+        return Ok(Err(Refusal(format!(
+            "no status {RELEASE_SUMS_CONTEXT:?} of commit {} is success",
+            short(commit)
+        ))));
+    }
     Ok(Ok(()))
+}
+
+/// No asset of the release may be newer than the newest required success status: a file uploaded after the CI
+/// went green is not what the run produced.
+pub fn check_assets_not_newer(
+    info: &ReleaseInfo,
+    names: &[&str],
+    green_at: time::OffsetDateTime,
+) -> std::result::Result<(), Refusal> {
+    for name in names {
+        let Some(asset) = info.assets.iter().find(|asset| asset.name == *name) else {
+            return Err(Refusal(format!("the release lists no asset {name}")));
+        };
+        let Ok(created) = time::OffsetDateTime::parse(
+            &asset.created_at,
+            &time::format_description::well_known::Rfc3339,
+        ) else {
+            return Err(Refusal(format!(
+                "the asset {name} has a creation time cidd cannot read ({:?})",
+                asset.created_at
+            )));
+        };
+        if created > green_at {
+            return Err(Refusal(format!(
+                "the asset {name} was created at {}, after the newest required status turned success ({green_at})",
+                asset.created_at
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Section (b): the permit of `repo`, read from `delivery/<name>.toml` at the head of the declarations repository's
@@ -1039,7 +1159,7 @@ mod tests {
     fn a_release_is_read_by_tag_with_its_author_and_draft_flag() {
         let (facts, http) = facts(
             200,
-            r#"{"tag_name":"delivery-site-abc","draft":false,"author":{"login":"actions-bot"}}"#,
+            r#"{"tag_name":"delivery-site-abc","draft":false,"author":{"login":"actions-bot"},"assets":[{"name":"bundle.tar.gz","created_at":"2026-12-17T10:00:00Z"},{"name":"release.json"}]}"#,
         );
         let info = facts
             .release(&repo(), "delivery-site-abc")
@@ -1049,7 +1169,17 @@ mod tests {
             info,
             ReleaseInfo {
                 author: "actions-bot".into(),
-                draft: false
+                draft: false,
+                assets: vec![
+                    ReleaseAssetInfo {
+                        name: "bundle.tar.gz".into(),
+                        created_at: "2026-12-17T10:00:00Z".into()
+                    },
+                    ReleaseAssetInfo {
+                        name: "release.json".into(),
+                        created_at: String::new()
+                    },
+                ],
             }
         );
         assert_eq!(
