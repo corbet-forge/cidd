@@ -1033,6 +1033,20 @@ where
         permit::ReleaseOrigin::Release => {
             // Who created the release is recorded in the journal; a draft is not a release.
             match deps.facts.release(&req.repo, &asset_source.tag) {
+                Ok(Some(info))
+                    if !info.draft
+                        && !permit.release_authors.is_empty()
+                        && !permit.release_authors.contains(&info.author) =>
+                {
+                    r.fail(
+                        "source",
+                        format!(
+                            "the release {} was created by {}, who is not one of the permit's release_authors",
+                            asset_source.tag, info.author
+                        ),
+                    );
+                    return r.failure("failed", None, None, "failed");
+                }
                 Ok(Some(info)) if !info.draft => r.ok(
                     "source",
                     format!(
@@ -5277,5 +5291,54 @@ class_name = "Room"
         let result = fixture.run(&noop).unwrap();
         assert_eq!(result.journal.outcome, "failed");
         assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn a_release_by_an_account_the_permit_does_not_list_is_refused_before_anything_is_downloaded() {
+        let permit = permit_toml().replacen(
+            "worker = \"site\"\n",
+            "worker = \"site\"\nsource = \"release\"\nrelease_authors = [\"someone-else\"]\n",
+            1,
+        );
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "source")
+            .unwrap();
+        assert!(
+            step.detail.contains("job-token-identity") && step.detail.contains("release_authors"),
+            "{}",
+            step.detail
+        );
+        assert!(fixture.download.served().is_empty());
+        assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn a_release_by_a_listed_account_is_delivered() {
+        let permit = permit_toml().replacen(
+            "worker = \"site\"\n",
+            "worker = \"site\"\nsource = \"release\"\nrelease_authors = [\"other\", \"job-token-identity\"]\n",
+            1,
+        );
+        let fixture = Fixture::new(
+            &decl_text(),
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
     }
 }

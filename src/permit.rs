@@ -48,6 +48,10 @@ pub struct PermitTarget {
     /// mandatory) or the release's own `SHA256SUMS` is the reference (`release`).
     #[serde(default)]
     pub sums: SumsOrigin,
+    /// For `source = "release"`: the accounts whose releases may be delivered (the job token's identity and
+    /// the writers you trust). Empty: any creator is accepted and only recorded in the journal.
+    #[serde(default)]
+    pub release_authors: Vec<String>,
     #[serde(default)]
     pub bindings: Bindings,
     pub hosts: Vec<String>,
@@ -285,6 +289,17 @@ impl Permit {
                 {
                     return Err(Error::Permit(format!(
                         "permit target {}: first_activation must be one line (1 to 300 characters) citing the register entry",
+                        entry.name
+                    )));
+                }
+            }
+            for author in &entry.release_authors {
+                if author.trim().is_empty()
+                    || author.len() > 100
+                    || author.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(Error::Permit(format!(
+                        "permit target {}: release_authors entry {author:?} must be an account name",
                         entry.name
                     )));
                 }
@@ -1249,5 +1264,32 @@ class_name = "Room"
             1,
         );
         assert!(parse(&bad).is_err());
+    }
+
+    #[test]
+    fn release_authors_are_optional_account_names() {
+        assert!(parse(PERMIT)
+            .unwrap()
+            .find("site")
+            .unwrap()
+            .release_authors
+            .is_empty());
+        let with = PERMIT.replacen(
+            "worker = \"site\"\n",
+            "worker = \"site\"\nrelease_authors = [\"forgejo-actions\", \"yves\"]\n",
+            1,
+        );
+        assert_eq!(
+            parse(&with).unwrap().find("site").unwrap().release_authors,
+            vec!["forgejo-actions", "yves"]
+        );
+        for bad in ["\"\"", "\"two words\""] {
+            let text = PERMIT.replacen(
+                "worker = \"site\"\n",
+                &format!("worker = \"site\"\nrelease_authors = [{bad}]\n"),
+                1,
+            );
+            assert!(parse(&text).is_err(), "{bad}");
+        }
     }
 }

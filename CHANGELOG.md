@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added: `release_authors` (2026-12-18)
+
+- A permit target may list `release_authors`: with `source = "release"`, a release created by another account is
+  refused before anything is downloaded. Empty (default): any creator, recorded in the journal.
+
 ### Added: the release can come from a forge release's assets (2026-12-18)
 
 - A permit target may say `source = "release"`: `release.json`, `SHA256SUMS` and `bundle.tar.gz` are the assets of the

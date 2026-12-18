@@ -76,6 +76,7 @@ account = "0123456789abcdef0123456789abcdef"
 worker = "site"
 first_activation = "register 2026-12-18 #123: the site goes live on landing"
 sums = "external"                               # optional: "external" (default: --expect-sums is mandatory) or "release" (the release's own SHA256SUMS)
+release_authors = ["forgejo-actions"]          # optional, for source = "release": only releases created by these accounts are delivered
 source = "release"                             # optional: "package" (default, the generic package registry) or "release"
 hosts = ["site.example.com"]                    # hosts the checks may call; hosts[0] serves the identity path
 
@@ -247,6 +248,10 @@ address with the forge token (a download address on another host is refused, and
 another origin). The size must equal what the release lists. Because `SHA256SUMS` is read and compared with the
 release job's own file first, an asset replaced afterwards (by anything that can edit the release) fails its hash
 and the run ends `failed` before the token is read.
+
+With `release_authors` in the permit target, a release created by any other account is refused before anything is
+downloaded (the creator is read from the forge, `GET /repos/{o}/{r}/releases/tags/<tag>`, and always recorded in the
+journal's `source` step). Without it any creator is accepted and only recorded.
 
 **The journal is never a release asset.** A job can write release assets, so a journal there could be forged. The
 journal stays a generic package file, written with the unit's package-write credential (`package-token`), which the
