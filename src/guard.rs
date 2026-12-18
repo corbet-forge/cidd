@@ -330,9 +330,12 @@ pub fn check_statuses(
     commit: &str,
     required: &[String],
 ) -> Result<std::result::Result<(), Refusal>> {
-    let statuses = api.statuses(repo, commit)?;
+    let mut statuses = api.statuses(repo, commit)?;
+    // The newest status of a context decides. Do not rely on the forge's order: sort by the creation time
+    // (RFC 3339 in UTC, so the text sorts as time); the sort is stable, so equal times keep the forge's order,
+    // which is newest first.
+    statuses.sort_by(|a, b| b.created.cmp(&a.created));
     for context in required {
-        // Newest first: the first one of the context is its current state.
         match statuses.iter().find(|status| &status.context == context) {
             Some(status) if status.state == cidf::model::StatusState::Success => {}
             Some(status) => {

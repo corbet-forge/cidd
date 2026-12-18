@@ -4714,4 +4714,31 @@ class_name = "Room"
             assert!(fixture.uploader.calls().is_empty(), "{gate}");
         }
     }
+
+    #[test]
+    fn the_newest_status_decides_whatever_order_the_forge_lists_them_in() {
+        let fixture = guard_fixture();
+        let status = |state, created: &str| CommitStatus {
+            state,
+            context: "ci / release (push)".into(),
+            description: String::new(),
+            target_url: None,
+            created: created.into(),
+        };
+        // Oldest first, with the newest being the failure.
+        *fixture.api.ci.lock().unwrap() = vec![
+            status(StatusState::Success, "2026-12-17T10:00:00Z"),
+            status(StatusState::Failure, "2026-12-17T11:00:00Z"),
+        ];
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "refused");
+        // Oldest first, with the newest being the success.
+        let fixture = guard_fixture();
+        *fixture.api.ci.lock().unwrap() = vec![
+            status(StatusState::Failure, "2026-12-17T10:00:00Z"),
+            status(StatusState::Success, "2026-12-17T11:00:00Z"),
+        ];
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+    }
 }

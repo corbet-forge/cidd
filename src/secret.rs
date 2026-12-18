@@ -175,10 +175,17 @@ impl TokenSource {
         match self {
             TokenSource::Directory(directory) => {
                 let path = directory.join(PACKAGE_TOKEN_FILE);
-                if path.exists() {
-                    Secret::from_file(path)
-                } else {
-                    self.open(Credential::Forge)
+                // Fall back to the forge token only when the file is absent: a file that is there but cannot be
+                // read or is too open is an error, not a reason to use another credential.
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => Secret::from_file(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.open(Credential::Forge)
+                    }
+                    Err(e) => Err(Error::Secret(format!(
+                        "cannot read credential {}: {e}",
+                        path.display()
+                    ))),
                 }
             }
             TokenSource::Environment => match std::env::var_os(PACKAGE_TOKEN_VAR) {
@@ -252,5 +259,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(empty.contains("empty"), "{empty}");
+    }
+
+    #[test]
+    fn a_package_token_that_is_there_but_too_open_is_an_error_not_a_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("forge-token", "forge\n"), ("package-token", "package\n")] {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let source = TokenSource::Directory(dir.path().to_path_buf());
+        assert_eq!(source.open_package().unwrap().expose(), "package");
+        fs::set_permissions(
+            dir.path().join("package-token"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(source.open_package().is_err());
+        fs::remove_file(dir.path().join("package-token")).unwrap();
+        assert_eq!(source.open_package().unwrap().expose(), "forge");
     }
 }
