@@ -790,6 +790,36 @@ fn short(commit: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The status context and description are one contract between the tool that writes them (`cidr::release::binding`) and this
+    /// one that reads them: the two sets of functions must give the same text for the same tag and digest, or no release is
+    /// ever found bound. Both literal forms are pinned too, so a change of either side fails here and not at a delivery.
+    #[test]
+    fn the_release_sums_status_is_the_one_cidr_writes() {
+        use cidr::release::binding;
+        assert_eq!(RELEASE_SUMS_PREFIX, binding::CONTEXT_PREFIX);
+        let digest = "0123456789abcdef".repeat(4);
+        for tag in [
+            "cli-v0.1.1",
+            "v1.2.3-rc.1+build",
+            "delivery-ui-0123456789abcdef0123456789abcdef01234567",
+        ] {
+            assert_eq!(
+                binding::context(tag).unwrap(),
+                release_sums_context(tag),
+                "{tag}"
+            );
+        }
+        assert_eq!(
+            release_sums_context("cli-v0.1.1"),
+            "release-sums/cli-v0.1.1"
+        );
+        assert_eq!(
+            binding::description(&digest),
+            release_sums_description(&digest)
+        );
+        assert_eq!(release_sums_description("ab"), "sha256:ab");
+    }
+
     /// An SSH signature armor around a made-up key blob.
     fn armor(key: &[u8]) -> String {
         let mut blob = b"SSHSIG".to_vec();
