@@ -5793,6 +5793,72 @@ class_name = "Room"
     }
 
     #[test]
+    fn a_release_built_by_cidr_worker_build_is_delivered_from_its_spool() {
+        use std::os::unix::fs::PermissionsExt;
+        // The release of `cidr::fixture` (the real `cidr worker build`, program `ui`, Worker `example-ui`, commit COMMIT)
+        // and a permit that names exactly its bindings: the whole delivery runs on what the builder wrote.
+        assert_eq!(cidr::fixture::COMMIT, COMMIT);
+        let decl = decl_text().replacen(
+            "program = \"site\"",
+            &format!("program = \"{}\"", cidr::fixture::PROGRAM),
+            1,
+        );
+        let permit = format!(
+            r#"
+schema = 1
+repository = "owner/repo"
+allowed_signers = ["{FINGERPRINT}"]
+required_statuses = ["ci / release (push)"]
+
+[[target]]
+name = "site"
+program = "{}"
+account = "{ACCOUNT}"
+worker = "{}"
+source = "spool"
+first_activation = "register 2026-12-18: the site goes live on landing"
+hosts = ["{HOST}"]
+
+[target.bindings]
+plain_text = true
+assets = true
+"#,
+            cidr::fixture::PROGRAM,
+            cidr::fixture::WORKER
+        );
+        let mut fixture = Fixture::new(
+            &decl,
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.req.expect_sums = None;
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = root.path().join("spool");
+        cidr::fixture::build_into(&dir).unwrap();
+        fixture.req.spool = Some(crate::spool::SpoolConfig {
+            dir,
+            owner: std::fs::metadata("/proc/self").unwrap().uid(),
+            ancestors_also_owned_by: vec![std::fs::metadata("/tmp").unwrap().uid()],
+        });
+        // Nothing of the release is served by the forge: only the builder's spool has it.
+        fixture.api.files.lock().unwrap().clear();
+        set_release_sums(&fixture, vec![]);
+        let result = fixture.run(&noop).unwrap();
+        let detail: Vec<String> = result
+            .journal
+            .steps
+            .iter()
+            .map(|s| format!("{} ok={} {}", s.step, s.ok, s.detail))
+            .collect();
+        assert_eq!(result.journal.outcome, "delivered", "{detail:#?}");
+        assert!(fixture.api.gets().is_empty());
+        assert_eq!(fixture.uploader.calls().len(), 1);
+    }
+
+    #[test]
     fn a_spool_file_changed_after_the_sums_were_written_is_refused() {
         let (fixture, dir) = spool_fixture();
         let path = dir.path().join("bundle.tar.gz");

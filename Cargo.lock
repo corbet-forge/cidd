@@ -178,7 +178,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "blake3",
- "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf.git?rev=f3b1377687ebabb310b54403e815d23c35b053c0)",
+ "cidf",
  "cidr",
  "clap",
  "flate2",
@@ -197,20 +197,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf.git?rev=e1dfedf016e5c7931a93b5183aeb902cb9afba0f#e1dfedf016e5c7931a93b5183aeb902cb9afba0f"
-dependencies = [
- "getrandom 0.3.4",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "ureq",
-]
-
-[[package]]
-name = "cidf"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf.git?rev=f3b1377687ebabb310b54403e815d23c35b053c0#f3b1377687ebabb310b54403e815d23c35b053c0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf.git?rev=a136888f8877cc2a946ef30f626c6f01bf53890c#a136888f8877cc2a946ef30f626c6f01bf53890c"
 dependencies = [
  "getrandom 0.3.4",
  "rustls",
@@ -223,10 +210,10 @@ dependencies = [
 [[package]]
 name = "cidr"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidr.git?rev=05cc1b65d5ec9525f1c647a02573b82c381bc136#05cc1b65d5ec9525f1c647a02573b82c381bc136"
+source = "git+https://git.corbet.ch/corbet-forge/cidr.git?rev=f339fd1e3572fc578c5868e54720b2f72e48eaa2#f339fd1e3572fc578c5868e54720b2f72e48eaa2"
 dependencies = [
  "anyhow",
- "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf.git?rev=e1dfedf016e5c7931a93b5183aeb902cb9afba0f)",
+ "cidf",
  "clap",
  "flate2",
  "hex",

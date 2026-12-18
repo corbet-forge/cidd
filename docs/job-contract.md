@@ -14,7 +14,9 @@ deployed yet; this page is what it and the pipeline must provide. The behaviour 
 
 `cidd` accepts the spool only if the path has no symlink, the directory, its parents and the three files are owned by
 root or the build unit's account and not writable by group or others (a sticky parent is accepted), and each file is a
-regular file with one link. `source = "release"` (forge release assets, with the `sums`, `release-sums/<tag>` and
+regular file with one link. What `cidr worker build` writes into its output directory is exactly this layout; `cidr::fixture` builds one small release with the real build, and both test suites (cidr's from the writer's side, cidd's `what_cidr_worker_build_writes_passes_every_spool_check` and `a_release_built_by_cidr_worker_build_is_delivered_from_its_spool`) use it, so the two cannot drift apart unnoticed.
+
+`source = "release"` (forge release assets, with the `sums`, `release-sums/<tag>` and
 `release_authors` settings) is the declared weaker option for a deployment without a host unit; `source = "package"`
 is strict. Ranking: **spool** (strictest: no job token can touch what is delivered) > **package** (only the
 package-token holder writes) > **release** (weaker: every workflow run of the repository may write releases).

@@ -1746,6 +1746,8 @@ mod tests {
             files,
             routes_declared: Vec::new(),
             migrations: Vec::new(),
+            environment: None,
+            source: None,
         };
         let release_json = format!("{}\n", serde_json::to_string_pretty(&release).unwrap());
         let sums = format!(

@@ -357,4 +357,37 @@ mod tests {
         assert_eq!(owner_from_passwd(passwd, "root"), Some(0));
         assert_eq!(owner_from_passwd(passwd, "nobody"), None);
     }
+    #[test]
+    fn what_cidr_worker_build_writes_passes_every_spool_check() {
+        // The release of `cidr::fixture` is built by the real `cidr worker build` code, into a directory the build
+        // unit would own: this is the shared fixture that `cidr`'s own suite checks from the writer's side.
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = root.path().join("spool");
+        cidr::fixture::build_into(&dir).unwrap();
+        let config = SpoolConfig {
+            dir: dir.clone(),
+            owner: me(),
+            ancestors_also_owned_by: vec![fs::metadata("/tmp").unwrap().uid()],
+        };
+        let source = SpoolSource::open(&config).unwrap();
+        let sums = String::from_utf8(source.get("SHA256SUMS").unwrap()).unwrap();
+        let release = source.get("release.json").unwrap();
+        let bundle = source.get("bundle.tar.gz").unwrap();
+        assert_eq!(
+            sums,
+            format!(
+                "{}  bundle.tar.gz\n{}  release.json\n",
+                crate::release::sha256_hex(&bundle),
+                crate::release::sha256_hex(&release)
+            )
+        );
+        // Nothing but the three files is there.
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["SHA256SUMS", "bundle.tar.gz", "release.json"]);
+    }
 }
