@@ -55,8 +55,118 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Fetch `release.json`, `SHA256SUMS` and `bundle.tar.gz`, verify them and unpack the bundle into a fresh temp dir.
-/// `expect_sums` is the `SHA256SUMS` the release job of the same commit produced; see [`verify_expected_sums`].
+/// Where the three files of a release come from.
+pub trait ReleaseSource {
+    /// The bytes of one file (`release.json`, `SHA256SUMS` or `bundle.tar.gz`) of the release being delivered.
+    fn get(&self, file: &str) -> Result<Vec<u8>>;
+}
+
+/// The generic package registry: `owner/program/commit/<file>`.
+pub struct PackageSource<'a> {
+    pub api: &'a dyn Api,
+    pub owner: &'a str,
+    pub program: &'a str,
+    pub commit: &'a str,
+}
+
+impl ReleaseSource for PackageSource<'_> {
+    fn get(&self, file: &str) -> Result<Vec<u8>> {
+        let package_file = PackageFile::new(self.owner, self.program, self.commit, file)?;
+        self.api
+            .package_get(&package_file)?
+            .ok_or_else(|| Error::Store(format!("missing {file}")))
+    }
+}
+
+/// The tag of the forge release that carries a delivery of `program` at `commit`:
+/// `delivery-<program>-<commit>`. The release's assets are `release.json`, `SHA256SUMS` and `bundle.tar.gz`.
+pub fn delivery_release_tag(program: &str, commit: &str) -> String {
+    format!("delivery-{program}-{commit}")
+}
+
+/// Downloads one asset of a forge release by its address (the forge's own address only, with the forge token).
+pub trait Download {
+    fn get(&self, url: &str, expected_size: u64) -> Result<Vec<u8>>;
+}
+
+/// A forge release of the delivered repository: the job creates it with its own token, so the host never builds
+/// product code. Each file is resolved afresh from the release (the asset list is read again before every
+/// download) and downloaded; the caller checks every byte against the sums.
+pub struct ReleaseAssetSource<'a> {
+    pub api: &'a dyn Api,
+    pub download: &'a dyn Download,
+    pub repo: &'a cidf::RepoId,
+    pub tag: String,
+}
+
+impl ReleaseSource for ReleaseAssetSource<'_> {
+    fn get(&self, file: &str) -> Result<Vec<u8>> {
+        let asset = self
+            .api
+            .release_asset(self.repo, &cidf::Release::Tag(self.tag.clone()), file)?
+            .ok_or_else(|| {
+                Error::Store(format!(
+                    "the release {} of {} has no asset {file}",
+                    self.tag, self.repo
+                ))
+            })?;
+        if asset.size > MAX_ASSET_DOWNLOAD {
+            return Err(Error::Store(format!(
+                "the release asset {file} is {} bytes, over the {MAX_ASSET_DOWNLOAD} byte limit",
+                asset.size
+            )));
+        }
+        self.download.get(&asset.download_url, asset.size)
+    }
+}
+
+/// The largest release asset cidd downloads: the bundle's declared total (see [`MAX_TOTAL_DECLARED_SIZE`]).
+pub const MAX_ASSET_DOWNLOAD: u64 = MAX_TOTAL_DECLARED_SIZE;
+
+/// [`Download`] over `cidf`'s `Http`: only the forge's own https address, with the forge token. The client is
+/// the one that follows no redirect to another origin with a credential (`cidf` strips credential headers
+/// across origins).
+pub struct HttpDownload {
+    pub http: std::sync::Arc<dyn cidf::http::Http>,
+    /// The forge's web address, `https://host[:port]`.
+    pub forge_base: String,
+    pub token: crate::secret::Secret,
+}
+
+impl Download for HttpDownload {
+    fn get(&self, url: &str, expected_size: u64) -> Result<Vec<u8>> {
+        let on_forge = url
+            .strip_prefix(self.forge_base.as_str())
+            .is_some_and(|rest| rest.starts_with('/'));
+        if !on_forge || !url.starts_with("https://") {
+            return Err(Error::Store(
+                "a release asset is not on the forge's own https address; it is not downloaded"
+                    .into(),
+            ));
+        }
+        let request = cidf::http::Request::new(cidf::http::Method::Get, url)
+            .header("Authorization", format!("Bearer {}", self.token.expose()))
+            .header("Accept", "application/octet-stream");
+        let answer = self.http.send(&request)?;
+        if answer.status != 200 {
+            return Err(Error::Store(format!(
+                "downloading a release asset answered HTTP {}",
+                answer.status
+            )));
+        }
+        if answer.body.len() as u64 != expected_size {
+            return Err(Error::Store(format!(
+                "a release asset is {} bytes, the forge's release lists {expected_size}",
+                answer.body.len()
+            )));
+        }
+        Ok(answer.body)
+    }
+}
+
+/// Fetch `release.json`, `SHA256SUMS` and `bundle.tar.gz` from the generic package registry, verify them and
+/// unpack the bundle into a fresh temp dir. `expect_sums` is the `SHA256SUMS` the release job of the same commit
+/// produced; see [`verify_expected_sums`].
 pub fn fetch_and_unpack(
     api: &dyn Api,
     owner: &str,
@@ -65,14 +175,29 @@ pub fn fetch_and_unpack(
     worker: &str,
     expect_sums: &Path,
 ) -> Result<Release> {
-    let get = |file: &str| -> Result<Vec<u8>> {
-        let package_file = PackageFile::new(owner, program, commit, file)?;
-        api.package_get(&package_file)?
-            .ok_or_else(|| Error::Store(format!("missing {file}")))
+    let source = PackageSource {
+        api,
+        owner,
+        program,
+        commit,
     };
-    let release_bytes = get("release.json")?;
-    let sums_bytes = get("SHA256SUMS")?;
-    let bundle_bytes = get("bundle.tar.gz")?;
+    fetch_and_unpack_from(&source, program, commit, worker, expect_sums)
+}
+
+/// Fetch the three files from `source`, verify them and unpack the bundle. The sums come first and must be the
+/// release job's own (`expect_sums`) before anything else is downloaded; `release.json` and the bundle are then
+/// held to those sums, so a file replaced at the source after the sums were read fails its hash.
+pub fn fetch_and_unpack_from(
+    source: &dyn ReleaseSource,
+    program: &str,
+    commit: &str,
+    worker: &str,
+    expect_sums: &Path,
+) -> Result<Release> {
+    let sums_bytes = source.get("SHA256SUMS")?;
+    verify_expected_sums_file(expect_sums, &sums_bytes)?;
+    let release_bytes = source.get("release.json")?;
+    let bundle_bytes = source.get("bundle.tar.gz")?;
     verify_expected_sums(expect_sums, &release_bytes, &sums_bytes, &bundle_bytes)?;
     verify_and_unpack(
         &release_bytes,
@@ -82,6 +207,23 @@ pub fn fetch_and_unpack(
         commit,
         worker,
     )
+}
+
+/// The registry's `SHA256SUMS` must be byte-identical to the file the release job produced.
+fn verify_expected_sums_file(path: &Path, sums_bytes: &[u8]) -> Result<()> {
+    let expected = fs::read(path).map_err(|e| {
+        Error::Release(format!(
+            "release bytes differ from the release job's SHA256SUMS: cannot read {}: {e}",
+            path.display()
+        ))
+    })?;
+    if sums_bytes != expected.as_slice() {
+        return Err(Error::Release(
+            "release bytes differ from the release job's SHA256SUMS: the SHA256SUMS of the release is not the one the release job produced"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The registry's copies must be the bytes the release job of the same commit produced: `expected` is that job's
@@ -113,7 +255,7 @@ fn verify_expected_sums(
     })?;
     if sums_bytes != expected_bytes.as_slice() {
         return Err(Error::Release(
-            "release bytes differ from the release job's SHA256SUMS: the SHA256SUMS in the registry is not the one the release job produced"
+            "release bytes differ from the release job's SHA256SUMS: the SHA256SUMS of the release is not the one the release job produced"
                 .into(),
         ));
     }
@@ -1655,5 +1797,90 @@ mod tests {
             .path()
             .join("assets/.well-known/security.txt")
             .is_file());
+    }
+
+    struct Canned {
+        status: u16,
+        body: Vec<u8>,
+        seen: std::sync::Mutex<Vec<cidf::http::Request>>,
+    }
+
+    impl cidf::http::Http for Canned {
+        fn send(&self, request: &cidf::http::Request) -> cidf::Result<cidf::http::Response> {
+            self.seen.lock().unwrap().push(request.clone());
+            Ok(cidf::http::Response {
+                status: self.status,
+                headers: Vec::new(),
+                body: self.body.clone(),
+                url: request.url.clone(),
+            })
+        }
+    }
+
+    fn download(status: u16, body: &[u8]) -> (HttpDownload, std::sync::Arc<Canned>) {
+        let http = std::sync::Arc::new(Canned {
+            status,
+            body: body.to_vec(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        (
+            HttpDownload {
+                http: http.clone(),
+                forge_base: "https://forge.example".to_owned(),
+                token: crate::secret::Secret::new("forge-token-value"),
+            },
+            http,
+        )
+    }
+
+    const ASSET_URL: &str = "https://forge.example/owner/repo/releases/download/t/bundle.tar.gz";
+
+    #[test]
+    fn an_asset_is_downloaded_from_the_forge_with_its_token_and_its_listed_size() {
+        let (download, http) = download(200, b"bytes");
+        assert_eq!(download.get(ASSET_URL, 5).unwrap(), b"bytes");
+        let seen = http.seen.lock().unwrap();
+        assert_eq!(seen[0].url, ASSET_URL);
+        let auth = seen[0]
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Authorization")
+            .unwrap();
+        assert_eq!(auth.1, "Bearer forge-token-value");
+    }
+
+    #[test]
+    fn an_asset_outside_the_forge_or_over_http_is_never_requested() {
+        for url in [
+            "https://elsewhere.example/owner/repo/releases/download/t/bundle.tar.gz",
+            "https://forge.example.evil.test/x",
+            "https://forge.example",
+            "http://forge.example/owner/repo/releases/download/t/bundle.tar.gz",
+        ] {
+            let (download, http) = download(200, b"bytes");
+            assert!(download.get(url, 5).is_err(), "{url}");
+            assert!(http.seen.lock().unwrap().is_empty(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_failed_or_short_download_is_an_error_that_does_not_print_the_token() {
+        let (download_a, _) = download(404, b"");
+        let err = download_a.get(ASSET_URL, 5).unwrap_err().to_string();
+        assert!(
+            err.contains("HTTP 404") && !err.contains("forge-token-value"),
+            "{err}"
+        );
+        let (download_b, _) = download(200, b"short");
+        let err = download_b.get(ASSET_URL, 9).unwrap_err().to_string();
+        assert!(err.contains("5 bytes") && err.contains('9'), "{err}");
+    }
+
+    #[test]
+    fn the_release_tag_names_the_program_and_the_commit() {
+        assert_eq!(
+            delivery_release_tag("site", "0123456789abcdef0123456789abcdef01234567"),
+            "delivery-site-0123456789abcdef0123456789abcdef01234567"
+        );
     }
 }

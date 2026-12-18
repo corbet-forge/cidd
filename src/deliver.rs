@@ -32,6 +32,8 @@ pub struct Dependencies<'a> {
     /// The client that writes the journal (a generic package file). In a delivery unit its credential is a
     /// file of its own: the job token cannot write packages.
     pub journal: &'a dyn Api,
+    /// Downloads the assets of a forge release (for a target whose permit says `source = "release"`).
+    pub download: &'a dyn release::Download,
     /// The client for the live target's identity path and checks.
     pub http: &'a dyn Http,
 }
@@ -1006,9 +1008,24 @@ where
 
     // Every check of the release (the release job's sums, the metadata, the bindings against the permit) comes
     // before the Cloudflare token is opened.
-    let release = match release::fetch_and_unpack(
-        deps.api,
-        &req.repo.owner,
+    let package_source = release::PackageSource {
+        api: deps.api,
+        owner: &req.repo.owner,
+        program: &target.program,
+        commit: &req.commit,
+    };
+    let asset_source = release::ReleaseAssetSource {
+        api: deps.api,
+        download: deps.download,
+        repo: &req.repo,
+        tag: release::delivery_release_tag(&target.program, &req.commit),
+    };
+    let source: &dyn release::ReleaseSource = match permit.source {
+        permit::ReleaseOrigin::Package => &package_source,
+        permit::ReleaseOrigin::Release => &asset_source,
+    };
+    let release = match release::fetch_and_unpack_from(
+        source,
         &target.program,
         &req.commit,
         &permit.worker,
@@ -1771,6 +1788,8 @@ class_name = "Room"
         status_fails: Mutex<bool>,
         /// The statuses the forge reports for the commit, newest first.
         ci: Mutex<Vec<CommitStatus>>,
+        /// The release assets looked up, in order: (tag, name).
+        asset_lookups: Mutex<Vec<(String, String)>>,
     }
 
     impl FakeApi {
@@ -1787,6 +1806,7 @@ class_name = "Room"
                 file_calls: Mutex::new(0),
                 events: Mutex::new(Vec::new()),
                 status_fails: Mutex::new(false),
+                asset_lookups: Mutex::new(Vec::new()),
                 ci: Mutex::new(vec![CommitStatus {
                     state: StatusState::Success,
                     context: "ci / release (push)".into(),
@@ -1885,6 +1905,34 @@ class_name = "Room"
             })
         }
 
+        fn release_asset(
+            &self,
+            _repo: &RepoId,
+            release: &cidf::Release,
+            name: &str,
+        ) -> cidf::Result<Option<cidf::Asset>> {
+            let cidf::Release::Tag(tag) = release else {
+                panic!("a delivery asks for a release by tag");
+            };
+            self.asset_lookups
+                .lock()
+                .unwrap()
+                .push((tag.clone(), name.to_owned()));
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .get(name)
+                .map(|bytes| cidf::Asset {
+                    name: name.to_owned(),
+                    tag: tag.clone(),
+                    size: bytes.len() as u64,
+                    download_url: format!(
+                        "https://forge.example/owner/repo/releases/download/{tag}/{name}"
+                    ),
+                }))
+        }
+
         fn statuses(&self, _repo: &RepoId, _sha: &str) -> cidf::Result<Vec<CommitStatus>> {
             Ok(self.ci.lock().unwrap().clone())
         }
@@ -1931,6 +1979,50 @@ class_name = "Room"
                 .unwrap()
                 .iter()
                 .any(|(a, d)| a == ancestor && d == descendant))
+        }
+    }
+
+    /// Serves the release assets of the fake forge (the files of [`FakeApi`]) and can replace a file after
+    /// another was served, as an attacker with the job's token could.
+    struct FakeDownload {
+        api: Arc<FakeApi>,
+        served: Mutex<Vec<String>>,
+        /// After serving `.0`, replace the file `.1` by `.2`.
+        replace_after: Mutex<Option<(String, String, Vec<u8>)>>,
+    }
+
+    impl FakeDownload {
+        fn new(api: Arc<FakeApi>) -> Self {
+            Self {
+                api,
+                served: Mutex::new(Vec::new()),
+                replace_after: Mutex::new(None),
+            }
+        }
+        fn served(&self) -> Vec<String> {
+            self.served.lock().unwrap().clone()
+        }
+    }
+
+    impl release::Download for FakeDownload {
+        fn get(&self, url: &str, expected_size: u64) -> Result<Vec<u8>> {
+            let name = url.rsplit('/').next().unwrap().to_owned();
+            let bytes = self
+                .api
+                .files
+                .lock()
+                .unwrap()
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| Error::Store(format!("no asset {name}")))?;
+            assert_eq!(bytes.len() as u64, expected_size);
+            self.served.lock().unwrap().push(name.clone());
+            let mut hook = self.replace_after.lock().unwrap();
+            if hook.as_ref().is_some_and(|(after, _, _)| *after == name) {
+                let (_, file, replacement) = hook.take().unwrap();
+                self.api.files.lock().unwrap().insert(file, replacement);
+            }
+            Ok(bytes)
         }
     }
 
@@ -2465,6 +2557,7 @@ class_name = "Room"
         req: DeliverRequest,
         api: Arc<FakeApi>,
         permit: Arc<FakePermit>,
+        download: FakeDownload,
         facts: Arc<FakeFacts>,
         http: Arc<CheckHttp>,
         provider: FakeProvider,
@@ -2505,11 +2598,13 @@ class_name = "Room"
                 deadline_secs: 120,
                 interrupt: Some(interrupt.clone()),
             };
+            let download = FakeDownload::new(api.clone());
             Self {
                 root,
                 req,
                 api,
                 permit: Arc::new(FakePermit::new(permit_text)),
+                download,
                 facts: Arc::new(FakeFacts::new()),
                 http,
                 provider,
@@ -2525,6 +2620,7 @@ class_name = "Room"
                 facts: self.facts.as_ref(),
                 permit: self.permit.as_ref(),
                 journal: self.api.as_ref(),
+                download: &self.download,
                 http: self.http.as_ref(),
             }
         }
@@ -4740,5 +4836,142 @@ class_name = "Room"
         ];
         let result = fixture.run(&noop).unwrap();
         assert_eq!(result.journal.outcome, "delivered");
+    }
+
+    // ---- the release-asset source ----
+
+    fn release_source_fixture() -> Fixture {
+        let permit = permit_toml().replacen(
+            "worker = \"site\"\n",
+            "worker = \"site\"\nsource = \"release\"\n",
+            1,
+        );
+        Fixture::new(
+            &decl_text(),
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        )
+    }
+
+    fn tag() -> String {
+        format!("delivery-site-{COMMIT}")
+    }
+
+    #[test]
+    fn a_target_with_source_release_is_delivered_from_the_release_assets() {
+        let fixture = release_source_fixture();
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+        // The sums first, then the rest; every lookup is for this commit's release.
+        assert_eq!(
+            fixture.api.asset_lookups.lock().unwrap().clone(),
+            vec![
+                (tag(), "SHA256SUMS".to_owned()),
+                (tag(), "release.json".to_owned()),
+                (tag(), "bundle.tar.gz".to_owned()),
+            ]
+        );
+        assert_eq!(
+            fixture.download.served(),
+            vec!["SHA256SUMS", "release.json", "bundle.tar.gz"]
+        );
+        // Nothing was read from the generic package registry.
+        assert!(fixture.api.gets().is_empty());
+        // The journal is a generic package file written with the package-write credential, not a release asset.
+        assert_eq!(journal_puts(&fixture.api).len(), 1);
+        assert_eq!(fixture.token_opened(), 1);
+    }
+
+    #[test]
+    fn a_target_without_a_source_still_reads_the_package_registry() {
+        let fixture = guard_fixture();
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+        assert!(fixture.api.asset_lookups.lock().unwrap().is_empty());
+        assert!(fixture.download.served().is_empty());
+        assert!(fixture.api.gets().iter().any(|f| f == "bundle.tar.gz"));
+    }
+
+    #[test]
+    fn release_assets_whose_sums_are_not_the_release_jobs_are_refused_before_the_bundle_is_downloaded(
+    ) {
+        let mut fixture = release_source_fixture();
+        let path = fixture.root.path().join("other.sums");
+        std::fs::write(
+            &path,
+            "0000000000000000000000000000000000000000000000000000000000000000  release.json\n",
+        )
+        .unwrap();
+        fixture.req.expect_sums = path;
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "release")
+            .unwrap();
+        assert!(
+            step.detail.contains("not the one the release job produced"),
+            "{}",
+            step.detail
+        );
+        assert_eq!(fixture.download.served(), vec!["SHA256SUMS"]);
+        assert_eq!(fixture.token_opened(), 0);
+        assert!(fixture.uploader.calls().is_empty());
+    }
+
+    #[test]
+    fn an_asset_replaced_after_the_sums_were_read_is_refused() {
+        for replaced in ["bundle.tar.gz", "release.json"] {
+            let fixture = release_source_fixture();
+            // Prepare the sums file first (the run reads it from the seeded files), then arm the replacement.
+            let default_sums = fixture.root.path().join("expected.sums");
+            expect_sums_file(&fixture.api, &default_sums);
+            let mut forged = fixture.api.file_bytes(replaced);
+            forged.extend_from_slice(b" ");
+            *fixture.download.replace_after.lock().unwrap() =
+                Some(("SHA256SUMS".to_owned(), replaced.to_owned(), forged));
+            let result = fixture.run(&noop).unwrap();
+            assert_eq!(result.journal.outcome, "failed", "{replaced}");
+            let step = result
+                .journal
+                .steps
+                .iter()
+                .find(|s| s.step == "release")
+                .unwrap();
+            assert!(!step.ok, "{replaced}");
+            assert!(
+                step.detail.contains("mismatch") || step.detail.contains("differ"),
+                "{replaced}: {}",
+                step.detail
+            );
+            assert_eq!(fixture.token_opened(), 0, "{replaced}");
+            assert!(fixture.uploader.calls().is_empty(), "{replaced}");
+        }
+    }
+
+    #[test]
+    fn a_release_without_one_of_the_assets_fails_before_the_token() {
+        let fixture = release_source_fixture();
+        fixture.api.files.lock().unwrap().remove("bundle.tar.gz");
+        // `run` refreshes the sums file from the fixture's files, which no longer has the bundle: keep the
+        // sums the fixture had.
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "release")
+            .unwrap();
+        assert!(
+            step.detail.contains("no asset bundle.tar.gz"),
+            "{}",
+            step.detail
+        );
+        assert_eq!(fixture.token_opened(), 0);
     }
 }

@@ -10,7 +10,7 @@ deployed yet; this page is what it and the pipeline must provide. The behaviour 
 | Step | Rule |
 |---|---|
 | build and test | in the job, which holds no provider token (no Cloudflare token, no package-write token, no `fetch` key besides ccid's own) |
-| release | created for the commit with the job token: `release.json`, `bundle.tar.gz` and `SHA256SUMS` in the generic package registry, and the `SHA256SUMS` also kept as a release asset or artifact the starter can read (the sums `cidd` compares against must not be fetched from the registry copy it checks) |
+| release | created for the commit with the job token, as a **forge release `delivery-<program>-<commit>` of the product repository with the assets `release.json`, `SHA256SUMS` and `bundle.tar.gz`** (the job token can create releases and assets in its own repository, but cannot write generic packages); the permit then says `source = "release"` for the target. The `SHA256SUMS` must also reach the starter by a path a later edit of the release cannot change (a job output or artifact of the same run), because `cidd` compares the release's copy with it. Releases in the generic package registry (`source = "package"`, the default) stay supported |
 | statuses | the release job's commit status is the one named in the permit's `required_statuses` (the context as Forgejo writes it, e.g. `ci / release (push)`); it must be `success` before the unit is started, and `cidd` checks it again |
 | start | the last step starts one unit instance per (commit, target). How is the pipeline's side (not decided yet); a rollback is the same start with `cidd rollback` |
 
@@ -35,7 +35,7 @@ cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --
 | `--commit` | the commit of the release. A rollback: the commit of the current version (it names where the journal and status are written, not the version rolled back to) |
 | `--run` | unique per start (the journal is an immutable generic package file): for example the release's id plus the attempt |
 | `--permit-repo` | the product family's private declarations repository, as an `ssh://` URL (only that form is accepted) |
-| `--expect-sums` | the release's own `SHA256SUMS`, as a file the starter wrote from the release asset (see above) |
+| `--expect-sums` | the release's own `SHA256SUMS`, as a file the starter wrote from the run's own output (see above), not from the release being checked |
 | `--credentials-dir` | default `$CREDENTIALS_DIRECTORY` |
 
 ## Credentials and environment of the unit
@@ -59,13 +59,19 @@ cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --
 5. every context in the permit's `required_statuses` is `success` on the commit (not for a rollback);
 6. the target has a permit row and its `first_activation` line;
 7. the declaration `.ci/delivery.toml` at the commit and its agreement with the permit;
-8. the release: the registry's `SHA256SUMS` is byte-identical to `--expect-sums`, `release.json` and
-   `bundle.tar.gz` match it, the release metadata and the bundle's files (size caps, no dotfiles, no links);
+8. the release (from the source the permit names): its `SHA256SUMS` is byte-identical to `--expect-sums` (read
+   first, before anything else is downloaded), `release.json` and `bundle.tar.gz` match it, the release metadata and the bundle's files (size caps, no dotfiles, no links);
 9. the bindings and settings of the release against the permit.
 
 A refusal in 1 to 5 sets a failure status `refused: <reason>` and writes no journal; a refusal in 6 to 9 writes a
 journal and a status. None of them reads the token file (a test runs each with an unreadable token file and checks
 that it was never opened).
+
+## The journal
+
+`delivery-<target>-<run>.json` is written as a **generic package file** (`owner/program/commit/...`) with the
+unit's `package-token`, and the commit status `delivery/<target>` with the forge token. It is not an asset of the
+release: a job can write release assets, so a journal there could be forged; the job token cannot write packages.
 
 ## Outcomes and exit codes
 

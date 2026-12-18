@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added: the release can come from a forge release's assets (2026-12-18)
+
+- A permit target may say `source = "release"`: `release.json`, `SHA256SUMS` and `bundle.tar.gz` are the assets of the
+  forge release `delivery-<program>-<commit>` of the delivered repository, which the pipeline job can create with its
+  own token (it cannot write generic packages). `source = "package"` (the default) is unchanged.
+- `SHA256SUMS` is fetched first and compared with `--expect-sums` before the other two files are downloaded; an
+  asset replaced afterwards fails its hash. A download address outside the forge's own https origin is refused.
+- The journal stays a generic package file written with `package-token`; it is never a release asset.
+
 ### Changed: delivery runs in a host unit with credential files (2026-12-18)
 
 - The Cloudflare token is the file `cloudflare-token` of the unit's credentials directory (`$CREDENTIALS_DIRECTORY`

@@ -4,6 +4,7 @@ use cidd::cloudflare::provider_factory;
 use cidd::deliver::{self, DeliverRequest, Dependencies, Origin, RollbackRequest, RunResult};
 use cidd::guard::{ForgejoFacts, GitPermitSource};
 use cidd::probe;
+use cidd::release::HttpDownload;
 use cidd::secret::{Credential, Secret, TokenSource, SSH_COMMAND_VAR};
 use cidd::uploader::ApiUploader;
 use cidf::http::{Client, Http, Redirects, Settings};
@@ -219,6 +220,7 @@ struct ForgeSetup {
     permit: GitPermitSource,
     repo: RepoId,
     tokens: TokenSource,
+    download: HttpDownload,
 }
 
 fn validate_inputs(common: &CommonArgs) -> Result<()> {
@@ -268,7 +270,23 @@ fn connect(common: &CommonArgs, environment: &JobEnvironment) -> Result<ForgeSet
         Some(Token::new(package_token.expose())),
     );
     let facts = ForgejoFacts::new(&forge, http, forge_token.expose())?;
+    let download = HttpDownload {
+        // A release asset may be served from the forge itself or through a redirect; the credential goes only to
+        // the forge's own origin (`cidf` strips it across origins).
+        http: Arc::new(Client::with(Settings {
+            user_agent: concat!("cidd/", env!("CARGO_PKG_VERSION")).to_owned(),
+            timeout: Duration::from_secs(120),
+            limit: cidd::release::MAX_ASSET_DOWNLOAD,
+            redirects: Redirects::Follow(3),
+            https_only: true,
+            ambient_proxy: false,
+            ..Settings::default()
+        })),
+        forge_base: forge.base.clone(),
+        token: forge_token.clone(),
+    };
     Ok(ForgeSetup {
+        download,
         api,
         journal,
         facts,
@@ -312,6 +330,7 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
         facts: &setup.facts,
         permit: &setup.permit,
         journal: setup.journal.as_ref(),
+        download: &setup.download,
         http: checks_http.as_ref(),
     };
     let uploader = ApiUploader {
@@ -355,6 +374,7 @@ fn run_rollback(args: RollbackArgs) -> Result<ExitCode> {
         facts: &setup.facts,
         permit: &setup.permit,
         journal: setup.journal.as_ref(),
+        download: &setup.download,
         http: checks_http.as_ref(),
     };
     let make_provider = provider_factory(cloudflare_http, setup.tokens.clone());

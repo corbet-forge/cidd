@@ -75,6 +75,7 @@ program = "site"
 account = "0123456789abcdef0123456789abcdef"
 worker = "site"
 first_activation = "register 2026-12-18 #123: the site goes live on landing"
+source = "release"                             # optional: "package" (default, the generic package registry) or "release"
 hosts = ["site.example.com"]                    # hosts the checks may call; hosts[0] serves the identity path
 
 [target.bindings]
@@ -230,6 +231,26 @@ TimeoutStopSec=300
 with the same run id would fail to store its journal. `TimeoutStopSec=300`: one rollback needs at most 300 s (see
 "Job timeout and a killed run"). A rollback is `cidd rollback ... --to-version <id>` started the same way.
 
+## Where the release comes from
+
+A permit target says where its release files are fetched from (`source`):
+
+| `source` | Where | Use |
+|---|---|---|
+| `package` (default) | the generic package registry, `owner/program/commit/<file>` | releases written with a package-write credential |
+| `release` | the assets of the forge release **`delivery-<program>-<commit>`** of the delivered repository, named `release.json`, `SHA256SUMS` and `bundle.tar.gz` | releases created by the pipeline job with its own token (it can create a release with assets in its repository but cannot write generic packages), so the host never builds product code: it only fetches and verifies |
+
+For `release`, `cidd` looks the release up by tag (`GET /repos/{owner}/{repo}/releases/tags/<tag>`) before each of
+the three files, so the asset list is read afresh each time, then downloads the asset from the forge's own https
+address with the forge token (a download address on another host is refused, and the forge token is never sent to
+another origin). The size must equal what the release lists. Because `SHA256SUMS` is read and compared with the
+release job's own file first, an asset replaced afterwards (by anything that can edit the release) fails its hash
+and the run ends `failed` before the token is read.
+
+**The journal is never a release asset.** A job can write release assets, so a journal there could be forged. The
+journal stays a generic package file, written with the unit's package-write credential (`package-token`), which the
+job token does not have, and the commit status is set with the forge token.
+
 ## The run
 
 ```
@@ -302,8 +323,9 @@ descriptions name the target or Worker, never the account id.
    this run's commit, continues. An unknown live commit (the forge's compare answers 404) also continues with a
    note and never fails the run. This check, together with the unit's one-start-per-target instance, is what keeps two pushes in
    quick succession from delivering out of order.
-5. **release**: fetches `release.json`, `SHA256SUMS` and `bundle.tar.gz` from the generic package registry, verifies
-   them against `--expect-sums` and each other, and verifies the release metadata (`kind`, `program`, `commit`,
+5. **release**: fetches `SHA256SUMS`, `release.json` and `bundle.tar.gz` (in that order) from the source the permit
+   names for the target (see "Where the release comes from"), requires `SHA256SUMS` to be the file given as
+   `--expect-sums` before downloading anything else, and verifies the other two against it and each other, and verifies the release metadata (`kind`, `program`, `commit`,
    `worker_name`, bundle hash and size). Before unpacking anything it caps the declared files: at most 10000 files,
    128 MiB total (a generous second bound), 25 MiB per asset, and 64 MiB for the uncompressed files under `worker/`
    (per file and in total). The 64 MiB is Cloudflare's documented Worker size limit on the Free and the Paid plan

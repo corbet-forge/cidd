@@ -40,6 +40,10 @@ pub struct PermitTarget {
     /// the target is refused.
     #[serde(default)]
     pub first_activation: Option<String>,
+    /// Where the release of this target is fetched from: the generic package registry (default) or the assets of
+    /// a forge release of the delivered repository.
+    #[serde(default)]
+    pub source: ReleaseOrigin,
     #[serde(default)]
     pub bindings: Bindings,
     pub hosts: Vec<String>,
@@ -97,6 +101,17 @@ impl Bindings {
             allow_all: true,
         }
     }
+}
+
+/// Where a target's release files come from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseOrigin {
+    /// The generic package registry, `owner/program/commit/<file>`.
+    #[default]
+    Package,
+    /// The assets of the forge release `delivery-<program>-<commit>` in the delivered repository.
+    Release,
 }
 
 /// One R2 bucket a release may bind: a plain name allows the bucket in no jurisdiction; a table with a
@@ -1167,5 +1182,31 @@ class_name = "Room"
             ]});
             assert!(permitted_bindings(&flat, entry).is_err());
         }
+    }
+
+    #[test]
+    fn the_source_of_a_target_is_the_package_registry_unless_the_permit_says_release() {
+        assert_eq!(
+            parse(PERMIT).unwrap().find("site").unwrap().source,
+            ReleaseOrigin::Package
+        );
+        for (text, expected) in [
+            ("package", ReleaseOrigin::Package),
+            ("release", ReleaseOrigin::Release),
+        ] {
+            let permit = parse(&PERMIT.replacen(
+                "worker = \"site\"\n",
+                &format!("worker = \"site\"\nsource = \"{text}\"\n"),
+                1,
+            ))
+            .unwrap();
+            assert_eq!(permit.find("site").unwrap().source, expected);
+        }
+        let bad = PERMIT.replacen(
+            "worker = \"site\"\n",
+            "worker = \"site\"\nsource = \"ftp\"\n",
+            1,
+        );
+        assert!(parse(&bad).is_err());
     }
 }
