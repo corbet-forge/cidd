@@ -248,7 +248,8 @@ A permit target says where its release files are fetched from (`source`):
 exits. The *delivery unit* holds the provider token, checks the gates again, never runs repository code, and runs
 `cidd` on the build unit's output. `cidd` reads the spool and never writes there. It refuses a spool unless: the path
 is absolute and no component is a symlink; the directory, each of its parents and each of the three files is owned by
-root or by `--bundle-owner` (a name from `/etc/passwd` or a numeric uid) and is not writable by group or others (a
+root or by `--bundle-owner` (a numeric uid, or a name found in `/etc/passwd`: an account known only through NSS is not
+found, and the run fails closed, so give its uid) and is not writable by group or others (a
 sticky parent such as `/tmp` is accepted); and each file is a regular file with a single link. The file that was
 checked is the file that is read (same device and inode). A spool is trusted by who owns it, so `--expect-sums` is not
 required for it (it is honoured when given), and no `release-sums` status is needed; the gates, the sums, `release.json`
@@ -304,7 +305,7 @@ description `sha256:<64 lower-case hex digits of the SHA256SUMS bytes>`. `cidd` 
 context on the commit carries the digest of the `SHA256SUMS` it fetched, and that at least one is `success`; none, a
 conflicting one, or none `success` refuses the delivery (journal step `sums_binding`). Statuses cannot be deleted on
 the forge, so a later replacement of the release can only add a conflicting status and the delivery is refused:
-this is **tamper-evident, not tamper-proof**, because the same job token can write both the release and the status.
+this is **tamper-evident, not tamper-proof**, because the same job token can write both the release and the status. A commit whose status list reaches 1000 entries (the most `cidf` reads) is refused, since a conflicting status could have been pushed off a list that long.
 Further, no asset of the release (`release.json`, `SHA256SUMS`, `bundle.tar.gz`) may have been created after the
 newest required status (the deciding status of each of the permit's `required_statuses`) turned `success`: a file
 uploaded after the CI went green is not what the run produced. The permit's `release_authors` can name the accounts

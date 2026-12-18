@@ -5855,4 +5855,52 @@ class_name = "Room"
         assert_eq!(result.journal.outcome, "failed");
         assert_eq!(fixture.token_opened(), 0);
     }
+
+    #[test]
+    fn a_status_list_at_the_forges_cap_is_not_trusted() {
+        // 1000 junk statuses push an old conflicting status off the list cidf returns; a list that long may be
+        // cut short, so it refuses instead of looking clean.
+        let junk = |n: usize| -> Vec<CommitStatus> {
+            (0..n)
+                .map(|i| CommitStatus {
+                    state: StatusState::Success,
+                    context: format!("junk-{i}"),
+                    description: String::new(),
+                    target_url: None,
+                    created: "2026-12-17T00:00:00Z".into(),
+                })
+                .collect()
+        };
+        // For the CI gate.
+        let fixture = guard_fixture();
+        let mut all = fixture.api.ci.lock().unwrap().clone();
+        all.extend(junk(guard::STATUS_LIST_CAP));
+        *fixture.api.ci.lock().unwrap() = all;
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "refused");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "guard")
+            .unwrap();
+        assert!(step.detail.contains("cut short"), "{}", step.detail);
+        // For the release-sums binding.
+        let fixture = release_source_fixture();
+        let right = format!("sha256:{}", sums_digest(&fixture));
+        let mut statuses = vec![sums_status(&right, StatusState::Success)];
+        statuses.extend(junk(guard::STATUS_LIST_CAP - 1));
+        // One CI status is added by the fixture, so the whole list reaches the cap.
+        set_release_sums(&fixture, statuses);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "refused");
+        assert_eq!(fixture.token_opened(), 0);
+        // Just under the cap is fine.
+        let fixture = release_source_fixture();
+        let right = format!("sha256:{}", sums_digest(&fixture));
+        let mut statuses = vec![sums_status(&right, StatusState::Success)];
+        statuses.extend(junk(guard::STATUS_LIST_CAP - 3));
+        set_release_sums(&fixture, statuses);
+        assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
+    }
 }

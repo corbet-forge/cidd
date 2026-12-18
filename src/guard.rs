@@ -387,6 +387,25 @@ pub trait PermitSource {
     fn read(&self, path: &str) -> Result<PermitFile>;
 }
 
+/// The most statuses `cidf` lists for a commit: 20 pages of 50, newest first; older ones are dropped silently.
+pub const STATUS_LIST_CAP: usize = 1000;
+
+/// A list that reaches the cap may be cut short, and a conflict or a failure may sit in the part that is cut off
+/// (a writer can push an old status out of the list with junk statuses), so such a list is not trusted.
+fn status_list_is_complete(
+    statuses: &[cidf::model::CommitStatus],
+    commit: &str,
+) -> std::result::Result<(), Refusal> {
+    if statuses.len() >= STATUS_LIST_CAP {
+        return Err(Refusal(format!(
+            "commit {} has {} or more statuses; the forge's list may be cut short and cidd cannot see every one",
+            short(commit),
+            STATUS_LIST_CAP
+        )));
+    }
+    Ok(())
+}
+
 /// The CI gate: every status context the permit requires must be `success` on the commit (the newest status of
 /// each context decides). A missing, pending, failed or errored context refuses the delivery.
 pub fn check_statuses(
@@ -396,6 +415,9 @@ pub fn check_statuses(
     required: &[String],
 ) -> Result<std::result::Result<time::OffsetDateTime, Refusal>> {
     let statuses = api.statuses(repo, commit)?;
+    if let Err(refusal) = status_list_is_complete(&statuses, commit) {
+        return Ok(Err(refusal));
+    }
     let mut latest: Option<time::OffsetDateTime> = None;
     for context in required {
         // The newest status of the context decides. Do not rely on the forge's order or on the text of the
@@ -462,6 +484,9 @@ pub fn check_release_sums(
 ) -> Result<std::result::Result<(), Refusal>> {
     let wanted = release_sums_description(digest);
     let statuses = api.statuses(repo, commit)?;
+    if let Err(refusal) = status_list_is_complete(&statuses, commit) {
+        return Ok(Err(refusal));
+    }
     let mut any_success = false;
     let mut seen = 0usize;
     for status in statuses

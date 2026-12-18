@@ -102,6 +102,12 @@ The permit's `sums` setting decides, per target, whether the release's own sums 
 a unit) or an outside copy is mandatory (`"external"`, the default), so a caller cannot choose the weaker level by
 leaving out `--expect-sums`.
 
+**`required_statuses` must name the release job's own status** (the one that turns `success` after the assets are
+uploaded): `cidd` refuses a release whose assets are newer than the newest required success, so a required job that
+finishes before the assets exist makes every delivery fail. For `source = "release"` the permit should always set
+`release_authors`; an empty list accepts any creator. A commit with 1000 or more statuses is refused (the forge's
+list is cut at 1000 and a conflicting status could hide behind junk).
+
 **The binding the release job must write (`source = "release"`).** After it publishes the release, the job sets a commit
 status on the delivered commit: context **`release-sums`**, state `success`, description
 **`sha256:<lower-case hex SHA-256 of the SHA256SUMS bytes>`** (for example `sha256:9f86d081...`, 64 hex digits). `cidd`
