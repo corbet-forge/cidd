@@ -330,13 +330,28 @@ pub fn check_statuses(
     commit: &str,
     required: &[String],
 ) -> Result<std::result::Result<(), Refusal>> {
-    let mut statuses = api.statuses(repo, commit)?;
-    // The newest status of a context decides. Do not rely on the forge's order: sort by the creation time
-    // (RFC 3339 in UTC, so the text sorts as time); the sort is stable, so equal times keep the forge's order,
-    // which is newest first.
-    statuses.sort_by(|a, b| b.created.cmp(&a.created));
+    let statuses = api.statuses(repo, commit)?;
     for context in required {
-        match statuses.iter().find(|status| &status.context == context) {
+        // The newest status of the context decides. Do not rely on the forge's order or on the text of the
+        // time: parse every `created` (RFC 3339, any offset) and take the latest instant; on equal instants the
+        // forge's own order (newest first) decides. A time that cannot be read refuses the required status.
+        let mut newest: Option<(time::OffsetDateTime, &cidf::model::CommitStatus)> = None;
+        for status in statuses.iter().filter(|status| &status.context == context) {
+            let Ok(created) = time::OffsetDateTime::parse(
+                &status.created,
+                &time::format_description::well_known::Rfc3339,
+            ) else {
+                return Ok(Err(Refusal(format!(
+                    "a status {context:?} of commit {} has a creation time cidd cannot read ({:?})",
+                    short(commit),
+                    status.created
+                ))));
+            };
+            if newest.is_none_or(|(best, _)| created > best) {
+                newest = Some((created, status));
+            }
+        }
+        match newest.map(|(_, status)| status) {
             Some(status) if status.state == cidf::model::StatusState::Success => {}
             Some(status) => {
                 return Ok(Err(Refusal(format!(

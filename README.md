@@ -283,7 +283,8 @@ the check proves nothing.
    signature, and the fingerprint of its key is one of the permit's `allowed_signers`. A GPG signature, including
    the forge's own web-signing key, is refused;
 5. every context in the permit's `required_statuses` is `success` on the commit (the newest status of each
-   context decides; a missing, pending, failed or errored one refuses). This is the CI gate: the release job must
+   context decides, by its parsed creation time (RFC 3339, any offset); a missing, pending, failed or errored one
+   refuses, and so does one whose creation time cannot be read). This is the CI gate: the release job must
    have succeeded. A rollback does not need it.
 
 The permit (section b) is read between 3 and 4, because it holds the allowed keys. A permit that cannot be read

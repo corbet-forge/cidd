@@ -4974,4 +4974,75 @@ class_name = "Room"
         );
         assert_eq!(fixture.token_opened(), 0);
     }
+
+    #[test]
+    fn status_times_are_parsed_not_compared_as_text() {
+        let status = |state, created: &str| CommitStatus {
+            state,
+            context: "ci / release (push)".into(),
+            description: String::new(),
+            target_url: None,
+            created: created.into(),
+        };
+        // 09:00 UTC (failure) is later than 10:00+02:00 = 08:00 UTC (success), though the text sorts the other way.
+        let fixture = guard_fixture();
+        *fixture.api.ci.lock().unwrap() = vec![
+            status(StatusState::Success, "2026-12-17T10:00:00+02:00"),
+            status(StatusState::Failure, "2026-12-17T09:00:00Z"),
+        ];
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "refused");
+        // And the other way: the later instant is the success.
+        let fixture = guard_fixture();
+        *fixture.api.ci.lock().unwrap() = vec![
+            status(StatusState::Failure, "2026-12-17T09:30:00Z"),
+            status(StatusState::Success, "2026-12-17T12:00:00+02:00"),
+        ];
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+    }
+
+    #[test]
+    fn an_empty_or_unreadable_status_time_refuses_the_required_status() {
+        for created in ["", "yesterday", "2026-12-17 10:00:00"] {
+            let fixture = guard_fixture();
+            *fixture.api.ci.lock().unwrap() = vec![CommitStatus {
+                state: StatusState::Success,
+                context: "ci / release (push)".into(),
+                description: String::new(),
+                target_url: None,
+                created: created.into(),
+            }];
+            let result = fixture.run(&noop).unwrap();
+            assert_eq!(result.journal.outcome, "refused", "{created:?}");
+            let step = result
+                .journal
+                .steps
+                .iter()
+                .find(|s| s.step == "guard")
+                .unwrap();
+            assert!(
+                step.detail.contains("cannot read"),
+                "{created:?}: {}",
+                step.detail
+            );
+            fixture.assert_untouched();
+        }
+    }
+
+    #[test]
+    fn an_unreadable_time_on_another_context_does_not_matter() {
+        let fixture = guard_fixture();
+        let mut statuses = fixture.api.ci.lock().unwrap().clone();
+        statuses.push(CommitStatus {
+            state: StatusState::Failure,
+            context: "lint".into(),
+            description: String::new(),
+            target_url: None,
+            created: "garbage".into(),
+        });
+        *fixture.api.ci.lock().unwrap() = statuses;
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+    }
 }
