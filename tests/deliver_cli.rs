@@ -231,3 +231,19 @@ fn the_credentials_directory_of_a_unit_is_taken_from_the_environment() {
         stderr(&output)
     );
 }
+
+#[test]
+fn the_spool_options_go_together() {
+    for args in [
+        vec!["--bundle-dir", "/spool"],
+        vec!["--bundle-owner", "build"],
+    ] {
+        let output = deliver().args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr(&output).contains("required arguments"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}

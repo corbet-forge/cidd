@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added: the `spool` source (2026-12-18)
+
+- A permit target may say `source = "spool"`: `cidd deliver --bundle-dir <dir> --bundle-owner <account|uid>` reads
+  `release.json`, `SHA256SUMS` and `bundle.tar.gz` of one commit and program from the build unit's directory and
+  never writes there. The spool is refused unless it, its parents and its files are owned by root or the build unit's
+  account and not writable by anyone else, no component is a symlink, and each file has one link. The strictest
+  source: no job token can touch what is delivered. `package` stays strict, `release` the declared weaker option.
+
 ### Added: the `release-sums` status binding (2026-12-18)
 
 - For `source = "release"`, every status of the context `release-sums` on the delivered commit must carry

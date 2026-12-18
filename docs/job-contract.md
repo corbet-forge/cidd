@@ -5,7 +5,21 @@ token; **no provider token is an Actions secret**. The job's last step starts a 
 holds the Cloudflare token and the package-write token as credential files and runs `cidd`. The unit is not
 deployed yet; this page is what it and the pipeline must provide. The behaviour of `cidd` itself is in the README.
 
-## What the pipeline job must do
+## The two units (the route where a host exists)
+
+| Unit | Holds | Is given | Does | Never |
+|---|---|---|---|---|
+| **build unit** | no credential | the request (repository, commit, program): a pointer | re-checks the gates itself (commit on `main`, SSH-signed by an allowed key, every required CI status green), builds the release, writes `release.json`, `SHA256SUMS` and `bundle.tar.gz` into a spool directory only it can write | reaches a provider; is trusted by the delivery unit for anything but the bytes of its own spool |
+| **delivery unit** | `cloudflare-token`, `forge-token`, `package-token` (credential files); the permit's fetch key | the same pointer, the spool path (`--bundle-dir`) and the build unit's account (`--bundle-owner`) | checks the gates again, then runs `cidd deliver` with `source = "spool"` in the permit: reads the spool (never writes it), verifies the sums, that `release.json` names the commit, program and Worker of the permit, the bindings, and only then opens `cloudflare-token` | runs repository code; builds; writes into the spool |
+
+`cidd` accepts the spool only if the path has no symlink, the directory, its parents and the three files are owned by
+root or the build unit's account and not writable by group or others (a sticky parent is accepted), and each file is a
+regular file with one link. `source = "release"` (forge release assets, with the `sums`, `release-sums` and
+`release_authors` settings) is the declared weaker option for a deployment without a host unit; `source = "package"`
+is strict. Ranking: **spool** (strictest: no job token can touch what is delivered) > **package** (only the
+package-token holder writes) > **release** (weaker: every workflow run of the repository may write releases).
+
+## What the pipeline job must do (for `source = "release"`)
 
 | Step | Rule |
 |---|---|
@@ -23,6 +37,7 @@ place on `main`, its signature and the required statuses carry the guard.
 ```
 cidd deliver  --forge <https url> --repo <owner/name> --commit <40 lower hex> --target <name> --run <id>
               --permit-repo <ssh://git@host[:port]/owner/name.git> [--expect-sums <file>]
+              [--bundle-dir <spool> --bundle-owner <account|uid>]
               [--credentials-dir <dir>] [--deadline-secs <n=120>] [--dry-run]
 cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --target <name> --run <id>
               --permit-repo <ssh url> --to-version <version id> [--credentials-dir <dir>] [--deadline-secs <n>]
@@ -36,6 +51,7 @@ cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --
 | `--run` | unique per start (the journal is an immutable generic package file): for example the release's id plus the attempt |
 | `--permit-repo` | the product family's private declarations repository, as an `ssh://` URL (only that form is accepted) |
 | `--expect-sums` | sums from something the release does not control (job mode, tests). **Whether it is mandatory is the permit's decision per target**: `sums = "external"` (default) requires it; `sums = "release"` lets a unit omit it, the release's own `SHA256SUMS` being the reference (see "What is trusted") |
+| `--bundle-dir`, `--bundle-owner` | for `source = "spool"`: the build unit's spool (absolute path, no symlink) and the account that owns it (name or numeric uid); the two go together |
 | `--credentials-dir` | default `$CREDENTIALS_DIRECTORY` |
 
 ## Credentials and environment of the unit

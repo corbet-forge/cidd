@@ -102,6 +102,13 @@ struct DeliverArgs {
     /// mode and tests). Without it the release's own SHA256SUMS is the reference.
     #[arg(long)]
     expect_sums: Option<PathBuf>,
+    /// The build unit's spool (release.json, SHA256SUMS, bundle.tar.gz of one commit and program), for a target
+    /// whose permit says source = "spool". An absolute path without a symlink; only read.
+    #[arg(long, requires = "bundle_owner")]
+    bundle_dir: Option<PathBuf>,
+    /// The build unit's account (name or numeric uid): the spool must be owned by it or by root.
+    #[arg(long, requires = "bundle_dir")]
+    bundle_owner: Option<String>,
 }
 
 #[derive(Args)]
@@ -323,6 +330,14 @@ fn run_deliver(args: DeliverArgs) -> Result<ExitCode> {
         },
         dry_run: args.dry_run,
         expect_sums: args.expect_sums,
+        spool: match (args.bundle_dir, args.bundle_owner) {
+            (Some(dir), Some(owner)) => Some(cidd::spool::SpoolConfig {
+                dir,
+                owner: cidd::spool::resolve_owner(&owner)?,
+                ancestors_also_owned_by: Vec::new(),
+            }),
+            _ => None,
+        },
         deadline_secs: common.deadline_secs,
         interrupt: Some(interrupted),
     };

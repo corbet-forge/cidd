@@ -58,6 +58,8 @@ pub struct DeliverRequest {
     /// The `SHA256SUMS` the release job of the same commit produced, held by something other than the release
     /// (job mode and tests). `None`: the release's own `SHA256SUMS` is the reference.
     pub expect_sums: Option<PathBuf>,
+    /// The build unit's spool, for a target whose permit says `source = "spool"`.
+    pub spool: Option<crate::spool::SpoolConfig>,
     pub deadline_secs: u64,
     pub interrupt: Option<Arc<AtomicBool>>,
 }
@@ -1013,7 +1015,11 @@ where
 
     // Every check of the release (the release job's sums, the metadata, the bindings against the permit) comes
     // before the Cloudflare token is opened.
-    if permit.sums == permit::SumsOrigin::External && req.expect_sums.is_none() {
+    // A spool is trusted by who owns it (checked below), so it needs no outside copy of the sums.
+    if permit.sums == permit::SumsOrigin::External
+        && req.expect_sums.is_none()
+        && permit.source != permit::ReleaseOrigin::Spool
+    {
         r.fail(
             "sums",
             "the permit requires the release job's SHA256SUMS as --expect-sums (sums = \"external\"), and none was given",
@@ -1032,7 +1038,35 @@ where
         repo: &req.repo,
         tag: release::delivery_release_tag(&target.program, &req.commit),
     };
+    let spool_source = if permit.source == permit::ReleaseOrigin::Spool {
+        let Some(config) = &req.spool else {
+            r.fail(
+                "source",
+                "the permit says source = \"spool\" and no --bundle-dir was given",
+            );
+            return r.failure("failed", None, None, "failed");
+        };
+        match crate::spool::SpoolSource::open(config) {
+            Ok(spool) => {
+                r.ok(
+                    "source",
+                    format!(
+                        "release read from the build unit's spool (owned by root or uid {}, not writable by anyone else)",
+                        config.owner
+                    ),
+                );
+                Some(spool)
+            }
+            Err(e) => {
+                r.fail("source", e.to_string());
+                return r.failure("failed", None, None, "failed");
+            }
+        }
+    } else {
+        None
+    };
     let source: &dyn release::ReleaseSource = match permit.source {
+        permit::ReleaseOrigin::Spool => spool_source.as_ref().expect("the spool was opened above"),
         permit::ReleaseOrigin::Package => &package_source,
         permit::ReleaseOrigin::Release => {
             // Who created the release is recorded in the journal; a draft is not a release.
@@ -2741,6 +2775,7 @@ class_name = "Room"
                 },
                 dry_run,
                 expect_sums: Some(sums_path),
+                spool: None,
                 deadline_secs: 120,
                 interrupt: Some(interrupt.clone()),
             };
@@ -5616,5 +5651,208 @@ class_name = "Room"
         let fixture = guard_fixture();
         set_release_sums(&fixture, vec![]);
         assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
+    }
+
+    // ---- the spool source ----
+
+    fn spool_fixture() -> (Fixture, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let permit = permit_toml().replacen(
+            "worker = \"site\"\n",
+            "worker = \"site\"\nsource = \"spool\"\n",
+            1,
+        );
+        let mut fixture = Fixture::new(
+            &decl_text(),
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.req.expect_sums = None;
+        // The build unit's output: the fixture's release in a directory under /tmp (root-owned, sticky).
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["release.json", "SHA256SUMS", "bundle.tar.gz"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, fixture.api.file_bytes(name)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let owner = std::fs::metadata("/proc/self").unwrap().uid();
+        fixture.req.spool = Some(crate::spool::SpoolConfig {
+            dir: dir.path().to_path_buf(),
+            owner,
+            // In a container root may be mapped to another uid: /tmp is trusted by whoever owns it here.
+            ancestors_also_owned_by: vec![std::fs::metadata("/tmp").unwrap().uid()],
+        });
+        // Nothing of the release is served by the forge: only the spool has it.
+        fixture.api.files.lock().unwrap().clear();
+        set_release_sums(&fixture, vec![]);
+        (fixture, dir)
+    }
+
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_spool_target_is_delivered_from_the_build_units_directory_without_the_forge() {
+        let (fixture, _dir) = spool_fixture();
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "source")
+            .unwrap();
+        assert!(
+            step.detail.contains("build unit's spool"),
+            "{}",
+            step.detail
+        );
+        // Neither the package registry nor a forge release was read, and no release-sums status is needed.
+        assert!(fixture.api.gets().is_empty());
+        assert!(fixture.api.asset_lookups.lock().unwrap().is_empty());
+        assert!(fixture.download.served().is_empty());
+        assert!(result
+            .journal
+            .steps
+            .iter()
+            .all(|s| s.step != "sums_binding"));
+        // The journal is still a generic package file.
+        assert_eq!(journal_puts(&fixture.api).len(), 1);
+    }
+
+    #[test]
+    fn a_spool_file_changed_after_the_sums_were_written_is_refused() {
+        let (fixture, dir) = spool_fixture();
+        let path = dir.path().join("bundle.tar.gz");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "release")
+            .unwrap();
+        assert!(step.detail.contains("mismatch"), "{}", step.detail);
+        assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn a_spool_that_somebody_else_can_write_is_refused_before_the_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let (fixture, dir) = spool_fixture();
+        std::fs::set_permissions(
+            dir.path().join("SHA256SUMS"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "release")
+            .unwrap();
+        assert!(
+            step.detail.contains("writable by group or others"),
+            "{}",
+            step.detail
+        );
+        assert_eq!(fixture.token_opened(), 0);
+        assert!(fixture.uploader.calls().is_empty());
+
+        let (fixture, dir) = spool_fixture();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let result = fixture.run(&noop).unwrap();
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "source")
+            .unwrap();
+        assert!(
+            !step.ok && step.detail.contains("writable by group or others"),
+            "{}",
+            step.detail
+        );
+        assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn a_spool_target_without_a_bundle_dir_is_refused() {
+        let (mut fixture, _dir) = spool_fixture();
+        fixture.req.spool = None;
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "source")
+            .unwrap();
+        assert!(step.detail.contains("--bundle-dir"), "{}", step.detail);
+        assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn a_spool_of_another_commit_is_refused_whatever_its_sums_say() {
+        let (fixture, dir) = spool_fixture();
+        let mut release_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("release.json")).unwrap())
+                .unwrap();
+        release_json["commit"] = json!("f".repeat(40));
+        let release_bytes = release_json.to_string().into_bytes();
+        let bundle = std::fs::read(dir.path().join("bundle.tar.gz")).unwrap();
+        let sums = format!(
+            "{}  release.json\n{}  bundle.tar.gz\n",
+            release::sha256_hex(&release_bytes),
+            release::sha256_hex(&bundle)
+        );
+        std::fs::write(dir.path().join("release.json"), release_bytes).unwrap();
+        std::fs::write(dir.path().join("SHA256SUMS"), sums).unwrap();
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "release")
+            .unwrap();
+        assert!(step.detail.contains("commit"), "{}", step.detail);
+        assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn the_gates_come_before_the_spool_is_opened() {
+        let (mut fixture, _dir) = spool_fixture();
+        // A spool that would be refused if it were looked at; the gate refuses first.
+        fixture.req.spool = Some(crate::spool::SpoolConfig {
+            dir: PathBuf::from("/nonexistent-spool"),
+            owner: 0,
+            ancestors_also_owned_by: Vec::new(),
+        });
+        fixture.api.set_ci(&[]);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "refused");
+        assert!(result.journal.steps.iter().all(|s| s.step != "source"));
+        assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn expect_sums_is_still_honoured_for_a_spool() {
+        let (mut fixture, dir) = spool_fixture();
+        let other = dir.path().join("..").join("not-used");
+        let _ = other;
+        let path = fixture.root.path().join("other.sums");
+        std::fs::write(&path, "x\n").unwrap();
+        fixture.req.expect_sums = Some(path);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        assert_eq!(fixture.token_opened(), 0);
     }
 }

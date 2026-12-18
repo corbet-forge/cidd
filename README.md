@@ -77,7 +77,7 @@ worker = "site"
 first_activation = "register 2026-12-18 #123: the site goes live on landing"
 sums = "external"                               # optional: "external" (default: --expect-sums is mandatory) or "release" (the release's own SHA256SUMS)
 release_authors = ["forgejo-actions"]          # optional, for source = "release": only releases created by these accounts are delivered
-source = "release"                             # optional: "package" (default, the generic package registry) or "release"
+source = "spool"                               # optional: "package" (default), "release" or "spool"; see "Where the release comes from"
 hosts = ["site.example.com"]                    # hosts the checks may call; hosts[0] serves the identity path
 
 [target.bindings]
@@ -239,8 +239,20 @@ A permit target says where its release files are fetched from (`source`):
 
 | `source` | Where | Use |
 |---|---|---|
-| `package` (default) | the generic package registry, `owner/program/commit/<file>` | releases written with a package-write credential |
-| `release` | the assets of the forge release **`delivery-<program>-<commit>`** of the delivered repository, named `release.json`, `SHA256SUMS` and `bundle.tar.gz` | releases created by the pipeline job with its own token (it can create a release with assets in its repository but cannot write generic packages), so the host never builds product code: it only fetches and verifies |
+| `spool` | a local directory given with `--bundle-dir` (and `--bundle-owner`), holding `release.json`, `SHA256SUMS` and `bundle.tar.gz` for exactly one commit and program | **the strictest source, where a host unit pair exists** (below): no job token can touch what is delivered |
+| `package` (default) | the generic package registry, `owner/program/commit/<file>` | strict: only the holder of the package-write token writes there |
+| `release` | the assets of the forge release **`delivery-<program>-<commit>`** of the delivered repository, named `release.json`, `SHA256SUMS` and `bundle.tar.gz` | **the declared weaker option, for a deployment without a host unit**: releases created by the pipeline job with its own token, which can write releases but not generic packages. It comes with the `sums` field, the `release-sums` status binding and `release_authors` below |
+
+**The pair of units behind `spool`.** A *build unit* holds no credential: it re-checks the gates itself (the commit is on
+`main`, signed by an allowed key, with every required CI status green), builds into a spool only it can write, and
+exits. The *delivery unit* holds the provider token, checks the gates again, never runs repository code, and runs
+`cidd` on the build unit's output. `cidd` reads the spool and never writes there. It refuses a spool unless: the path
+is absolute and no component is a symlink; the directory, each of its parents and each of the three files is owned by
+root or by `--bundle-owner` (a name from `/etc/passwd` or a numeric uid) and is not writable by group or others (a
+sticky parent such as `/tmp` is accepted); and each file is a regular file with a single link. The file that was
+checked is the file that is read (same device and inode). A spool is trusted by who owns it, so `--expect-sums` is not
+required for it (it is honoured when given), and no `release-sums` status is needed; the gates, the sums, `release.json`
+(commit, program, Worker) and the bindings are all checked before the token is read.
 
 For `release`, `cidd` looks the release up by tag (`GET /repos/{owner}/{repo}/releases/tags/<tag>`) before each of
 the three files, so the asset list is read afresh each time, then downloads the asset from the forge's own https

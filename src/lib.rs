@@ -15,6 +15,7 @@ pub mod permit;
 pub mod probe;
 pub mod release;
 pub mod secret;
+pub mod spool;
 pub mod upload;
 pub mod uploader;
 

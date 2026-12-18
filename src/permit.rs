@@ -131,6 +131,9 @@ pub enum ReleaseOrigin {
     Package,
     /// The assets of the forge release `delivery-<program>-<commit>` in the delivered repository.
     Release,
+    /// A local directory the build unit wrote and the delivery unit only reads (`--bundle-dir`): the strictest
+    /// source, where a host unit pair exists.
+    Spool,
 }
 
 /// One R2 bucket a release may bind: a plain name allows the bucket in no jurisdiction; a table with a
