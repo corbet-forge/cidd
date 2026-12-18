@@ -4311,4 +4311,65 @@ class_name = "Room"
         assert_eq!(result.journal.outcome, "refused");
         fixture.assert_untouched();
     }
+
+    fn r2_release(fixture: &Fixture, jurisdiction: Option<&str>) {
+        let mut wrangler = default_wrangler("site");
+        let mut bucket = json!({"binding": "DATA", "bucket_name": "eu-data"});
+        if let Some(value) = jurisdiction {
+            bucket["jurisdiction"] = json!(value);
+        }
+        wrangler["r2_buckets"] = json!([bucket]);
+        seed_release_with(&fixture.api, "site", wrangler, json!(false));
+    }
+
+    fn r2_fixture() -> Fixture {
+        let permit = permit_toml().replace(
+            "r2 = [\"bucket-1\"]",
+            "r2 = [{ bucket = \"eu-data\", jurisdiction = \"eu\" }]",
+        );
+        Fixture::new(
+            &decl_text(),
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        )
+    }
+
+    #[test]
+    fn an_eu_r2_bucket_the_permit_names_is_uploaded_with_its_jurisdiction() {
+        let fixture = r2_fixture();
+        r2_release(&fixture, Some("eu"));
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+        let uploads = fixture.uploader.calls();
+        assert!(uploads[0]
+            .bindings
+            .contains(&crate::upload::Binding::R2Bucket {
+                name: "DATA".into(),
+                bucket_name: "eu-data".into(),
+                jurisdiction: Some("eu".into()),
+            }));
+    }
+
+    #[test]
+    fn an_r2_bucket_without_the_jurisdiction_the_permit_names_is_refused() {
+        let fixture = r2_fixture();
+        r2_release(&fixture, None);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "bindings")
+            .unwrap();
+        assert!(
+            !step.ok && step.detail.contains("no jurisdiction"),
+            "{}",
+            step.detail
+        );
+        assert!(fixture.uploader.calls().is_empty());
+        assert!(fixture.provider.calls().is_empty());
+    }
 }

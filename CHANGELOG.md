@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added: R2 jurisdiction (2026-12-18)
+
+- An R2 binding may carry `jurisdiction` (`eu` or `fedramp`); it is sent in the version metadata. The permit names
+  buckets as `"bucket"` (no jurisdiction) or `{ bucket = "...", jurisdiction = "eu" }` (exactly that jurisdiction).
+  A jurisdiction the permit does not name, a missing one, or another one is refused.
+
 ### Changed: the Worker size cap follows the platform (2026-12-18)
 
 - The 10 MiB uncompressed cap on `worker/` is replaced by Cloudflare's documented Worker size limit, 64 MiB

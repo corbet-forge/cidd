@@ -83,6 +83,8 @@ pub enum Binding {
     R2Bucket {
         name: String,
         bucket_name: String,
+        /// `eu` or `fedramp`; `None` for the default jurisdiction.
+        jurisdiction: Option<String>,
     },
     Service {
         name: String,
@@ -549,8 +551,17 @@ fn binding_json(binding: &Binding) -> Value {
         Binding::KvNamespace { name, namespace_id } => {
             json!({"name": name, "type": "kv_namespace", "namespace_id": namespace_id})
         }
-        Binding::R2Bucket { name, bucket_name } => {
-            json!({"name": name, "type": "r2_bucket", "bucket_name": bucket_name})
+        Binding::R2Bucket {
+            name,
+            bucket_name,
+            jurisdiction,
+        } => {
+            let mut binding =
+                json!({"name": name, "type": "r2_bucket", "bucket_name": bucket_name});
+            if let (Some(jurisdiction), Some(object)) = (jurisdiction, binding.as_object_mut()) {
+                object.insert("jurisdiction".into(), json!(jurisdiction));
+            }
+            binding
         }
         Binding::Service {
             name,
@@ -1455,6 +1466,12 @@ mod tests {
             Binding::R2Bucket {
                 name: "BUCKET".into(),
                 bucket_name: "bucket-name".into(),
+                jurisdiction: None,
+            },
+            Binding::R2Bucket {
+                name: "EU_BUCKET".into(),
+                bucket_name: "eu-bucket".into(),
+                jurisdiction: Some("eu".into()),
             },
             Binding::Service {
                 name: "SERVICE".into(),
@@ -1501,6 +1518,7 @@ mod tests {
                 json!({"name": "DB", "type": "d1", "database_id": "db-id"}),
                 json!({"name": "KV", "type": "kv_namespace", "namespace_id": "ns-id"}),
                 json!({"name": "BUCKET", "type": "r2_bucket", "bucket_name": "bucket-name"}),
+                json!({"name": "EU_BUCKET", "type": "r2_bucket", "bucket_name": "eu-bucket", "jurisdiction": "eu"}),
                 json!({"name": "SERVICE", "type": "service", "service": "other", "environment": "staging"}),
                 json!({"name": "SERVICE_NO_ENV", "type": "service", "service": "other"}),
                 json!({"name": "ASSETS", "type": "assets"}),

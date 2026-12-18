@@ -73,7 +73,7 @@ version_metadata = true
 ai = false
 d1 = ["<database id>"]
 kv = ["<namespace id>"]
-r2 = ["<bucket>"]
+r2 = ["<bucket>", { bucket = "<bucket>", jurisdiction = "eu" }]   # a plain name: no jurisdiction; a table: exactly that one
 services = ["<worker>"]
 queues = ["<queue>"]
 analytics_engine = ["<dataset>"]
@@ -90,8 +90,8 @@ per repository, so `repository` moved from each row to the top and rows are `[[t
 
 Worker names must match `^[a-z][a-z0-9-]{0,62}$` (the version override header is an RFC 8941 dictionary whose
 keys start with a letter). Bindings are read in the exact shape wrangler writes; an unknown key or a second id on a
-binding is refused. A service binding's `entrypoint` or `environment` is refused, as is an R2 `jurisdiction` or
-queue consumers. **The bindings in the upload come only from the permit.**
+binding is refused. A service binding's `entrypoint` or `environment` is refused, as are queue consumers. An R2 binding may carry a
+`jurisdiction` (`eu` or `fedramp`) only if the permit names that bucket in that jurisdiction. **The bindings in the upload come only from the permit.**
 
 ### First activation
 

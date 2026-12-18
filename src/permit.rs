@@ -60,7 +60,7 @@ pub struct Bindings {
     #[serde(default)]
     pub kv: Vec<String>,
     #[serde(default)]
-    pub r2: Vec<String>,
+    pub r2: Vec<R2Permit>,
     #[serde(default)]
     pub services: Vec<String>,
     #[serde(default)]
@@ -94,6 +94,43 @@ impl Bindings {
             allow_all: true,
         }
     }
+}
+
+/// One R2 bucket a release may bind: a plain name allows the bucket in no jurisdiction; a table with a
+/// `jurisdiction` allows it only in that jurisdiction (`r2 = ["plain", { bucket = "eu-data", jurisdiction = "eu" }]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum R2Permit {
+    Bucket(String),
+    InJurisdiction(R2InJurisdiction),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct R2InJurisdiction {
+    pub bucket: String,
+    pub jurisdiction: String,
+}
+
+impl R2Permit {
+    fn bucket(&self) -> &str {
+        match self {
+            R2Permit::Bucket(bucket) => bucket,
+            R2Permit::InJurisdiction(entry) => &entry.bucket,
+        }
+    }
+
+    fn jurisdiction(&self) -> Option<&str> {
+        match self {
+            R2Permit::Bucket(_) => None,
+            R2Permit::InJurisdiction(entry) => Some(&entry.jurisdiction),
+        }
+    }
+}
+
+/// The R2 jurisdictions Cloudflare offers besides the default (none): `eu` and `fedramp`.
+pub fn is_r2_jurisdiction(value: &str) -> bool {
+    matches!(value, "eu" | "fedramp")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -220,7 +257,6 @@ impl Permit {
             for (label, list) in [
                 ("d1", &entry.bindings.d1),
                 ("kv", &entry.bindings.kv),
-                ("r2", &entry.bindings.r2),
                 ("services", &entry.bindings.services),
                 ("queues", &entry.bindings.queues),
                 ("analytics_engine", &entry.bindings.analytics_engine),
@@ -230,6 +266,22 @@ impl Permit {
                         "permit target {}: bindings.{label} contains an empty id",
                         entry.name
                     )));
+                }
+            }
+            for item in &entry.bindings.r2 {
+                if item.bucket().trim().is_empty() {
+                    return Err(Error::Permit(format!(
+                        "permit target {}: bindings.r2 contains an empty bucket",
+                        entry.name
+                    )));
+                }
+                if let Some(jurisdiction) = item.jurisdiction() {
+                    if !is_r2_jurisdiction(jurisdiction) {
+                        return Err(Error::Permit(format!(
+                            "permit target {}: bindings.r2 jurisdiction {jurisdiction:?} must be \"eu\" or \"fedramp\"",
+                            entry.name
+                        )));
+                    }
                 }
             }
             for object in &entry.bindings.durable_objects {
@@ -417,16 +469,11 @@ pub fn permitted_bindings<P: HasBindings>(flat: &Value, permit: &P) -> Result<Ve
             }
             "r2_buckets" => {
                 for item in strict::<Vec<raw::R2>>(key, value)? {
-                    if item.jurisdiction.is_some() {
-                        return Err(refused(format!(
-                            "wrangler.json r2 binding {:?}: a jurisdiction is not supported by cidd",
-                            item.binding
-                        )));
-                    }
-                    listed(allowed, &allowed.r2, "r2", &item.bucket_name)?;
+                    r2_listed(allowed, &item.bucket_name, item.jurisdiction.as_deref())?;
                     out.push(Binding::R2Bucket {
                         name: item.binding,
                         bucket_name: item.bucket_name,
+                        jurisdiction: item.jurisdiction,
                     });
                 }
             }
@@ -533,6 +580,33 @@ fn require(ok: bool, kind: &str, name: &str) -> Result<()> {
             "wrangler.json binding {name:?} ({kind}) is not permitted"
         )))
     }
+}
+
+/// A bucket binding is permitted when the permit lists that bucket in exactly that jurisdiction (none, `eu` or
+/// `fedramp`). A bucket listed plainly is not permitted in a jurisdiction, and the other way round.
+fn r2_listed(allowed: &Bindings, bucket: &str, jurisdiction: Option<&str>) -> Result<()> {
+    if let Some(value) = jurisdiction {
+        if !is_r2_jurisdiction(value) {
+            return Err(refused(format!(
+                "wrangler.json r2 binding {bucket:?}: jurisdiction {value:?} must be \"eu\" or \"fedramp\""
+            )));
+        }
+    }
+    if allowed.allow_all
+        || allowed
+            .r2
+            .iter()
+            .any(|entry| entry.bucket() == bucket && entry.jurisdiction() == jurisdiction)
+    {
+        return Ok(());
+    }
+    let place = jurisdiction.map_or_else(
+        || "no jurisdiction".to_owned(),
+        |j| format!("jurisdiction {j:?}"),
+    );
+    Err(refused(format!(
+        "wrangler.json r2 binding {bucket:?} with {place} is not permitted"
+    )))
 }
 
 fn listed(allowed: &Bindings, ids: &[String], kind: &str, id: &str) -> Result<()> {
@@ -921,5 +995,114 @@ class_name = "Room"
         assert!(permitted_bindings(&bad, &Bindings::allow_all()).is_err());
         let refused = json!({"triggers": {"crons": ["*/5 * * * *"]}});
         assert!(permitted_bindings(&refused, &Bindings::allow_all()).is_err());
+    }
+
+    fn permit_with_r2(entries: &str) -> Permit {
+        parse(&PERMIT.replace("r2 = [\"bucket-1\"]", &format!("r2 = {entries}"))).unwrap()
+    }
+
+    #[test]
+    fn r2_in_the_eu_jurisdiction_is_permitted_and_kept_on_the_binding() {
+        let permit =
+            permit_with_r2("[\"bucket-1\", { bucket = \"eu-data\", jurisdiction = \"eu\" }]");
+        let entry = permit.find("site").unwrap();
+        let flat = json!({"r2_buckets": [
+            {"binding": "DATA", "bucket_name": "eu-data", "jurisdiction": "eu"}
+        ]});
+        let out = permitted_bindings(&flat, entry).unwrap();
+        assert_eq!(
+            out,
+            vec![Binding::R2Bucket {
+                name: "DATA".into(),
+                bucket_name: "eu-data".into(),
+                jurisdiction: Some("eu".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn r2_without_a_jurisdiction_stays_permitted_as_before() {
+        let permit =
+            permit_with_r2("[\"bucket-1\", { bucket = \"eu-data\", jurisdiction = \"eu\" }]");
+        let entry = permit.find("site").unwrap();
+        let flat = json!({"r2_buckets": [{"binding": "B", "bucket_name": "bucket-1"}]});
+        let out = permitted_bindings(&flat, entry).unwrap();
+        assert_eq!(
+            out,
+            vec![Binding::R2Bucket {
+                name: "B".into(),
+                bucket_name: "bucket-1".into(),
+                jurisdiction: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_r2_jurisdiction_the_permit_does_not_name_is_refused() {
+        let permit =
+            permit_with_r2("[\"bucket-1\", { bucket = \"eu-data\", jurisdiction = \"eu\" }]");
+        let entry = permit.find("site").unwrap();
+        for (bucket, jurisdiction, expect) in [
+            // a bucket listed plainly, bound in the EU
+            ("bucket-1", Some("eu"), "jurisdiction \"eu\""),
+            // a bucket listed for the EU, bound without a jurisdiction
+            ("eu-data", None, "no jurisdiction"),
+            // a bucket listed for the EU, bound in another jurisdiction
+            ("eu-data", Some("fedramp"), "jurisdiction \"fedramp\""),
+            // a bucket the permit does not list at all
+            ("other", Some("eu"), "not permitted"),
+        ] {
+            let mut item = json!({"binding": "B", "bucket_name": bucket});
+            if let Some(value) = jurisdiction {
+                item["jurisdiction"] = json!(value);
+            }
+            let err = permitted_bindings(&json!({"r2_buckets": [item]}), entry)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("not permitted") && err.contains(expect),
+                "{bucket} {jurisdiction:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_r2_jurisdiction_is_refused_in_the_release_and_in_the_permit() {
+        let permit = permit_with_r2("[\"bucket-1\"]");
+        let entry = permit.find("site").unwrap();
+        let flat = json!({"r2_buckets": [
+            {"binding": "B", "bucket_name": "bucket-1", "jurisdiction": "mars"}
+        ]});
+        let err = permitted_bindings(&flat, entry).unwrap_err().to_string();
+        assert!(err.contains("\"eu\" or \"fedramp\""), "{err}");
+        let err = permitted_bindings(&flat, &Bindings::allow_all())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"eu\" or \"fedramp\""), "{err}");
+        let bad = PERMIT.replace(
+            "r2 = [\"bucket-1\"]",
+            "r2 = [{ bucket = \"b\", jurisdiction = \"mars\" }]",
+        );
+        assert!(parse(&bad).is_err());
+        let extra = PERMIT.replace(
+            "r2 = [\"bucket-1\"]",
+            "r2 = [{ bucket = \"b\", jurisdiction = \"eu\", extra = 1 }]",
+        );
+        assert!(parse(&extra).is_err());
+        let empty = PERMIT.replace("r2 = [\"bucket-1\"]", "r2 = [\"\"]");
+        assert!(parse(&empty).is_err());
+    }
+
+    #[test]
+    fn allow_all_checks_the_shape_of_an_r2_jurisdiction_but_allows_every_bucket() {
+        let flat = json!({"r2_buckets": [
+            {"binding": "B", "bucket_name": "any", "jurisdiction": "eu"}
+        ]});
+        assert_eq!(
+            permitted_bindings(&flat, &Bindings::allow_all())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
