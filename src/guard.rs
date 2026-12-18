@@ -464,7 +464,7 @@ impl PermitSource for GitPermitSource {
                 "cannot read the permit: git {what} failed: {detail}"
             ))
         };
-        let (status, _, stderr) = self.run(dir, &["init", "-q"])?;
+        let (status, _, stderr) = self.run(dir, &["init", "-q", "--template="])?;
         if !status.success() {
             return Err(fail("init", stderr));
         }

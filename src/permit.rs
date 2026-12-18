@@ -76,7 +76,7 @@ pub struct Bindings {
 
 impl Bindings {
     /// A permit that allows every binding and every id or flag. Used only by `cidd check` to
-    /// validate the shape of a release's bindings; delivery always uses the operator's permit.
+    /// validate the shape of a release's bindings; delivery always uses the permit read from the declarations repository.
     pub fn allow_all() -> Self {
         Self {
             plain_text: true,

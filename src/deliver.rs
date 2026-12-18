@@ -311,7 +311,7 @@ impl<'a> Runner<'a> {
         let serving = self.serving_now();
         let detail = if secret_changed {
             format!(
-                "rollback to {old} refused because a secret changed since {old} was deployed; an operator must decide (cidd does not force the rollback); serving {serving}"
+                "rollback to {old} refused because a secret changed since {old} was deployed; a person must decide (cidd does not force the rollback); serving {serving}"
             )
         } else {
             format!("rollback to {old} failed after 3 retries ({last_error}); serving {serving}")
@@ -319,7 +319,7 @@ impl<'a> Runner<'a> {
         self.fail("rollback", detail);
         let description = if secret_changed {
             format!(
-                "rollback_failed: a secret changed since {old} was deployed, an operator must decide; {serving} is serving"
+                "rollback_failed: a secret changed since {old} was deployed, a person must decide; {serving} is serving"
             )
         } else {
             format!("rollback_failed: {serving} is serving")
@@ -429,31 +429,25 @@ fn admit(
     };
     if let Err(refusal) = guard::check_origin(&request, deps.api, deps.facts)? {
         return Ok(Admission::Done(Box::new(refused(
-            deps, ids, started, refusal.0,
+            deps, ids, started, "guard", refusal.0,
         ))));
     }
     let (permit, permit_head) = match guard::read_permit(deps.permit, ids.repo) {
         Ok(read) => read,
         Err(e) => {
-            return early_failure(
+            // The signature is not checked yet, so the commit is not accepted: a status, no journal.
+            return Ok(Admission::Done(Box::new(refused(
                 deps,
-                ids.repo,
-                ids.commit,
-                ids.target,
-                ids.target,
-                ids.target,
-                ids.run,
-                started.to_owned(),
-                None,
+                ids,
+                started,
                 "permit",
                 e.to_string(),
-            )
-            .map(|result| Admission::Done(Box::new(result)));
+            ))));
         }
     };
     if let Err(refusal) = guard::check_signature(&request, deps.facts, &permit.allowed_signers)? {
         return Ok(Admission::Done(Box::new(refused(
-            deps, ids, started, refusal.0,
+            deps, ids, started, "guard", refusal.0,
         ))));
     }
     let steps = vec![
@@ -483,7 +477,7 @@ fn admit(
             "not_permitted",
             "permit",
             format!("no permit entry for {} target {}", ids.repo, ids.target),
-            "awaiting the operator's permit",
+            "awaiting the permit",
         )
         .map(|result| Admission::Done(Box::new(result)));
     };
@@ -505,9 +499,16 @@ fn admit(
     Ok(Admission::Go(Box::new(entry), steps))
 }
 
-/// The guard refused: a failure status on the commit (best effort: the token may be read-only) and nothing else.
-/// No journal is uploaded for a commit the guard has not accepted.
-fn refused(deps: &Dependencies<'_>, ids: &Ids<'_>, started: &str, reason: String) -> RunResult {
+/// The guard refused, or the permit that supplies the allowed keys could not be read: a failure status on the
+/// commit (best effort: the token may be read-only) and nothing else. No journal is uploaded for a commit the
+/// guard has not accepted.
+fn refused(
+    deps: &Dependencies<'_>,
+    ids: &Ids<'_>,
+    started: &str,
+    step: &str,
+    reason: String,
+) -> RunResult {
     let mut journal = Journal::new(
         ids.repo.to_string(),
         ids.commit.to_owned(),
@@ -517,7 +518,7 @@ fn refused(deps: &Dependencies<'_>, ids: &Ids<'_>, started: &str, reason: String
         "cloudflare-worker",
         started.to_owned(),
     );
-    journal.steps.push(Step::failed("guard", reason.clone()));
+    journal.steps.push(Step::failed(step, reason.clone()));
     journal.finish("refused", None, None);
     let mut description = format!("refused: {reason}");
     description.truncate(
@@ -2689,7 +2690,7 @@ class_name = "Room"
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].state, StatusState::Pending);
         assert_eq!(statuses[0].context, "delivery/site");
-        assert_eq!(statuses[0].description, "awaiting the operator's permit");
+        assert_eq!(statuses[0].description, "awaiting the permit");
         assert_eq!(journal_puts(&fixture.api).len(), 1);
     }
 
@@ -3789,7 +3790,7 @@ class_name = "Room"
     }
 
     #[test]
-    fn secret_changed_rollback_refusal_ends_rollback_failed_for_an_operator() {
+    fn secret_changed_rollback_refusal_ends_rollback_failed_for_a_person() {
         let fixture = Fixture::new(
             &decl_text(),
             &permit_toml(),
@@ -3816,7 +3817,7 @@ class_name = "Room"
         let last = statuses.last().unwrap();
         assert_eq!(last.state, StatusState::Failure);
         assert!(
-            last.description.contains("secret") && last.description.contains("operator"),
+            last.description.contains("secret") && last.description.contains("person"),
             "{}",
             last.description
         );
@@ -3827,7 +3828,7 @@ class_name = "Room"
             .find(|s| s.step == "rollback")
             .unwrap();
         assert!(
-            rollback.detail.contains("secret") && rollback.detail.contains("operator"),
+            rollback.detail.contains("secret") && rollback.detail.contains("person"),
             "{}",
             rollback.detail
         );
@@ -4193,7 +4194,7 @@ class_name = "Room"
     }
 
     #[test]
-    fn a_permit_that_cannot_be_read_or_is_wrong_fails_the_run_before_the_token() {
+    fn a_permit_that_cannot_be_read_or_is_wrong_is_refused_without_a_journal_before_the_token() {
         for case in ["file", "fetch fails", "other repository", "unparsable"] {
             let fixture = guard_fixture();
             match case {
@@ -4212,8 +4213,9 @@ class_name = "Room"
                 _ => *fixture.permit.permit.lock().unwrap() = Some(b"schema = [[[".to_vec()),
             }
             let result = fixture.run(&noop).unwrap();
+            // The signature is not checked yet: the commit is not accepted, so a failure status and no journal.
             assert!(!result.ok, "{case}");
-            assert_eq!(result.journal.outcome, "failed", "{case}");
+            assert_eq!(result.journal.outcome, "refused", "{case}");
             assert!(
                 result
                     .journal
@@ -4222,10 +4224,11 @@ class_name = "Room"
                     .any(|s| s.step == "permit" && !s.ok),
                 "{case}"
             );
-            assert_eq!(fixture.token_opened(), 0, "{case}");
-            assert!(fixture.provider.calls().is_empty(), "{case}");
-            assert!(fixture.uploader.calls().is_empty(), "{case}");
-            assert!(fixture.http.seen().is_empty(), "{case}");
+            let statuses = fixture.api.statuses();
+            assert_eq!(statuses.len(), 1, "{case}");
+            assert_eq!(statuses[0].state, StatusState::Failure, "{case}");
+            assert!(statuses[0].description.starts_with("refused: "), "{case}");
+            fixture.assert_untouched();
         }
     }
 

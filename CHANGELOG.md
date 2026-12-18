@@ -15,7 +15,7 @@ after the release job of the same commit is green.
   fetch key, `GITHUB_EVENT_NAME`, `GITHUB_REF`) and `--permit-repo <ssh url>`.
 - Added: the guard before the Cloudflare token is opened (push on `refs/heads/main`, the commit is the head of
   `main` or an ancestor of it, the forge reports the signature verified by an SSH key in the permit's
-  `allowed_signers`); outcome `refused`.
+  `allowed_signers`); outcome `refused` (also when the permit cannot be read: no journal for a commit the guard has not accepted).
 - Changed: the permit is TOML, read from `delivery/<repository>.toml` at `main` of the private
   declarations repository with git over SSH and the job's read-only fetch key (no new key); `credential` is gone; `allowed_signers` and `first_activation`
   are new; outcome `not_activated` for a target without `first_activation`.

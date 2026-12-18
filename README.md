@@ -99,7 +99,7 @@ A target goes live on its first landing once the register holds the owner's word
 `first_activation` line cites that register entry. A target with a permit row but no `first_activation` is not
 delivered: the run records outcome `not_activated`, sets the commit status to pending `awaiting first activation`,
 uploads the journal and does nothing else (exit 0). A target with no permit row records `not_permitted` and
-`awaiting the operator's permit` the same way.
+`awaiting the permit` the same way.
 
 ## Declaration: `.ci/delivery.toml`
 
@@ -264,7 +264,12 @@ Cloudflare token:
 
 The permit (section b) is read between 3 and 4, because it holds the allowed keys. A permit that cannot be read
 (no such file, a failing fetch or a missing `main` of the declarations repository, a file for another repository, a
-parse error) ends the run `failed` with a failed `permit` step, a journal and a failure status, before the token.
+parse error) is a refusal too: outcome `refused` with a failed `permit` step, a failure status and no journal
+(the signature has not been checked, so the commit is not accepted yet), before the token.
+
+`--commit` is not bound to `GITHUB_SHA` inside `cidd`: the guard accepts any signed commit that is the head of
+`main` or an ancestor of it on a `push` to main. The rendered job passes `$GITHUB_SHA`; the supersede check stops
+an older commit from replacing a newer live version.
 
 This stops a delivery from a branch. It does not protect the token from a workflow file edited on a branch, which
 can read the secret itself: that residual risk is accepted.
@@ -366,11 +371,12 @@ There is no state file. A job killed hard (SIGKILL, a lost runner) between stage
 ### Outcomes
 
 - `delivered`: success; status `success` with `<worker> <new id short> live`.
-- `not_permitted`: no permit row for the target; status `pending` with `awaiting the operator's permit`; journal
+- `not_permitted`: no permit row for the target; status `pending` with `awaiting the permit`; journal
   uploaded, nothing else; exit 0.
 - `not_activated`: a permit row without `first_activation`; status `pending` with `awaiting first activation`;
   journal uploaded, nothing else; exit 0.
-- `refused`: the guard refused (section a); failure status `refused: <reason>`; no journal; exit 1.
+- `refused`: the guard refused (section a) or the permit could not be read (section b); failure status
+  `refused: <reason>`; no journal; exit 1.
 - `dry_run`: dry run stopped after upload; no status and no journal upload; journal printed to stdout; exit 0.
 - `already_live`: the live version's commit equals this run's commit; status `success` with `<worker> already live`;
   nothing uploaded; exit 0.
@@ -383,10 +389,19 @@ There is no state file. A job killed hard (SIGKILL, a lost runner) between stage
   description and journal naming the serving version or requiring a decision.
 - `interrupted`: SIGTERM/SIGINT at a step boundary or during verification; old version restored at 100%, status
   failure. An interrupt between upload and staging deploys nothing.
-- `failed`: an earlier refusal or infrastructure failure after the guard passed (permit, declaration, release,
-  bindings, upload, a compare-and-swap mismatch); status `failure`.
+- `failed`: a refusal or infrastructure failure after the guard passed (declaration, release, bindings, upload, a
+  compare-and-swap mismatch); status `failure`.
 
 The journal is always uploaded before the status is set, on failures too, except on a dry run and on `refused`.
+
+### Exit codes
+
+| Outcome | Exit | Job |
+|---|---|---|
+| `delivered`, `already_live`, `superseded`, `dry_run`, `rolled_back_by_hand` | 0 | green |
+| `not_permitted`, `not_activated` | 0 | green, but nothing was delivered: the commit status is `pending` (`awaiting the permit`, `awaiting first activation`) and the journal says why; ccid should surface the status description in the run summary |
+| `refused`, `failed`, `stopped`, `rolled_back`, `rollback_failed`, `interrupted` | 1 | red |
+| bad arguments or a missing environment variable | 1 | red, nothing written |
 
 ## Rollback
 
