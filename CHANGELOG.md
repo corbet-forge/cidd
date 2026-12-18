@@ -10,8 +10,9 @@
 - `SHA256SUMS` is fetched first and compared with `--expect-sums` before the other two files are downloaded; an
   asset replaced afterwards fails its hash. A download address outside the forge's own https origin is refused.
 - The journal stays a generic package file written with `package-token`; it is never a release asset.
-- `--expect-sums` is optional (job mode and tests): the unit has no trusted channel for sums, so by default the
-  release's own `SHA256SUMS` is the reference. The trust is stated in the README and the contract. For a `release`
+- The permit decides per target whether the release's own sums are enough: `sums = "external"` (default) makes
+  `--expect-sums` mandatory, `sums = "release"` lets a host unit omit it (it has no trusted channel for sums), so a
+  caller cannot lower the level by leaving the flag out. The trust is stated in the README and the contract. For a `release`
   source the release must exist and not be a draft, and its creator is recorded in the journal.
 
 ### Changed: delivery runs in a host unit with credential files (2026-12-18)

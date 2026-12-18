@@ -75,6 +75,7 @@ program = "site"
 account = "0123456789abcdef0123456789abcdef"
 worker = "site"
 first_activation = "register 2026-12-18 #123: the site goes live on landing"
+sums = "external"                               # optional: "external" (default: --expect-sums is mandatory) or "release" (the release's own SHA256SUMS)
 source = "release"                             # optional: "package" (default, the generic package registry) or "release"
 hosts = ["site.example.com"]                    # hosts the checks may call; hosts[0] serves the identity path
 
@@ -263,7 +264,7 @@ better than the release it describes.
 | repository, commit, target | the request | **a pointer only**: the unit then derives and verifies everything it can itself |
 | the commit is the head of `main` or an ancestor of it; its SSH signature is verified by an allowed key; the required CI statuses on it are `success` | the forge, read with the unit's own `forge-token` | verified by the unit (gates 2, 4, 5); a request cannot fake them |
 | the permit (account, Worker, bindings, hosts, signers, activation) | the declarations repository's `main`, read with git over SSH | verified by the unit (gate 3); not from the request, not from the delivered repository |
-| `release.json`, `SHA256SUMS`, `bundle.tar.gz` | the release `delivery-<program>-<commit>` of the delivered repository (or the package registry) | **whoever can write that repository's releases can replace all three consistently, and the unit cannot tell.** That set is the repository's writers and any job of that repository through the job token, which is the same set of people who can push to `main`: no new party is trusted by this design |
+| `release.json`, `SHA256SUMS`, `bundle.tar.gz` | the release `delivery-<program>-<commit>` of the delivered repository (or the package registry) | **whoever can write that repository's releases can replace all three consistently, and the unit cannot tell.** That set is wider than the set that can land a commit on `main`: it includes every workflow run of the repository, on any branch, whose job token may write releases (a dependency's build script in a bot's branch run among them), whereas `main` additionally needs a commit signed by an allowed key. The package registry source (`source = "package"`) is stricter: only the holder of the package-write token can write there. The mitigation is `--expect-sums` from something the release does not control, which the permit can make mandatory (`sums = "external"`, the default) |
 
 What the unit does bind, so that a release can only be delivered for the commit it claims:
 - `release.json` must name the same **commit**, **program** and **Worker** as the tag, the request and the permit
@@ -274,9 +275,11 @@ What the unit does bind, so that a release can only be delivered for the commit 
   the journal's `source` step, so a delivery of a release created by an unexpected account is visible afterwards;
 - the bundle is delivered only for a commit that is on `main`, signed, and green.
 
-`--expect-sums <file>` is an option for a job-mode run and for tests, where the sums come from something the
-release does not control (for example another job's output). When it is given, `SHA256SUMS` is held to it first. When
-it is not given, the release's own `SHA256SUMS` is the reference and the journal says so.
+Whether the sums need an outside copy is **the permit's decision per target, not the caller's**: `sums = "external"`
+(the default) makes `--expect-sums <file>` mandatory (a run without it ends `failed` before anything is downloaded),
+so a job-mode run that forgets the flag cannot silently downgrade; `sums = "release"` says explicitly that the
+release's own `SHA256SUMS` is the reference (a host unit has no channel for outside sums), and the journal says so.
+When `--expect-sums` is given it is always honoured, whatever the permit says.
 
 A cheaper tighter binding is possible but not built: the release job could record the digest of `SHA256SUMS` as the
 description of a commit status on the `main` commit, which the unit compares. A status can be set by anyone with a

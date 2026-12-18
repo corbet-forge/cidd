@@ -35,7 +35,7 @@ cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --
 | `--commit` | the commit of the release. A rollback: the commit of the current version (it names where the journal and status are written, not the version rolled back to) |
 | `--run` | unique per start (the journal is an immutable generic package file): for example the release's id plus the attempt |
 | `--permit-repo` | the product family's private declarations repository, as an `ssh://` URL (only that form is accepted) |
-| `--expect-sums` | **optional**. Only for a job-mode run or tests, where the sums come from something the release does not control. A unit has no such channel (see "What is trusted"), so it normally omits it and the release's own `SHA256SUMS` is the reference |
+| `--expect-sums` | sums from something the release does not control (job mode, tests). **Whether it is mandatory is the permit's decision per target**: `sums = "external"` (default) requires it; `sums = "release"` lets a unit omit it, the release's own `SHA256SUMS` being the reference (see "What is trusted") |
 | `--credentials-dir` | default `$CREDENTIALS_DIRECTORY` |
 
 ## Credentials and environment of the unit
@@ -79,10 +79,17 @@ commit, target) and derives or verifies everything else itself:
 |---|---|
 | the commit is on `main`, signed by an allowed key, and has the required CI statuses green | the unit reads them from the forge with its own `forge-token` (gates 2, 4, 5) |
 | the permit | the declarations repository's `main`, over git and SSH (gate 3) |
-| `release.json`, `SHA256SUMS`, `bundle.tar.gz` | the release `delivery-<program>-<commit>`. **Whoever can write that repository's releases (its writers, and any job of that repository through the job token) can replace all three consistently, and the unit cannot tell.** That is the same set of people who can push to `main`, so no new party is trusted |
+| `release.json`, `SHA256SUMS`, `bundle.tar.gz` | the release `delivery-<program>-<commit>`. **Whoever can write that repository's releases (its writers, and any job of that repository through the job token) can replace all three consistently, and the unit cannot tell.** That set is wider than the set that can land a commit on `main`: it includes every workflow run of the repository, on any branch, whose job token may write releases (a dependency's build script in a bot's branch run among them), whereas `main` also needs a commit signed by an allowed key. `source = "package"` is stricter: only the holder of the package-write token can write there |
 | what the unit does bind | `release.json` names the same commit, program and Worker as the tag, the request and the permit; the files agree with each other; the release exists, is not a draft, and its creator is recorded in the journal's `source` step; and it is delivered only for a commit on `main`, signed and green |
 
-A tighter binding is possible but not built: the release job records the digest of `SHA256SUMS` as the description of
+The permit's `sums` setting decides, per target, whether the release's own sums are enough (`"release"`, explicit, for
+a unit) or an outside copy is mandatory (`"external"`, the default), so a caller cannot choose the weaker level by
+leaving out `--expect-sums`.
+
+A tighter binding is possible but not built (recommended before the first production Worker): the release job writes
+a commit status such as `release-sums` whose description is `sha256:<digest of SHA256SUMS>`; the unit requires that
+every status of that context carries the same digest and that it equals the digest of the release's `SHA256SUMS`, so a
+later replacement conflicts and is refused (tamper-evident, not tamper-proof). The earlier note stands: the release job records the digest of `SHA256SUMS` as the description of
 a commit status on the `main` commit and the unit compares it. A status can be set by anyone with a write token, so
 it is the same trust set.
 

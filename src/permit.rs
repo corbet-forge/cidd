@@ -44,6 +44,10 @@ pub struct PermitTarget {
     /// a forge release of the delivered repository.
     #[serde(default)]
     pub source: ReleaseOrigin,
+    /// Whether the sums need a copy the release does not control (`external`, the default: `--expect-sums` is
+    /// mandatory) or the release's own `SHA256SUMS` is the reference (`release`).
+    #[serde(default)]
+    pub sums: SumsOrigin,
     #[serde(default)]
     pub bindings: Bindings,
     pub hosts: Vec<String>,
@@ -101,6 +105,17 @@ impl Bindings {
             allow_all: true,
         }
     }
+}
+
+/// Where the reference for a release's checksums comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SumsOrigin {
+    /// A copy the release does not control, given as `--expect-sums`; the run is refused without it.
+    #[default]
+    External,
+    /// The release's own `SHA256SUMS` (a host unit has no outside channel).
+    Release,
 }
 
 /// Where a target's release files come from.
@@ -1205,6 +1220,32 @@ class_name = "Room"
         let bad = PERMIT.replacen(
             "worker = \"site\"\n",
             "worker = \"site\"\nsource = \"ftp\"\n",
+            1,
+        );
+        assert!(parse(&bad).is_err());
+    }
+
+    #[test]
+    fn the_sums_of_a_target_are_external_unless_the_permit_says_release() {
+        assert_eq!(
+            parse(PERMIT).unwrap().find("site").unwrap().sums,
+            SumsOrigin::External
+        );
+        for (text, expected) in [
+            ("external", SumsOrigin::External),
+            ("release", SumsOrigin::Release),
+        ] {
+            let permit = parse(&PERMIT.replacen(
+                "worker = \"site\"\n",
+                &format!("worker = \"site\"\nsums = \"{text}\"\n"),
+                1,
+            ))
+            .unwrap();
+            assert_eq!(permit.find("site").unwrap().sums, expected);
+        }
+        let bad = PERMIT.replacen(
+            "worker = \"site\"\n",
+            "worker = \"site\"\nsums = \"none\"\n",
             1,
         );
         assert!(parse(&bad).is_err());

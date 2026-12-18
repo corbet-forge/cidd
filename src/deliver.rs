@@ -1009,6 +1009,13 @@ where
 
     // Every check of the release (the release job's sums, the metadata, the bindings against the permit) comes
     // before the Cloudflare token is opened.
+    if permit.sums == permit::SumsOrigin::External && req.expect_sums.is_none() {
+        r.fail(
+            "sums",
+            "the permit requires the release job's SHA256SUMS as --expect-sums (sums = \"external\"), and none was given",
+        );
+        return r.failure("failed", None, None, "failed");
+    }
     let package_source = release::PackageSource {
         api: deps.api,
         owner: &req.repo.owner,
@@ -4906,6 +4913,24 @@ class_name = "Room"
         )
     }
 
+    /// A unit: the release's own sums are the reference, which the permit says explicitly.
+    fn unit_fixture() -> Fixture {
+        let permit = permit_toml().replacen(
+            "worker = \"site\"\n",
+            "worker = \"site\"\nsource = \"release\"\nsums = \"release\"\n",
+            1,
+        );
+        let mut fixture = Fixture::new(
+            &decl_text(),
+            &permit,
+            vec![deployment(&[(OLD_VERSION, 100.0)])],
+            identity_ok_responder,
+            false,
+        );
+        fixture.req.expect_sums = None;
+        fixture
+    }
+
     fn tag() -> String {
         format!("delivery-site-{COMMIT}")
     }
@@ -5101,8 +5126,7 @@ class_name = "Room"
 
     #[test]
     fn without_expect_sums_the_releases_own_sums_are_the_reference_and_the_journal_says_so() {
-        let mut fixture = release_source_fixture();
-        fixture.req.expect_sums = None;
+        let fixture = unit_fixture();
         let result = fixture.run(&noop).unwrap();
         assert_eq!(result.journal.outcome, "delivered");
         let step = result
@@ -5127,7 +5151,7 @@ class_name = "Room"
     #[test]
     fn a_release_replaced_consistently_is_delivered_without_expect_sums_and_refused_with_it() {
         // The stated limit: whoever can write the release can replace release.json, SHA256SUMS and the bundle
-        // together, and a unit with no other copy of the sums cannot tell. The same people can push to main.
+        // together, and a unit with no other copy of the sums cannot tell. The writers of the repository and its job tokens can do that; the package source is stricter.
         let fixture = release_source_fixture();
         let original_sums = fixture.root.path().join("original.sums");
         expect_sums_file(&fixture.api, &original_sums);
@@ -5135,8 +5159,7 @@ class_name = "Room"
         wrangler["vars"] = json!({"PUBLIC": "replaced"});
         seed_release_with(&fixture.api, "site", wrangler, json!(false));
 
-        let mut without = release_source_fixture();
-        without.req.expect_sums = None;
+        let without = unit_fixture();
         let mut wrangler = default_wrangler("site");
         wrangler["vars"] = json!({"PUBLIC": "replaced"});
         seed_release_with(&without.api, "site", wrangler, json!(false));
@@ -5153,8 +5176,7 @@ class_name = "Room"
     #[test]
     fn a_release_json_for_another_commit_or_program_is_refused_whatever_the_sums_say() {
         for (field, value) in [("commit", "f".repeat(40)), ("program", "other".to_owned())] {
-            let mut fixture = release_source_fixture();
-            fixture.req.expect_sums = None;
+            let fixture = unit_fixture();
             // A consistent release (its own sums match) whose release.json names something else.
             let bundle = fixture.api.file_bytes("bundle.tar.gz");
             let mut release_json: serde_json::Value =
@@ -5218,6 +5240,42 @@ class_name = "Room"
             .unwrap();
         assert!(step.detail.contains("is a draft"), "{}", step.detail);
         assert!(fixture.download.served().is_empty());
+        assert_eq!(fixture.token_opened(), 0);
+    }
+
+    #[test]
+    fn a_permit_that_wants_external_sums_refuses_a_run_without_them() {
+        // The default permit is sums = "external": leaving out --expect-sums cannot lower the level.
+        for fixture in [release_source_fixture(), guard_fixture()] {
+            let mut fixture = fixture;
+            fixture.req.expect_sums = None;
+            let result = fixture.run(&noop).unwrap();
+            assert_eq!(result.journal.outcome, "failed");
+            let step = result
+                .journal
+                .steps
+                .iter()
+                .find(|s| s.step == "sums")
+                .unwrap();
+            assert!(
+                !step.ok && step.detail.contains("--expect-sums"),
+                "{}",
+                step.detail
+            );
+            assert!(fixture.download.served().is_empty());
+            assert!(fixture.api.gets().is_empty());
+            assert_eq!(fixture.token_opened(), 0);
+        }
+    }
+
+    #[test]
+    fn a_unit_permit_still_honours_expect_sums_when_it_is_given() {
+        let mut fixture = unit_fixture();
+        let path = fixture.root.path().join("other.sums");
+        std::fs::write(&path, "x\n").unwrap();
+        fixture.req.expect_sums = Some(path);
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
         assert_eq!(fixture.token_opened(), 0);
     }
 }
