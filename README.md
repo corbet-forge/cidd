@@ -241,7 +241,7 @@ A permit target says where its release files are fetched from (`source`):
 |---|---|---|
 | `spool` | a local directory given with `--bundle-dir` (and `--bundle-owner`), holding `release.json`, `SHA256SUMS` and `bundle.tar.gz` for exactly one commit and program | **the strictest source, where a host unit pair exists** (below): no job token can touch what is delivered |
 | `package` (default) | the generic package registry, `owner/program/commit/<file>` | strict: only the holder of the package-write token writes there |
-| `release` | the assets of the forge release **`delivery-<program>-<commit>`** of the delivered repository, named `release.json`, `SHA256SUMS` and `bundle.tar.gz` | **the declared weaker option, for a deployment without a host unit**: releases created by the pipeline job with its own token, which can write releases but not generic packages. It comes with the `sums` field, the `release-sums` status binding and `release_authors` below |
+| `release` | the assets of the forge release **`delivery-<program>-<commit>`** of the delivered repository, named `release.json`, `SHA256SUMS` and `bundle.tar.gz` | **the declared weaker option, for a deployment without a host unit**: releases created by the pipeline job with its own token, which can write releases but not generic packages. It comes with the `sums` field, the `release-sums/<tag>` status binding and `release_authors` below |
 
 **The pair of units behind `spool`.** A *build unit* holds no credential: it re-checks the gates itself (the commit is on
 `main`, signed by an allowed key, with every required CI status green), builds into a spool only it can write, and
@@ -252,7 +252,7 @@ root or by `--bundle-owner` (a numeric uid, or a name found in `/etc/passwd`: an
 found, and the run fails closed, so give its uid) and is not writable by group or others (a
 sticky parent such as `/tmp` is accepted); and each file is a regular file with a single link. The file that was
 checked is the file that is read (same device and inode). A spool is trusted by who owns it, so `--expect-sums` is not
-required for it (it is honoured when given), and no `release-sums` status is needed; the gates, the sums, `release.json`
+required for it (it is honoured when given), and no `release-sums/<tag>` status is needed; the gates, the sums, `release.json`
 (commit, program, Worker) and the bindings are all checked before the token is read.
 
 For `release`, `cidd` looks the release up by tag (`GET /repos/{owner}/{repo}/releases/tags/<tag>`) before each of
@@ -300,9 +300,11 @@ release's own `SHA256SUMS` is the reference (a host unit has no channel for outs
 When `--expect-sums` is given it is always honoured, whatever the permit says.
 
 **The tamper-evident binding (`source = "release"` always).** The release job records the digest of the `SHA256SUMS`
-it published as a commit status on the delivered commit: context `release-sums` (fixed), state `success`,
-description `sha256:<64 lower-case hex digits of the SHA256SUMS bytes>`. `cidd` requires that **every** status of that
-context on the commit carries the digest of the `SHA256SUMS` it fetched, and that at least one is `success`; none, a
+it published as a commit status on the delivered commit: context **`release-sums/<tag>`** (the release's own tag, here `release-sums/delivery-<program>-<commit>`), state
+`success`, description `sha256:<64 lower-case hex digits of the SHA256SUMS bytes>`. One commit can hold several releases
+(several programs, a binary release and a Worker delivery); each is bound under its own tag's context and `cidd` reads only
+the context of the tag it delivers, so a status of another release is none of its business. `cidd` requires that **every**
+status of that context on the commit carries the digest of the `SHA256SUMS` it fetched, and that at least one is `success`; none, a
 conflicting one, or none `success` refuses the delivery (journal step `sums_binding`). Statuses cannot be deleted on
 the forge, so a later replacement of the release can only add a conflicting status and the delivery is refused:
 this is **tamper-evident, not tamper-proof**, because the same job token can write both the release and the status. A status list that may be incomplete is refused, since a conflicting status could have been pushed off it: `cidf` says so itself (`truncated`, reading stopped with a next page left, and the forge's `X-Total-Count` larger than the rows read), and a list of 1000 entries (the most `cidf` reads) is refused as a fallback.

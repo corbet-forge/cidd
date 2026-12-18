@@ -481,8 +481,16 @@ pub fn check_statuses(
     Ok(Ok(latest.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)))
 }
 
-/// The fixed commit status context under which the release job records the digest of the release's `SHA256SUMS`.
-pub const RELEASE_SUMS_CONTEXT: &str = "release-sums";
+/// The prefix of the commit status context under which the release job records the digest of the release's `SHA256SUMS`;
+/// the release's own tag follows the slash.
+pub const RELEASE_SUMS_PREFIX: &str = "release-sums/";
+
+/// The context of the release `tag`: `release-sums/<tag>` (for a delivery, `release-sums/delivery-<program>-<commit>`). One
+/// commit can hold several releases; each is bound under its own context, and `cidd` reads only the one of the tag it
+/// delivers.
+pub fn release_sums_context(tag: &str) -> String {
+    format!("{RELEASE_SUMS_PREFIX}{tag}")
+}
 
 /// The description of a `release-sums` status: `sha256:` and the lower-case hex SHA-256 of the `SHA256SUMS` bytes.
 pub fn release_sums_description(digest: &str) -> String {
@@ -490,8 +498,8 @@ pub fn release_sums_description(digest: &str) -> String {
 }
 
 /// The tamper-evident binding of a release to the run that was green: the release job wrote a status
-/// `release-sums` on the delivered commit whose description is the digest of the `SHA256SUMS` it published.
-/// Every status of that context on the commit must carry the same digest and it must equal the digest of the
+/// `release-sums/<tag>` on the delivered commit whose description is the digest of the `SHA256SUMS` it published.
+/// Every status of the context of this release's `tag` on the commit must carry the same digest and it must equal the digest of the
 /// `SHA256SUMS` cidd fetched, and at least one must be `success`. A statuses cannot be deleted on the forge, so a
 /// later replacement of the release can only add a conflicting status: tamper-evident, not tamper-proof (the same
 /// job token can write both).
@@ -499,9 +507,11 @@ pub fn check_release_sums(
     api: &dyn Api,
     repo: &RepoId,
     commit: &str,
+    tag: &str,
     digest: &str,
 ) -> Result<std::result::Result<(), Refusal>> {
     let wanted = release_sums_description(digest);
+    let context = release_sums_context(tag);
     let listing = api.statuses_listing(repo, commit)?;
     if let Err(refusal) = status_list_is_complete(&listing, commit) {
         return Ok(Err(refusal));
@@ -509,14 +519,11 @@ pub fn check_release_sums(
     let statuses = listing.items;
     let mut any_success = false;
     let mut seen = 0usize;
-    for status in statuses
-        .iter()
-        .filter(|s| s.context == RELEASE_SUMS_CONTEXT)
-    {
+    for status in statuses.iter().filter(|s| s.context == context) {
         seen += 1;
         if status.description.trim() != wanted {
             return Ok(Err(Refusal(format!(
-                "a status {RELEASE_SUMS_CONTEXT:?} of commit {} says {:?}, not the digest of the release's SHA256SUMS ({wanted})",
+                "a status {context:?} of commit {} says {:?}, not the digest of the release's SHA256SUMS ({wanted})",
                 short(commit),
                 status.description
             ))));
@@ -527,13 +534,13 @@ pub fn check_release_sums(
     }
     if seen == 0 {
         return Ok(Err(Refusal(format!(
-            "commit {} has no status {RELEASE_SUMS_CONTEXT:?}: the release job did not record its SHA256SUMS",
+            "commit {} has no status {context:?}: the release job did not record its SHA256SUMS",
             short(commit)
         ))));
     }
     if !any_success {
         return Ok(Err(Refusal(format!(
-            "no status {RELEASE_SUMS_CONTEXT:?} of commit {} is success",
+            "no status {context:?} of commit {} is success",
             short(commit)
         ))));
     }

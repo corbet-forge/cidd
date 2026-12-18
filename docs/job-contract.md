@@ -14,7 +14,7 @@ deployed yet; this page is what it and the pipeline must provide. The behaviour 
 
 `cidd` accepts the spool only if the path has no symlink, the directory, its parents and the three files are owned by
 root or the build unit's account and not writable by group or others (a sticky parent is accepted), and each file is a
-regular file with one link. `source = "release"` (forge release assets, with the `sums`, `release-sums` and
+regular file with one link. `source = "release"` (forge release assets, with the `sums`, `release-sums/<tag>` and
 `release_authors` settings) is the declared weaker option for a deployment without a host unit; `source = "package"`
 is strict. Ranking: **spool** (strictest: no job token can touch what is delivered) > **package** (only the
 package-token holder writes) > **release** (weaker: every workflow run of the repository may write releases).
@@ -110,8 +110,10 @@ cut list or a forge total beyond the rows read, and 1000 or more rows are refuse
 hide behind junk).
 
 **The binding the release job must write (`source = "release"`).** After it publishes the release, the job sets a commit
-status on the delivered commit: context **`release-sums`**, state `success`, description
-**`sha256:<lower-case hex SHA-256 of the SHA256SUMS bytes>`** (for example `sha256:9f86d081...`, 64 hex digits). `cidd`
+status on the delivered commit: context **`release-sums/<tag>`** (the release's own tag, here
+`release-sums/delivery-<program>-<40 hex commit>`; at most 255 characters), state `success`, description
+**`sha256:<lower-case hex SHA-256 of the SHA256SUMS bytes>`** (for example `sha256:9f86d081...`, 64 hex digits). One commit can hold several releases, each bound under its own
+tag's context; `cidd` reads only the context of the tag it delivers and ignores the others. `cidd`
 requires every status of that context on the commit to carry the digest of the `SHA256SUMS` it fetched, and at least
 one to be `success`. Statuses cannot be deleted on the forge, so a later replacement of the release can only add a
 conflicting status and the delivery is refused: **tamper-evident, not tamper-proof**, because the same job token can

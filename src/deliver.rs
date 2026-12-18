@@ -1159,15 +1159,21 @@ where
     r.ok("release", release_detail);
 
     // The tamper-evident binding: the release job recorded the digest of the SHA256SUMS it published as the
-    // `release-sums` status of this commit; any conflicting status, or none, refuses (a release in the forge can
+    // `release-sums/<tag>` status of this commit; any conflicting status, or none, refuses (a release in the forge can
     // be rewritten by the job token, so the digest on the commit is what a later replacement would contradict).
     if permit.source == permit::ReleaseOrigin::Release {
-        match guard::check_release_sums(deps.api, &req.repo, &req.commit, &release.sums_digest) {
+        match guard::check_release_sums(
+            deps.api,
+            &req.repo,
+            &req.commit,
+            &asset_source.tag,
+            &release.sums_digest,
+        ) {
             Ok(Ok(())) => r.ok(
                 "sums_binding",
                 format!(
                     "the status {:?} of the commit records sha256:{}",
-                    guard::RELEASE_SUMS_CONTEXT,
+                    guard::release_sums_context(&asset_source.tag),
                     &release.sums_digest[..12]
                 ),
             ),
@@ -2144,10 +2150,16 @@ class_name = "Room"
         }
     }
 
+    /// A `release-sums/<tag>` status of the release the fixture delivers.
     fn sums_status(description: &str, state: StatusState) -> CommitStatus {
+        sums_status_of(&format!("delivery-site-{COMMIT}"), description, state)
+    }
+
+    /// A `release-sums/<tag>` status of the release `tag`.
+    fn sums_status_of(tag: &str, description: &str, state: StatusState) -> CommitStatus {
         CommitStatus {
             state,
-            context: "release-sums".into(),
+            context: guard::release_sums_context(tag),
             description: description.into(),
             target_url: None,
             created: "2026-12-17T00:00:00Z".into(),
@@ -5488,7 +5500,10 @@ class_name = "Room"
             .find(|s| s.step == "sums_binding")
             .unwrap();
         assert!(
-            step.ok && step.detail.contains("release-sums"),
+            step.ok
+                && step
+                    .detail
+                    .contains(&format!("release-sums/delivery-site-{COMMIT}")),
             "{}",
             step.detail
         );
@@ -5560,6 +5575,48 @@ class_name = "Room"
             ],
         );
         assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
+    }
+
+    #[test]
+    fn only_the_context_of_the_delivered_tag_counts_whatever_the_commit_also_carries() {
+        // One commit holds several releases, each bound under its own tag: another release's status, right or wrong, is
+        // none of this delivery's business.
+        let other = format!("delivery-other-{COMMIT}");
+        let fixture = release_source_fixture();
+        let right = format!("sha256:{}", sums_digest(&fixture));
+        let wrong = format!("sha256:{}", "0".repeat(64));
+        set_release_sums(
+            &fixture,
+            vec![
+                sums_status_of(&other, &wrong, StatusState::Success),
+                sums_status(&right, StatusState::Success),
+            ],
+        );
+        assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "delivered");
+        // The right digest under ANOTHER tag's context does not stand in for this release's own status.
+        let fixture = release_source_fixture();
+        let right = format!("sha256:{}", sums_digest(&fixture));
+        set_release_sums(
+            &fixture,
+            vec![sums_status_of(&other, &right, StatusState::Success)],
+        );
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "sums_binding")
+            .unwrap();
+        assert!(step.detail.contains("did not record"), "{}", step.detail);
+        assert_eq!(fixture.token_opened(), 0);
+        // The old fixed context is no longer read either.
+        let fixture = release_source_fixture();
+        let right = format!("sha256:{}", sums_digest(&fixture));
+        let mut old = sums_status(&right, StatusState::Success);
+        old.context = "release-sums".into();
+        set_release_sums(&fixture, vec![old]);
+        assert_eq!(fixture.run(&noop).unwrap().journal.outcome, "failed");
     }
 
     #[test]
