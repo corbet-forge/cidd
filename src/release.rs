@@ -165,15 +165,15 @@ impl Download for HttpDownload {
 }
 
 /// Fetch `release.json`, `SHA256SUMS` and `bundle.tar.gz` from the generic package registry, verify them and
-/// unpack the bundle into a fresh temp dir. `expect_sums` is the `SHA256SUMS` the release job of the same commit
-/// produced; see [`verify_expected_sums`].
+/// unpack the bundle into a fresh temp dir. `expect_sums`, when given, is the `SHA256SUMS` the release job of the
+/// same commit produced; see [`verify_expected_sums`].
 pub fn fetch_and_unpack(
     api: &dyn Api,
     owner: &str,
     program: &str,
     commit: &str,
     worker: &str,
-    expect_sums: &Path,
+    expect_sums: Option<&Path>,
 ) -> Result<Release> {
     let source = PackageSource {
         api,
@@ -185,20 +185,27 @@ pub fn fetch_and_unpack(
 }
 
 /// Fetch the three files from `source`, verify them and unpack the bundle. The sums come first and must be the
-/// release job's own (`expect_sums`) before anything else is downloaded; `release.json` and the bundle are then
+/// release job's own (`expect_sums`, when given) before anything else is downloaded; `release.json` and the bundle are then
 /// held to those sums, so a file replaced at the source after the sums were read fails its hash.
 pub fn fetch_and_unpack_from(
     source: &dyn ReleaseSource,
     program: &str,
     commit: &str,
     worker: &str,
-    expect_sums: &Path,
+    expect_sums: Option<&Path>,
 ) -> Result<Release> {
     let sums_bytes = source.get("SHA256SUMS")?;
-    verify_expected_sums_file(expect_sums, &sums_bytes)?;
+    if let Some(path) = expect_sums {
+        verify_expected_sums_file(path, &sums_bytes)?;
+    }
     let release_bytes = source.get("release.json")?;
     let bundle_bytes = source.get("bundle.tar.gz")?;
-    verify_expected_sums(expect_sums, &release_bytes, &sums_bytes, &bundle_bytes)?;
+    if let Some(path) = expect_sums {
+        verify_expected_sums(path, &release_bytes, &sums_bytes, &bundle_bytes)?;
+    }
+    // Without `expect_sums` the release's own `SHA256SUMS` is the reference: `verify_and_unpack` holds
+    // `release.json` and the bundle to it. Whoever can write the release can then replace all three
+    // consistently (see the README, "What the release's source proves").
     verify_and_unpack(
         &release_bytes,
         &sums_bytes,
@@ -1142,7 +1149,7 @@ mod tests {
             .collect(),
         };
         let fetched =
-            fetch_and_unpack(&api, "owner", "site", &commit(), "site", &expected).unwrap();
+            fetch_and_unpack(&api, "owner", "site", &commit(), "site", Some(&expected)).unwrap();
         assert!(fetched.dir.path().join("assets/index.html").is_file());
     }
 
@@ -1168,7 +1175,7 @@ mod tests {
             .into_iter()
             .collect(),
         };
-        let err = fetch_and_unpack(&api, "owner", "site", &commit(), "site", &expected)
+        let err = fetch_and_unpack(&api, "owner", "site", &commit(), "site", Some(&expected))
             .err()
             .unwrap()
             .to_string();

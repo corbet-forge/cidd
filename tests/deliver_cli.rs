@@ -59,14 +59,13 @@ fn the_operator_options_are_gone() {
 }
 
 #[test]
-fn the_sums_of_the_release_are_required() {
+fn the_sums_of_the_release_job_are_an_option_not_a_requirement() {
+    // Without --expect-sums the run is not a usage error: it goes on to read its environment.
     let output = base("deliver").output().unwrap();
     assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("--expect-sums"),
-        "{}",
-        stderr(&output)
-    );
+    let text = stderr(&output);
+    assert!(!text.contains("--expect-sums"), "{text}");
+    assert!(text.contains("GIT_SSH_COMMAND"), "{text}");
 }
 
 #[test]

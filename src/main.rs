@@ -98,9 +98,10 @@ struct DeliverArgs {
     /// Upload and stop without staging, verifying, promoting or writing a journal.
     #[arg(long)]
     dry_run: bool,
-    /// The SHA256SUMS of the same commit's release, as the release job published them.
+    /// The SHA256SUMS the release job of the same commit produced, held by something other than the release (job
+    /// mode and tests). Without it the release's own SHA256SUMS is the reference.
     #[arg(long)]
-    expect_sums: PathBuf,
+    expect_sums: Option<PathBuf>,
 }
 
 #[derive(Args)]

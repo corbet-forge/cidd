@@ -10,7 +10,7 @@ deployed yet; this page is what it and the pipeline must provide. The behaviour 
 | Step | Rule |
 |---|---|
 | build and test | in the job, which holds no provider token (no Cloudflare token, no package-write token, no `fetch` key besides ccid's own) |
-| release | created for the commit with the job token, as a **forge release `delivery-<program>-<commit>` of the product repository with the assets `release.json`, `SHA256SUMS` and `bundle.tar.gz`** (the job token can create releases and assets in its own repository, but cannot write generic packages); the permit then says `source = "release"` for the target. The `SHA256SUMS` must also reach the starter by a path a later edit of the release cannot change (a job output or artifact of the same run), because `cidd` compares the release's copy with it. Releases in the generic package registry (`source = "package"`, the default) stay supported |
+| release | created for the commit with the job token, as a **forge release `delivery-<program>-<commit>` of the product repository with the assets `release.json`, `SHA256SUMS` and `bundle.tar.gz`** (the job token can create releases and assets in its own repository, but cannot write generic packages); the permit then says `source = "release"` for the target. Releases in the generic package registry (`source = "package"`, the default) stay supported |
 | statuses | the release job's commit status is the one named in the permit's `required_statuses` (the context as Forgejo writes it, e.g. `ci / release (push)`); it must be `success` before the unit is started, and `cidd` checks it again |
 | start | the last step starts one unit instance per (commit, target). How is the pipeline's side (not decided yet); a rollback is the same start with `cidd rollback` |
 
@@ -22,7 +22,7 @@ place on `main`, its signature and the required statuses carry the guard.
 
 ```
 cidd deliver  --forge <https url> --repo <owner/name> --commit <40 lower hex> --target <name> --run <id>
-              --permit-repo <ssh://git@host[:port]/owner/name.git> --expect-sums <file>
+              --permit-repo <ssh://git@host[:port]/owner/name.git> [--expect-sums <file>]
               [--credentials-dir <dir>] [--deadline-secs <n=120>] [--dry-run]
 cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --target <name> --run <id>
               --permit-repo <ssh url> --to-version <version id> [--credentials-dir <dir>] [--deadline-secs <n>]
@@ -35,7 +35,7 @@ cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --
 | `--commit` | the commit of the release. A rollback: the commit of the current version (it names where the journal and status are written, not the version rolled back to) |
 | `--run` | unique per start (the journal is an immutable generic package file): for example the release's id plus the attempt |
 | `--permit-repo` | the product family's private declarations repository, as an `ssh://` URL (only that form is accepted) |
-| `--expect-sums` | the release's own `SHA256SUMS`, as a file the starter wrote from the run's own output (see above), not from the release being checked |
+| `--expect-sums` | **optional**. Only for a job-mode run or tests, where the sums come from something the release does not control. A unit has no such channel (see "What is trusted"), so it normally omits it and the release's own `SHA256SUMS` is the reference |
 | `--credentials-dir` | default `$CREDENTIALS_DIRECTORY` |
 
 ## Credentials and environment of the unit
@@ -59,13 +59,32 @@ cidd rollback --forge <https url> --repo <owner/name> --commit <40 lower hex> --
 5. every context in the permit's `required_statuses` is `success` on the commit (not for a rollback);
 6. the target has a permit row and its `first_activation` line;
 7. the declaration `.ci/delivery.toml` at the commit and its agreement with the permit;
-8. the release (from the source the permit names): its `SHA256SUMS` is byte-identical to `--expect-sums` (read
-   first, before anything else is downloaded), `release.json` and `bundle.tar.gz` match it, the release metadata and the bundle's files (size caps, no dotfiles, no links);
+8. the release (from the source the permit names; for `release` it exists, is not a draft and its creator is
+   recorded): `SHA256SUMS` is read first (and held to `--expect-sums` when that is given), `release.json` and
+   `bundle.tar.gz` match it, `release.json` names the same commit, program and Worker, the release metadata and the bundle's files (size caps, no dotfiles, no links);
 9. the bindings and settings of the release against the permit.
 
 A refusal in 1 to 5 sets a failure status `refused: <reason>` and writes no journal; a refusal in 6 to 9 writes a
 journal and a status. None of them reads the token file (a test runs each with an unreadable token file and checks
 that it was never opened).
+
+## What is trusted
+
+In the host-unit shape there is no trusted channel from the run to the unit: the request a job writes is an
+untrusted claim (the request directory is writable by every job of the runner account), so sums passed in a request
+file are no better than sums in the release. The unit therefore treats the request as a **pointer** (repository,
+commit, target) and derives or verifies everything else itself:
+
+| What | How |
+|---|---|
+| the commit is on `main`, signed by an allowed key, and has the required CI statuses green | the unit reads them from the forge with its own `forge-token` (gates 2, 4, 5) |
+| the permit | the declarations repository's `main`, over git and SSH (gate 3) |
+| `release.json`, `SHA256SUMS`, `bundle.tar.gz` | the release `delivery-<program>-<commit>`. **Whoever can write that repository's releases (its writers, and any job of that repository through the job token) can replace all three consistently, and the unit cannot tell.** That is the same set of people who can push to `main`, so no new party is trusted |
+| what the unit does bind | `release.json` names the same commit, program and Worker as the tag, the request and the permit; the files agree with each other; the release exists, is not a draft, and its creator is recorded in the journal's `source` step; and it is delivered only for a commit on `main`, signed and green |
+
+A tighter binding is possible but not built: the release job records the digest of `SHA256SUMS` as the description of
+a commit status on the `main` commit and the unit compares it. A status can be set by anyone with a write token, so
+it is the same trust set.
 
 ## The journal
 
@@ -84,8 +103,8 @@ release: a job can write release assets, so a journal there could be forged; the
 
 ## Open points
 
-- How the job starts the unit, and where the starter gets `--expect-sums` (a release asset of the commit's release;
-  `cidd` does not know the release's tag).
+- How the job starts the unit (the request is an untrusted pointer: repository, commit, target, run).
+- Whether the unit's account may allow-list release creators (today the creator is only recorded in the journal).
 - The fetch key for the declarations repository on the host: a credential file plus a pinned `known_hosts`.
 - The exact status context of the release job (`required_statuses`) as Forgejo names it.
 - The first real run (the pilot) checks: the forge token can set statuses and read the release; the package token

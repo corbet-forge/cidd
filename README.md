@@ -223,7 +223,7 @@ LoadCredential=forge-token:/etc/credstore/cidd/forge-token
 LoadCredential=package-token:/etc/credstore/cidd/package-token
 Environment=GIT_SSH_COMMAND=ssh -i %d/permit-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/cidd/known_hosts
 ExecStart=cidd deliver --forge https://forge.example --repo <owner/name> --commit <sha> --target <name> \
-  --run <id> --permit-repo ssh://git@<host>:<port>/<owner>/<declarations>.git --expect-sums <file>
+  --run <id> --permit-repo ssh://git@<host>:<port>/<owner>/<declarations>.git
 TimeoutStopSec=300
 ```
 
@@ -251,23 +251,52 @@ and the run ends `failed` before the token is read.
 journal stays a generic package file, written with the unit's package-write credential (`package-token`), which the
 job token does not have, and the commit status is set with the forge token.
 
+## What the release's source proves
+
+State the trust plainly: in the host-unit shape there is **no trusted channel from the pipeline run to the unit**.
+The request that starts the unit is written by a job, and every job of the runner account can write the request
+directory, so anything in a request (including a path to sums, or sums themselves) is an untrusted claim and no
+better than the release it describes.
+
+| What | Where it comes from | How far it is trusted |
+|---|---|---|
+| repository, commit, target | the request | **a pointer only**: the unit then derives and verifies everything it can itself |
+| the commit is the head of `main` or an ancestor of it; its SSH signature is verified by an allowed key; the required CI statuses on it are `success` | the forge, read with the unit's own `forge-token` | verified by the unit (gates 2, 4, 5); a request cannot fake them |
+| the permit (account, Worker, bindings, hosts, signers, activation) | the declarations repository's `main`, read with git over SSH | verified by the unit (gate 3); not from the request, not from the delivered repository |
+| `release.json`, `SHA256SUMS`, `bundle.tar.gz` | the release `delivery-<program>-<commit>` of the delivered repository (or the package registry) | **whoever can write that repository's releases can replace all three consistently, and the unit cannot tell.** That set is the repository's writers and any job of that repository through the job token, which is the same set of people who can push to `main`: no new party is trusted by this design |
+
+What the unit does bind, so that a release can only be delivered for the commit it claims:
+- `release.json` must name the same **commit**, **program** and **Worker** as the tag, the request and the permit
+  (`release program ... does not match`, `release commit ... does not match`);
+- the files must agree with each other: `release.json` and the bundle are held to the release's `SHA256SUMS`, and
+  every file of the bundle to `release.json`;
+- the release must exist, must not be a draft, and its **creator** (the account the forge reports) is recorded in
+  the journal's `source` step, so a delivery of a release created by an unexpected account is visible afterwards;
+- the bundle is delivered only for a commit that is on `main`, signed, and green.
+
+`--expect-sums <file>` is an option for a job-mode run and for tests, where the sums come from something the
+release does not control (for example another job's output). When it is given, `SHA256SUMS` is held to it first. When
+it is not given, the release's own `SHA256SUMS` is the reference and the journal says so.
+
+A cheaper tighter binding is possible but not built: the release job could record the digest of `SHA256SUMS` as the
+description of a commit status on the `main` commit, which the unit compares. A status can be set by anyone with a
+write token, so it is the same trust set as above.
+
 ## The run
 
 ```
 cidd deliver --forge <url> --repo <owner/name> --commit <40hex> --target <name> --run <id> \
-  --permit-repo <ssh url> --expect-sums <file> [--deadline-secs <n>] [--dry-run]
+  --permit-repo <ssh url> [--expect-sums <file>] [--deadline-secs <n>] [--dry-run]
 ```
 
 `--run` (letters, digits, `.`, `_`, `-`, at most 64) and `--target` are validated before anything else, including
-journal names. `--commit` must be exactly 40 lower-case hex characters. `--expect-sums` is required.
+journal names. `--commit` must be exactly 40 lower-case hex characters.
 
-`--expect-sums` is the `SHA256SUMS` file **of the release the pipeline job created for the same commit** (cidr
-writes lines for `release.json` and `bundle.tar.gz`); whoever starts the unit supplies it from that release, not from
-the package registry. `cidd` fetches `release.json`, `SHA256SUMS` and `bundle.tar.gz` of the commit
-from the forge's generic package registry (through `cidf`) and requires the registry's `SHA256SUMS` to be
-byte-identical to this file and the other two files to match its lines. The bytes delivered are therefore the
-bytes the release job published. The file must come from the release the job created, not from the package registry copy it is compared with, or
-the check proves nothing.
+`--expect-sums` is optional. When given, it is the `SHA256SUMS` file the release job of the same commit produced (cidr
+writes lines for `release.json` and `bundle.tar.gz`), held by something other than the release (job mode, tests): the
+release's `SHA256SUMS` must be byte-identical to it and the other two files must match its lines. Without it the
+release's own `SHA256SUMS` is the reference (`release.json` and the bundle are held to it, the bundle's files to
+`release.json`), and the journal says so. See "What the release's source proves" for what each case proves.
 
 ### Section (a): the gates, before the Cloudflare token is read
 
@@ -325,8 +354,8 @@ descriptions name the target or Worker, never the account id.
    note and never fails the run. This check, together with the unit's one-start-per-target instance, is what keeps two pushes in
    quick succession from delivering out of order.
 5. **release**: fetches `SHA256SUMS`, `release.json` and `bundle.tar.gz` (in that order) from the source the permit
-   names for the target (see "Where the release comes from"), requires `SHA256SUMS` to be the file given as
-   `--expect-sums` before downloading anything else, and verifies the other two against it and each other, and verifies the release metadata (`kind`, `program`, `commit`,
+   names for the target (see "Where the release comes from"), when `--expect-sums` is given requires `SHA256SUMS`
+   to be that file before downloading anything else, verifies the other two against it and each other, and verifies the release metadata (`kind`, `program`, `commit`,
    `worker_name`, bundle hash and size). Before unpacking anything it caps the declared files: at most 10000 files,
    128 MiB total (a generous second bound), 25 MiB per asset, and 64 MiB for the uncompressed files under `worker/`
    (per file and in total). The 64 MiB is Cloudflare's documented Worker size limit on the Free and the Paid plan

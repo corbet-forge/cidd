@@ -55,8 +55,9 @@ pub struct DeliverRequest {
     pub run: String,
     pub origin: Origin,
     pub dry_run: bool,
-    /// The `SHA256SUMS` of the same commit's release, as the release job published them.
-    pub expect_sums: PathBuf,
+    /// The `SHA256SUMS` the release job of the same commit produced, held by something other than the release
+    /// (job mode and tests). `None`: the release's own `SHA256SUMS` is the reference.
+    pub expect_sums: Option<PathBuf>,
     pub deadline_secs: u64,
     pub interrupt: Option<Arc<AtomicBool>>,
 }
@@ -1022,14 +1023,50 @@ where
     };
     let source: &dyn release::ReleaseSource = match permit.source {
         permit::ReleaseOrigin::Package => &package_source,
-        permit::ReleaseOrigin::Release => &asset_source,
+        permit::ReleaseOrigin::Release => {
+            // Who created the release is recorded in the journal; a draft is not a release.
+            match deps.facts.release(&req.repo, &asset_source.tag) {
+                Ok(Some(info)) if !info.draft => r.ok(
+                    "source",
+                    format!(
+                        "release {} of the delivered repository, created by {}{}",
+                        asset_source.tag,
+                        info.author,
+                        if req.expect_sums.is_some() {
+                            "; its SHA256SUMS is held to --expect-sums"
+                        } else {
+                            "; its own SHA256SUMS is the reference (no --expect-sums)"
+                        }
+                    ),
+                ),
+                Ok(Some(_)) => {
+                    r.fail(
+                        "source",
+                        format!("the release {} is a draft", asset_source.tag),
+                    );
+                    return r.failure("failed", None, None, "failed");
+                }
+                Ok(None) => {
+                    r.fail(
+                        "source",
+                        format!("there is no release {}", asset_source.tag),
+                    );
+                    return r.failure("failed", None, None, "failed");
+                }
+                Err(e) => {
+                    r.fail("source", e.to_string());
+                    return r.failure("failed", None, None, "failed");
+                }
+            }
+            &asset_source
+        }
     };
     let release = match release::fetch_and_unpack_from(
         source,
         &target.program,
         &req.commit,
         &permit.worker,
-        &req.expect_sums,
+        req.expect_sums.as_deref(),
     ) {
         Ok(release) => release,
         Err(e) => {
@@ -2067,6 +2104,7 @@ class_name = "Room"
     struct FakeFacts {
         branches: Mutex<HashMap<String, BranchInfo>>,
         signatures: Mutex<HashMap<String, CommitSignature>>,
+        releases: Mutex<HashMap<String, guard::ReleaseInfo>>,
     }
 
     impl FakeFacts {
@@ -2087,9 +2125,18 @@ class_name = "Room"
                     fingerprint: Some(FINGERPRINT.to_owned()),
                 },
             );
+            let mut releases = HashMap::new();
+            releases.insert(
+                format!("delivery-site-{COMMIT}"),
+                guard::ReleaseInfo {
+                    author: "job-token-identity".into(),
+                    draft: false,
+                },
+            );
             Self {
                 branches: Mutex::new(branches),
                 signatures: Mutex::new(signatures),
+                releases: Mutex::new(releases),
             }
         }
         fn set_head(&self, repo: &str, head: &str) {
@@ -2122,6 +2169,10 @@ class_name = "Room"
                 .unwrap()
                 .get(&format!("{repo}@{name}"))
                 .cloned())
+        }
+
+        fn release(&self, _repo: &RepoId, tag: &str) -> Result<Option<guard::ReleaseInfo>> {
+            Ok(self.releases.lock().unwrap().get(tag).cloned())
         }
 
         fn commit_signature(&self, _repo: &RepoId, sha: &str) -> Result<CommitSignature> {
@@ -2594,7 +2645,7 @@ class_name = "Room"
                     git_ref: Some("refs/heads/main".to_owned()),
                 },
                 dry_run,
-                expect_sums: sums_path,
+                expect_sums: Some(sums_path),
                 deadline_secs: 120,
                 interrupt: Some(interrupt.clone()),
             };
@@ -2656,7 +2707,7 @@ class_name = "Room"
             // The default sums stand for the release job's own SHA256SUMS: they follow a test's re-seeded
             // release. A test that sets its own sums file keeps it unchanged.
             let default_sums = self.root.path().join("expected.sums");
-            if self.req.expect_sums == default_sums {
+            if self.req.expect_sums.as_deref() == Some(default_sums.as_path()) {
                 expect_sums_file(&self.api, &default_sums);
             }
             let elapsed = Mutex::new(Duration::ZERO);
@@ -3596,7 +3647,7 @@ class_name = "Room"
         );
         let path = fixture.root.path().join("build-SHA256SUMS");
         expect_sums_file(&fixture.api, &path);
-        fixture.req.expect_sums = path;
+        fixture.req.expect_sums = Some(path);
         let result = fixture.run(&noop).unwrap();
         assert!(result.ok);
         assert_eq!(result.journal.outcome, "delivered");
@@ -3616,7 +3667,7 @@ class_name = "Room"
         let mut bundle = fixture.api.file_bytes("bundle.tar.gz");
         bundle[0] ^= 1;
         fixture.api.seed("bundle.tar.gz", bundle);
-        fixture.req.expect_sums = path;
+        fixture.req.expect_sums = Some(path);
         let result = fixture.run(&noop).unwrap();
         assert!(!result.ok);
         assert_eq!(result.journal.outcome, "failed");
@@ -3651,7 +3702,7 @@ class_name = "Room"
         let mut sums = fixture.api.file_bytes("SHA256SUMS");
         sums.extend_from_slice(b"\n");
         std::fs::write(&path, sums).unwrap();
-        fixture.req.expect_sums = path;
+        fixture.req.expect_sums = Some(path);
         let result = fixture.run(&noop).unwrap();
         assert!(!result.ok);
         assert_eq!(result.journal.outcome, "failed");
@@ -3681,7 +3732,7 @@ class_name = "Room"
             identity_ok_responder,
             false,
         );
-        fixture.req.expect_sums = fixture.root.path().join("absent");
+        fixture.req.expect_sums = Some(fixture.root.path().join("absent"));
         let result = fixture.run(&noop).unwrap();
         assert!(!result.ok);
         assert_eq!(result.journal.outcome, "failed");
@@ -4781,7 +4832,7 @@ class_name = "Room"
                 |f| {
                     let path = f.root.path().join("other.sums");
                     std::fs::write(&path, "x\n").unwrap();
-                    f.req.expect_sums = path;
+                    f.req.expect_sums = Some(path);
                 },
                 "failed",
             ),
@@ -4904,7 +4955,7 @@ class_name = "Room"
             "0000000000000000000000000000000000000000000000000000000000000000  release.json\n",
         )
         .unwrap();
-        fixture.req.expect_sums = path;
+        fixture.req.expect_sums = Some(path);
         let result = fixture.run(&noop).unwrap();
         assert_eq!(result.journal.outcome, "failed");
         let step = result
@@ -5044,5 +5095,129 @@ class_name = "Room"
         *fixture.api.ci.lock().unwrap() = statuses;
         let result = fixture.run(&noop).unwrap();
         assert_eq!(result.journal.outcome, "delivered");
+    }
+
+    // ---- what the release's source proves ----
+
+    #[test]
+    fn without_expect_sums_the_releases_own_sums_are_the_reference_and_the_journal_says_so() {
+        let mut fixture = release_source_fixture();
+        fixture.req.expect_sums = None;
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "source")
+            .unwrap();
+        assert!(step.ok);
+        assert!(
+            step.detail.contains("created by job-token-identity"),
+            "{}",
+            step.detail
+        );
+        assert!(
+            step.detail.contains("own SHA256SUMS is the reference"),
+            "{}",
+            step.detail
+        );
+    }
+
+    #[test]
+    fn a_release_replaced_consistently_is_delivered_without_expect_sums_and_refused_with_it() {
+        // The stated limit: whoever can write the release can replace release.json, SHA256SUMS and the bundle
+        // together, and a unit with no other copy of the sums cannot tell. The same people can push to main.
+        let fixture = release_source_fixture();
+        let original_sums = fixture.root.path().join("original.sums");
+        expect_sums_file(&fixture.api, &original_sums);
+        let mut wrangler = default_wrangler("site");
+        wrangler["vars"] = json!({"PUBLIC": "replaced"});
+        seed_release_with(&fixture.api, "site", wrangler, json!(false));
+
+        let mut without = release_source_fixture();
+        without.req.expect_sums = None;
+        let mut wrangler = default_wrangler("site");
+        wrangler["vars"] = json!({"PUBLIC": "replaced"});
+        seed_release_with(&without.api, "site", wrangler, json!(false));
+        let result = without.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "delivered");
+
+        let mut with = fixture;
+        with.req.expect_sums = Some(original_sums);
+        let result = with.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        assert_eq!(with.token_opened(), 0);
+    }
+
+    #[test]
+    fn a_release_json_for_another_commit_or_program_is_refused_whatever_the_sums_say() {
+        for (field, value) in [("commit", "f".repeat(40)), ("program", "other".to_owned())] {
+            let mut fixture = release_source_fixture();
+            fixture.req.expect_sums = None;
+            // A consistent release (its own sums match) whose release.json names something else.
+            let bundle = fixture.api.file_bytes("bundle.tar.gz");
+            let mut release_json: serde_json::Value =
+                serde_json::from_slice(&fixture.api.file_bytes("release.json")).unwrap();
+            release_json[field] = json!(value);
+            let release_bytes = release_json.to_string().into_bytes();
+            let sums = format!(
+                "{}  release.json\n{}  bundle.tar.gz\n",
+                release::sha256_hex(&release_bytes),
+                release::sha256_hex(&bundle)
+            );
+            fixture.api.seed("release.json", release_bytes);
+            fixture.api.seed("SHA256SUMS", sums.into_bytes());
+            let result = fixture.run(&noop).unwrap();
+            assert_eq!(result.journal.outcome, "failed", "{field}");
+            let step = result
+                .journal
+                .steps
+                .iter()
+                .find(|s| s.step == "release")
+                .unwrap();
+            assert!(step.detail.contains(field), "{field}: {}", step.detail);
+            assert_eq!(fixture.token_opened(), 0, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_draft_release_is_refused_before_anything_is_downloaded() {
+        let fixture = release_source_fixture();
+        fixture.facts.releases.lock().unwrap().clear();
+        let result = fixture.run(&noop).unwrap();
+        assert_eq!(result.journal.outcome, "failed");
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "source")
+            .unwrap();
+        assert!(
+            step.detail.contains("there is no release delivery-site-"),
+            "{}",
+            step.detail
+        );
+        assert!(fixture.download.served().is_empty());
+        assert_eq!(fixture.token_opened(), 0);
+
+        let fixture = release_source_fixture();
+        fixture.facts.releases.lock().unwrap().insert(
+            tag(),
+            guard::ReleaseInfo {
+                author: "someone".into(),
+                draft: true,
+            },
+        );
+        let result = fixture.run(&noop).unwrap();
+        let step = result
+            .journal
+            .steps
+            .iter()
+            .find(|s| s.step == "source")
+            .unwrap();
+        assert!(step.detail.contains("is a draft"), "{}", step.detail);
+        assert!(fixture.download.served().is_empty());
+        assert_eq!(fixture.token_opened(), 0);
     }
 }

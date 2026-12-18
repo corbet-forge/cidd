@@ -63,6 +63,17 @@ pub trait ForgeFacts {
     fn branch(&self, repo: &RepoId, name: &str) -> Result<Option<BranchInfo>>;
     /// The signature of the commit `sha`.
     fn commit_signature(&self, repo: &RepoId, sha: &str) -> Result<CommitSignature>;
+    /// The release with tag `tag`; `None` when there is none.
+    fn release(&self, repo: &RepoId, tag: &str) -> Result<Option<ReleaseInfo>>;
+}
+
+/// What the forge says about a release itself (not its files).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    /// The login of the account that created the release (the job token's identity or a writer).
+    pub author: String,
+    /// A draft is not published.
+    pub draft: bool,
 }
 
 /// [`ForgeFacts`] over Forgejo's REST API.
@@ -132,6 +143,29 @@ impl ForgeFacts for ForgejoFacts {
                     })?
                     .to_ascii_lowercase();
                 Ok(Some(BranchInfo { head }))
+            }
+            404 => Ok(None),
+            _ => Err(failure(&answer)),
+        }
+    }
+
+    fn release(&self, repo: &RepoId, tag: &str) -> Result<Option<ReleaseInfo>> {
+        let answer = self.get(&format!(
+            "/repos/{}/releases/tags/{}",
+            repo_path(repo),
+            cidf::url::encode(tag)
+        ))?;
+        match answer.status {
+            200 => {
+                let body = answer.json()?;
+                let author = body
+                    .pointer("/author/login")
+                    .or_else(|| body.pointer("/author/username"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+                Ok(Some(ReleaseInfo { author, draft }))
             }
             404 => Ok(None),
             _ => Err(failure(&answer)),
@@ -999,5 +1033,40 @@ mod tests {
         let missing = Fixed(PermitFile { head, bytes: None });
         let err = read_permit(&missing, &repo()).unwrap_err().to_string();
         assert!(err.contains("delivery/repo.toml"), "{err}");
+    }
+
+    #[test]
+    fn a_release_is_read_by_tag_with_its_author_and_draft_flag() {
+        let (facts, http) = facts(
+            200,
+            r#"{"tag_name":"delivery-site-abc","draft":false,"author":{"login":"actions-bot"}}"#,
+        );
+        let info = facts
+            .release(&repo(), "delivery-site-abc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            info,
+            ReleaseInfo {
+                author: "actions-bot".into(),
+                draft: false
+            }
+        );
+        assert_eq!(
+            http.seen.lock().unwrap()[0].url,
+            "https://forge.example/api/v1/repos/owner/repo/releases/tags/delivery-site-abc"
+        );
+        let (draft, _) = facts_with_body(200, r#"{"draft":true}"#);
+        let info = draft.release(&repo(), "t").unwrap().unwrap();
+        assert!(info.draft);
+        assert_eq!(info.author, "unknown");
+        let (missing, _) = facts_with_body(404, "{}");
+        assert_eq!(missing.release(&repo(), "t").unwrap(), None);
+        let (broken, _) = facts_with_body(500, "{}");
+        assert!(broken.release(&repo(), "t").is_err());
+    }
+
+    fn facts_with_body(status: u16, body: &str) -> (ForgejoFacts, Arc<Canned>) {
+        facts(status, body)
     }
 }
