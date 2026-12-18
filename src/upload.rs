@@ -31,8 +31,14 @@ const BASE: &str = "https://api.cloudflare.com/client/v4";
 /// wrangler lines 15276-15278 and 62821: maximum size of one static asset file.
 const MAX_ASSET_SIZE: u64 = 26_214_400;
 
-/// Cloudflare's compressed code limit is 10 MiB; refuse any single module over that size.
-const MAX_MODULE_SIZE: u64 = 10 * 1024 * 1024;
+/// The size limit of one Worker: 64 MiB, uncompressed, on the Free and the Paid plan.
+///
+/// Source: Cloudflare's "Workers limits" page, https://developers.cloudflare.com/workers/platform/limits/ (read
+/// 2026-12-18): "Worker size (uncompressed): 64 MiB", and "There is no compressed size limit. Only the
+/// uncompressed bundle size counts. The gzip value is shown for reference but is not a limit." The page says
+/// nothing about source maps, so cidd counts every file under `worker/`, `.map` files included (the conservative
+/// reading). An earlier version of cidd assumed a 10 MiB compressed limit; the page no longer says that.
+pub const MAX_WORKER_SIZE: u64 = 64 * 1024 * 1024;
 
 /// For `wrangler versions upload`, `keepSecrets` is always true (line 71795) and `keepVars` defaults
 /// to false (line 106576 with the `--keep-vars` default at lines 123099-123103). Lines 63576-63588
@@ -191,13 +197,20 @@ fn collect_modules(worker_dir: &Path) -> Result<Vec<ModuleFile>> {
     }
     let files = walk_regular_files(worker_dir)?;
     let mut modules = Vec::with_capacity(files.len());
+    let mut total = 0u64;
     for relative in files {
         let name = path_to_slash(&relative)?;
         let path = worker_dir.join(&relative);
         let size = fs::symlink_metadata(&path)?.len();
-        if size > MAX_MODULE_SIZE {
+        if size > MAX_WORKER_SIZE {
             return Err(Error::Input(format!(
-                "module {name} is {size} bytes, over the {MAX_MODULE_SIZE} byte limit"
+                "module {name} is {size} bytes, over the {MAX_WORKER_SIZE} byte limit"
+            )));
+        }
+        total = total.saturating_add(size);
+        if total > MAX_WORKER_SIZE {
+            return Err(Error::Input(format!(
+                "the modules under worker/ are more than the {MAX_WORKER_SIZE} byte Worker size limit (source maps included)"
             )));
         }
         let content_type = module_content_type(&path);
@@ -1683,7 +1696,7 @@ mod tests {
         write_file(work.path(), "worker/big.js", b"");
         let big = work.path().join("worker/big.js");
         let file = fs::File::create(&big).unwrap();
-        file.set_len(MAX_MODULE_SIZE + 1).unwrap();
+        file.set_len(MAX_WORKER_SIZE + 1).unwrap();
         drop(file);
 
         let http = FakeHttp::new(|_| panic!("no HTTP request expected"));
@@ -1706,9 +1719,40 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("big.js"), "{error}");
-        assert!(error.contains("10485760"), "{error}");
+        assert!(error.contains("67108864"), "{error}");
         assert!(error.contains("limit"), "{error}");
         assert!(!error.contains("api-token-module-oversize"), "{error}");
+        assert!(http.requests().is_empty());
+    }
+
+    #[test]
+    fn modules_that_add_up_to_more_than_the_worker_limit_are_refused_without_requests() {
+        let work = tempfile::tempdir().unwrap();
+        for name in ["worker/a.js", "worker/a.js.map"] {
+            write_file(work.path(), name, b"");
+            let file = fs::File::create(work.path().join(name)).unwrap();
+            file.set_len(MAX_WORKER_SIZE / 2 + 1).unwrap();
+        }
+        let http = FakeHttp::new(|_| panic!("no HTTP request expected"));
+        let token = Secret::new("api-token-total");
+        let flags: Vec<String> = Vec::new();
+        let bindings: Vec<Binding> = Vec::new();
+        let req = VersionUpload {
+            account: "acct123",
+            script: "site",
+            dir: work.path(),
+            main_module: Some("a.js"),
+            compatibility_date: "2026-12-01",
+            compatibility_flags: &flags,
+            bindings: &bindings,
+            assets_config: None,
+            tag: "tag",
+            message: "message",
+        };
+        let error = upload_version(http.as_ref(), &token, &req)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("source maps included"), "{error}");
         assert!(http.requests().is_empty());
     }
 }

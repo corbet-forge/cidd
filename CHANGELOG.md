@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed: the Worker size cap follows the platform (2026-12-18)
+
+- The 10 MiB uncompressed cap on `worker/` is replaced by Cloudflare's documented Worker size limit, 64 MiB
+  uncompressed (Free and Paid; "there is no compressed size limit"), counting source maps. Per module and in total,
+  in the release check and again in the uploader. The 128 MiB release total stays as the generous second bound.
+
 ### Changed: delivery has one mode, a job of the repository's pipeline (2026-12-18)
 
 `cidd` is the same program; only its host changes. Delivery runs as a job rendered by `ccid` on a push to `main`

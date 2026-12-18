@@ -11,14 +11,17 @@ use std::path::{Component, Path, PathBuf};
 
 /// Limits checked against `release.json` before anything is unpacked or read into memory.
 ///
-/// Cloudflare's own limits are 25 MiB per static asset and 10 MiB compressed code for a Worker.
-/// The bundle is read from a self-described `release.json`, so cidd bounds the declared sizes
-/// first: at most 10000 files, 128 MiB in total, 25 MiB per file, and 10 MiB in total for the
-/// uncompressed files under `worker/` (a conservative check for the compressed code limit).
+/// Cloudflare's documented limits (https://developers.cloudflare.com/workers/platform/limits/, read 2026-12-18):
+/// a Worker is at most 64 MiB uncompressed on the Free and the Paid plan, with no compressed size limit, and a
+/// static asset is at most 25 MiB. The page does not say whether source maps count against the Worker size, so
+/// every file under `worker/`, `.map` files included, counts (see [`crate::upload::MAX_WORKER_SIZE`]).
+/// The bundle is read from a self-described `release.json`, so cidd bounds the declared sizes first: at most
+/// 10000 files, 128 MiB in total (the generous second bound), 25 MiB per asset and 64 MiB in total (and per
+/// file) under `worker/`.
 const MAX_FILE_COUNT: usize = 10_000;
 const MAX_TOTAL_DECLARED_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_FILE_SIZE: u64 = 25 * 1024 * 1024;
-const MAX_MODULES_TOTAL_SIZE: u64 = 10 * 1024 * 1024;
+const MAX_MODULES_TOTAL_SIZE: u64 = crate::upload::MAX_WORKER_SIZE;
 /// Directory entries may be empty or outnumber the files, so allow this many beyond the file count.
 const MAX_EXTRA_DIRECTORIES: usize = 1_000;
 
@@ -434,9 +437,15 @@ fn parse_files(value: Option<&Value>) -> Result<Vec<FileMeta>> {
                 file.path
             )));
         }
-        if file.size > MAX_FILE_SIZE {
+        let is_module = sanitized.starts_with("worker");
+        let per_file = if is_module {
+            MAX_MODULES_TOTAL_SIZE
+        } else {
+            MAX_FILE_SIZE
+        };
+        if file.size > per_file {
             return Err(Error::Release(format!(
-                "release file {:?} declares {} bytes, over the {MAX_FILE_SIZE} byte per-file limit",
+                "release file {:?} declares {} bytes, over the {per_file} byte per-file limit",
                 file.path, file.size
             )));
         }
@@ -446,11 +455,11 @@ fn parse_files(value: Option<&Value>) -> Result<Vec<FileMeta>> {
                 "release.json declares more than the {MAX_TOTAL_DECLARED_SIZE} byte total limit"
             )));
         }
-        if sanitized.starts_with("worker") {
+        if is_module {
             modules_total = modules_total.saturating_add(file.size);
             if modules_total > MAX_MODULES_TOTAL_SIZE {
                 return Err(Error::Release(format!(
-                    "release.json declares more than the {MAX_MODULES_TOTAL_SIZE} byte limit for the uncompressed worker/ modules"
+                    "release.json declares more than the {MAX_MODULES_TOTAL_SIZE} byte Worker size limit for the uncompressed worker/ files (source maps included)"
                 )));
             }
         }
@@ -1414,6 +1423,48 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_the_size_of_the_adapter_cloudflare_10_build_passes_the_caps() {
+        // The ui Worker's real Build Output: 11.9 MB of modules and 16.5 MB of source maps (28.4 MB in all,
+        // about 2.9 MB gzipped without the maps), over the old 10 MiB uncompressed cap, under the 64 MiB limit.
+        let wrangler = br#"{"name":"site","workers_dev":false,"preview_urls":false}"#.to_vec();
+        let code = vec![b' '; 11_946_409];
+        let maps = vec![b' '; 16_496_946];
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("wrangler.json", wrangler.as_slice()),
+            ("worker/index.js", code.as_slice()),
+            ("worker/index.js.map", maps.as_slice()),
+        ];
+        let (release, sums, bundle) = package(&entries, "site");
+        let unpacked =
+            verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site").unwrap();
+        assert_eq!(unpacked.files.len(), 3);
+        assert!(unpacked.dir.path().join("worker/index.js.map").is_file());
+    }
+
+    #[test]
+    fn worker_files_over_the_documented_limit_together_are_refused() {
+        let wrangler = br#"{"name":"site","workers_dev":false,"preview_urls":false}"#;
+        let modules: [(&str, &[u8]); 3] = [
+            ("wrangler.json", wrangler.as_slice()),
+            ("worker/a.js", b"a".as_slice()),
+            ("worker/a.js.map", b"b".as_slice()),
+        ];
+        let bundle = tar_gz(&modules);
+        // 33 MiB of code and 33 MiB of maps: each is fine alone, together they are over 64 MiB.
+        let listed = [
+            ("wrangler.json", wrangler.as_slice(), wrangler.len() as u64),
+            ("worker/a.js", b"a".as_slice(), 33 * 1024 * 1024),
+            ("worker/a.js.map", b"b".as_slice(), 33 * 1024 * 1024),
+        ];
+        let (release, sums, bundle) = package_entries(bundle, &listed);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("source maps included"), "{err}");
+    }
+
+    #[test]
     fn declared_caps_are_checked_before_unpacking() {
         let wrangler = br#"{"name":"site","workers_dev":false,"preview_urls":false}"#;
         let files: [(&str, &[u8]); 2] = [
@@ -1423,7 +1474,11 @@ mod tests {
         let bundle = tar_gz(&files);
         let listed = [
             ("wrangler.json", wrangler.as_slice(), wrangler.len() as u64),
-            ("worker/index.js", b"x".as_slice(), MAX_FILE_SIZE + 1),
+            (
+                "worker/index.js",
+                b"x".as_slice(),
+                MAX_MODULES_TOTAL_SIZE + 1,
+            ),
         ];
         let (release, sums, bundle) = package_entries(bundle, &listed);
         let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
@@ -1440,8 +1495,8 @@ mod tests {
         let bundle = tar_gz(&modules);
         let listed = [
             ("wrangler.json", wrangler.as_slice(), wrangler.len() as u64),
-            ("worker/a.js", b"a".as_slice(), 6 * 1024 * 1024),
-            ("worker/b.js", b"b".as_slice(), 6 * 1024 * 1024),
+            ("worker/a.js", b"a".as_slice(), 40 * 1024 * 1024),
+            ("worker/b.js", b"b".as_slice(), 40 * 1024 * 1024),
         ];
         let (release, sums, bundle) = package_entries(bundle, &listed);
         let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
@@ -1449,6 +1504,21 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("worker/"), "{err}");
+
+        let big_asset = [
+            ("wrangler.json", wrangler.as_slice(), wrangler.len() as u64),
+            ("assets/a.bin", b"a".as_slice(), MAX_FILE_SIZE + 1),
+        ];
+        let bundle = tar_gz(&[
+            ("wrangler.json", wrangler.as_slice()),
+            ("assets/a.bin", b"a".as_slice()),
+        ]);
+        let (release, sums, bundle) = package_entries(bundle, &big_asset);
+        let err = verify_and_unpack(&release, &sums, &bundle, "site", &commit(), "site")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("per-file"), "{err}");
 
         let assets: [(&str, &[u8]); 2] = [
             ("wrangler.json", wrangler.as_slice()),

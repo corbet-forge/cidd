@@ -298,9 +298,12 @@ descriptions name the target or Worker, never the account id.
 5. **release**: fetches `release.json`, `SHA256SUMS` and `bundle.tar.gz` from the generic package registry, verifies
    them against `--expect-sums` and each other, and verifies the release metadata (`kind`, `program`, `commit`,
    `worker_name`, bundle hash and size). Before unpacking anything it caps the declared files: at most 10000 files,
-   128 MiB total, 25 MiB per file, and 10 MiB total for the uncompressed files under `worker/` (Cloudflare's
-   compressed code limit is 10 MiB; the uncompressed total is a conservative check, documented here because it can
-   refuse a very compressible worker that Cloudflare itself would accept). It then unpacks into a fresh temp dir
+   128 MiB total (a generous second bound), 25 MiB per asset, and 64 MiB for the uncompressed files under `worker/`
+   (per file and in total). The 64 MiB is Cloudflare's documented Worker size limit on the Free and the Paid plan
+   ("Worker size (uncompressed): 64 MiB"; "There is no compressed size limit. Only the uncompressed bundle size
+   counts"; the gzip size is shown for reference only), see https://developers.cloudflare.com/workers/platform/limits/
+   (read 2026-12-18). That page does not say whether source maps count, so every file under `worker/`, `.map`
+   files included, counts against the 64 MiB. A SvelteKit Worker of 11.9 MB of code and 16.5 MB of maps passes. It then unpacks into a fresh temp dir
    refusing absolute paths, `..`, dot-prefixed path components (except the component `.well-known` exactly under
    `assets/`), symlinks, hardlinks and device files. Only regular-file tar entries count against `release.json`'s
    file list; directory entries may be empty or outnumber the files, as long as each is a sanitized relative path
@@ -316,7 +319,7 @@ descriptions name the target or Worker, never the account id.
    directory, main module, compatibility date and flags, the permitted bindings, the assets config section, tag
    (commit first 12 characters) and message (`<full commit> <run>`, at most 100 characters). The binary's uploader
    talks to Cloudflare's API directly through `cidd::upload` (assets upload session and version upload); tests use
-   a fake. The uploader refuses a module over 10 MiB and an asset over 25 MiB. With `--dry-run`, stops after this
+   a fake. The uploader refuses a module over 64 MiB, modules that add up to more than 64 MiB (source maps included), and an asset over 25 MiB. With `--dry-run`, stops after this
    step with outcome `dry_run`, writes no status or journal upload, and prints the journal to stdout.
 8. **stage**: sets commit status pending `delivering <short commit>`, then with compare-and-swap posts deployment
    `[{old, 100}, {new, 0}]` so the override header reaches the new version.
@@ -427,7 +430,7 @@ outcome `rolled_back_by_hand` with status success `<worker> <version first 8> li
 - It never puts a credential in argv, a log line, a journal, an error string or a URL.
 - It never accepts a bundle with absolute paths, `..`, dotfiles (except `.well-known` under `assets/`), symlinks,
   hardlinks or device files, more files or larger files than `release.json` declares, or more than the declared
-  caps (10000 files, 128 MiB total, 25 MiB per file, 10 MiB uncompressed `worker/`).
+  caps (10000 files, 128 MiB total, 25 MiB per asset, 64 MiB uncompressed `worker/`).
 - It never deploys a release whose checksums, metadata, worker name, bindings or `wrangler.json` disagree with the
   release job's sums or the permit.
 - It never writes a deployment without re-reading and comparing the newest deployment first.
