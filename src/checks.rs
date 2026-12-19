@@ -24,6 +24,17 @@ pub fn identity_interval(attempt: usize) -> Duration {
     Duration::from_secs(seconds)
 }
 
+/// The most attempts a wait of `deadline` can make. Every attempt but the last is followed by a sleep of
+/// at least one second (the intervals start at 1 s; only the last may be cut short by the deadline), so
+/// `deadline` seconds, plus the first attempt, plus the cut one, is more than any clock that moves can
+/// reach. It exists for a clock that does not move (a sleep that returns at once, a stuck timer): the
+/// wait then ends with the deadline's own result instead of asking for ever.
+fn attempt_limit(deadline: Duration) -> usize {
+    usize::try_from(deadline.as_secs())
+        .unwrap_or(usize::MAX - 3)
+        .saturating_add(3)
+}
+
 fn is_interrupted(interrupt: Option<&AtomicBool>) -> bool {
     interrupt.is_some_and(|flag| flag.load(Ordering::SeqCst))
 }
@@ -37,10 +48,17 @@ fn sleep_interruptible(
     interrupt: Option<&AtomicBool>,
 ) -> std::result::Result<(), ()> {
     let mut left = total;
+    // one slice per second of `total`, plus the cut one: more slices than that means the wait does not
+    // spend the time it is given, and the sleep ends as if the deadline had passed
+    let mut slices_left = total.as_secs().saturating_add(2);
     while !left.is_zero() {
         if is_interrupted(interrupt) {
             return Err(());
         }
+        if slices_left == 0 {
+            return Err(());
+        }
+        slices_left -= 1;
         let slice = left.min(Duration::from_secs(1));
         wait(slice);
         left -= slice;
@@ -126,7 +144,7 @@ fn verify_check_retrying(
                 }
                 let delay = identity_interval(attempt).min(deadline.saturating_sub(elapsed));
                 attempt += 1;
-                if delay.is_zero() {
+                if delay.is_zero() || attempt >= attempt_limit(deadline) {
                     return Err(last_error);
                 }
                 if sleep_interruptible(delay, wait, clock, start, deadline, interrupt).is_err() {
@@ -226,7 +244,7 @@ pub fn wait_for_identity(
         }
         let delay = identity_interval(attempt).min(deadline.saturating_sub(elapsed));
         attempt += 1;
-        if delay.is_zero() {
+        if delay.is_zero() || attempt >= attempt_limit(deadline) {
             return Err(timeout_message());
         }
         if sleep_interruptible(delay, wait, clock, start, deadline, interrupt).is_err() {
@@ -355,7 +373,7 @@ mod tests {
         never: &Never,
         interrupt: Option<&AtomicBool>,
         wait: &dyn Fn(Duration),
-    ) {
+    ) -> std::result::Result<(), String> {
         let clock = || Duration::ZERO;
         // the sleep between two requests is a loop of waits of its own: count those too
         let waits = std::sync::atomic::AtomicU64::new(0);
@@ -366,7 +384,7 @@ mod tests {
             );
             wait(delay);
         };
-        let result = wait_for_identity(
+        wait_for_identity(
             never,
             "https://site.example.com/__release.txt",
             "site",
@@ -376,16 +394,91 @@ mod tests {
             &counted,
             &clock,
             interrupt,
-        );
-        assert!(result.is_err());
+        )
     }
 
-    /// With a clock that never moves and no interrupt the wait has nothing that ends it: the double
-    /// must stop the test, not let it run (and, for a double that records, grow) for ever.
+    /// A sleep that returns at once and a clock that never moves: nothing but the count of attempts ends
+    /// the wait. It ends with the deadline's own message after the bounded number of attempts, and keeps
+    /// nothing of the attempts it made.
     #[test]
-    #[should_panic(expected = "runaway")]
-    fn a_wait_that_nothing_ends_is_stopped_by_the_request_limit() {
-        wait_on_a_frozen_clock(&Never::default(), None, &|_d: Duration| {});
+    fn an_identity_wait_on_a_frozen_clock_ends_after_the_bounded_number_of_attempts() {
+        let never = Never::default();
+        let result = wait_on_a_frozen_clock(&never, None, &|_d: Duration| {});
+        assert_eq!(
+            result,
+            Err("the new version did not answer within 120 s".to_owned())
+        );
+        let limit = attempt_limit(Duration::from_secs(120));
+        assert_eq!(limit, 123);
+        assert_eq!(never.calls.load(Ordering::SeqCst), limit as u64);
+    }
+
+    #[test]
+    fn a_check_retry_on_a_frozen_clock_ends_after_the_bounded_number_of_attempts() {
+        struct Failing(std::sync::atomic::AtomicU64);
+        impl Http for Failing {
+            fn send(&self, request: &Request) -> cidf::Result<cidf::http::Response> {
+                let calls = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                assert!(calls <= RUNAWAY_LIMIT, "runaway: {calls} requests");
+                Ok(cidf::http::Response {
+                    status: 503,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    url: request.url.clone(),
+                })
+            }
+        }
+        let http = Failing(std::sync::atomic::AtomicU64::new(0));
+        let check = Check {
+            url: "https://site.example.com/".to_owned(),
+            expect: 200,
+            contains: None,
+        };
+        let waits = std::sync::atomic::AtomicU64::new(0);
+        let wait = |_d: Duration| {
+            assert!(
+                waits.fetch_add(1, Ordering::SeqCst) < RUNAWAY_LIMIT,
+                "runaway"
+            );
+        };
+        let result = verify_checks(
+            &http,
+            &[check],
+            "site",
+            None,
+            Duration::from_secs(120),
+            &wait,
+            &|| Duration::ZERO,
+            None,
+        );
+        // the last attempt's own message, as when the deadline passes
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "check: https://site.example.com/ failed: expected status 200, got 503"
+        );
+        assert_eq!(
+            http.0.load(Ordering::SeqCst),
+            attempt_limit(Duration::from_secs(120)) as u64
+        );
+    }
+
+    #[test]
+    fn a_sleep_spends_every_slice_of_its_delay_within_the_slice_bound() {
+        // the whole delay is slept in slices of one second; the bound on the slices is never reached
+        let slept = std::sync::atomic::AtomicU64::new(0);
+        let wait = |d: Duration| {
+            slept.fetch_add(d.as_millis() as u64, Ordering::SeqCst);
+        };
+        let result = sleep_interruptible(
+            Duration::from_secs(15),
+            &wait,
+            &|| Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(1000),
+            None,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(slept.load(Ordering::SeqCst), 15_000);
     }
 
     #[test]
@@ -397,7 +490,7 @@ mod tests {
                 waits_after_signal.set(waits_after_signal.get() + 1);
             }
         };
-        wait_on_a_frozen_clock(&Never::default(), Some(&flag), &wait);
+        assert!(wait_on_a_frozen_clock(&Never::default(), Some(&flag), &wait).is_err());
         assert_eq!(
             waits_after_signal.get(),
             0,
