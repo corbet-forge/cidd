@@ -18,8 +18,8 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"
-cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "a136888f8877cc2a946ef30f626c6f01bf53890c" }
-cidr = { git = "https://git.corbet.ch/corbet-forge/cidr.git", rev = "f339fd1e3572fc578c5868e54720b2f72e48eaa2" }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "1afb9ade0b91ccd01302ac51d78d5765f12cb9df" }
+cidr = { git = "https://git.corbet.ch/corbet-forge/cidr.git", rev = "3b560be14f23e0fa2422532bfb11d19f6a3faa19" }
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 hex = "0.4"
