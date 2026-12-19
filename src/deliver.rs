@@ -1840,6 +1840,23 @@ mod tests {
     type DeployCall = (VersionList, String);
     type Responder = Box<dyn Fn(&Request, usize) -> (u16, String) + Send + Sync>;
 
+    /// What a test double may record or be asked before the test is declared runaway. The doubles keep
+    /// every request and wait they see, and the tests end only because the code under test stops by its
+    /// own deadline: when that code is broken (a mutant of the wait loop, a clock that never moves) the
+    /// loop never ends and the recording grows until the machine is out of memory. A whole run of the
+    /// suite needs well under a hundred of either; the limit fails the test instead.
+    const RUNAWAY_LIMIT: usize = 2_000;
+
+    /// Records one wait, and fails the test when it is asked more often than any deadline allows.
+    fn record_wait(waits: &RefCell<Vec<Duration>>, delay: Duration) {
+        let mut all = waits.borrow_mut();
+        assert!(
+            all.len() < RUNAWAY_LIMIT,
+            "runaway: the code under test waited {RUNAWAY_LIMIT} times without reaching its deadline"
+        );
+        all.push(delay);
+    }
+
     fn noop(_: Duration) {}
 
     fn decl_text() -> String {
@@ -2619,12 +2636,16 @@ class_name = "Room"
 
     impl Http for CheckHttp {
         fn send(&self, request: &Request) -> cidf::Result<Response> {
-            self.seen.lock().unwrap().push(request.clone());
             let index = {
                 let mut calls = self.calls.lock().unwrap();
                 *calls += 1;
                 *calls
             };
+            assert!(
+                index <= RUNAWAY_LIMIT,
+                "runaway: the code under test sent {RUNAWAY_LIMIT} requests without reaching its deadline"
+            );
+            self.seen.lock().unwrap().push(request.clone());
             let (status, body) = (self.responder)(request, index);
             Ok(Response {
                 status,
@@ -2632,6 +2653,29 @@ class_name = "Room"
                 body: body.into_bytes(),
                 url: request.url.clone(),
             })
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "runaway")]
+    fn the_request_double_stops_a_loop_that_never_ends() {
+        let http = CheckHttp::new(|_, _| (200, "x".to_owned()));
+        let request = Request::new(
+            cidf::http::Method::Get,
+            "https://site.example.com/".to_owned(),
+        );
+        loop {
+            let _ = http.send(&request);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "runaway")]
+    fn the_wait_double_stops_a_loop_that_never_ends() {
+        let waits = RefCell::new(Vec::new());
+        let wait = |d: Duration| record_wait(&waits, d);
+        loop {
+            wait(Duration::from_secs(1));
         }
     }
 
@@ -3258,7 +3302,7 @@ class_name = "Room"
             false,
         );
         let waits = RefCell::new(Vec::new());
-        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let wait = |d: Duration| record_wait(&waits, d);
         let result = fixture.run(&wait).unwrap();
         assert!(!result.ok);
         assert_eq!(result.journal.outcome, "stopped");
@@ -3316,7 +3360,7 @@ class_name = "Room"
             false,
         );
         let waits = RefCell::new(Vec::new());
-        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let wait = |d: Duration| record_wait(&waits, d);
         let result = fixture.run(&wait).unwrap();
         assert!(result.ok);
         assert_eq!(result.journal.outcome, "delivered");
@@ -3399,7 +3443,7 @@ class_name = "Room"
         fixture.req.deadline_secs = 1;
         fixture.provider.set_fail_versions(&[(OLD_VERSION, 100.0)]);
         let waits = RefCell::new(Vec::new());
-        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let wait = |d: Duration| record_wait(&waits, d);
         let result = fixture.run(&wait).unwrap();
         assert!(!result.ok);
         assert_eq!(result.journal.outcome, "rollback_failed");
@@ -4327,7 +4371,7 @@ class_name = "Room"
             .provider
             .interrupt_after_next(fixture.interrupt.clone());
         let waits = RefCell::new(Vec::new());
-        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let wait = |d: Duration| record_wait(&waits, d);
         let result = fixture.run(&wait).unwrap();
         assert!(!result.ok);
         assert_eq!(result.journal.outcome, "rollback_failed");
@@ -4362,7 +4406,7 @@ class_name = "Room"
             false,
         );
         let waits = RefCell::new(Vec::new());
-        let wait = |d: Duration| waits.borrow_mut().push(d);
+        let wait = |d: Duration| record_wait(&waits, d);
         let result = fixture.run(&wait).unwrap();
         assert!(result.ok);
         assert_eq!(result.journal.outcome, "delivered");

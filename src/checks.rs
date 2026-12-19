@@ -281,10 +281,19 @@ mod tests {
         calls: std::sync::atomic::AtomicU64,
     }
 
+    /// A test double may be asked this often before the test is declared runaway: the tests end only
+    /// because the code under test stops by its own deadline, and a broken wait loop (a mutant of it)
+    /// would otherwise run for ever, and a double that records what it sees would fill the memory.
+    const RUNAWAY_LIMIT: u64 = 2_000;
+
     impl Http for HangingHttp<'_> {
         fn send(&self, _request: &Request) -> cidf::Result<cidf::http::Response> {
             self.clock.advance(CHECK_REQUEST_TIMEOUT);
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let calls = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                calls < RUNAWAY_LIMIT,
+                "runaway: {RUNAWAY_LIMIT} requests without reaching the deadline"
+            );
             Err(cidf::Error::Transport {
                 kind: cidf::TransportKind::Timeout,
                 detail: "timed out".into(),
@@ -319,39 +328,76 @@ mod tests {
         );
     }
 
-    #[test]
-    fn interrupt_is_observed_inside_the_wait() {
-        let flag = AtomicBool::new(false);
-        let waits_after_signal = Cell::new(0u32);
-        struct Never;
-        impl Http for Never {
-            fn send(&self, request: &Request) -> cidf::Result<cidf::http::Response> {
-                Ok(cidf::http::Response {
-                    status: 200,
-                    headers: Vec::new(),
-                    body: b"old".to_vec(),
-                    url: request.url.clone(),
-                })
-            }
+    /// Always answers with the old version, so only a deadline or an interrupt ends the wait. It fails
+    /// the test once it is asked more often than any deadline allows.
+    #[derive(Default)]
+    struct Never {
+        calls: std::sync::atomic::AtomicU64,
+    }
+
+    impl Http for Never {
+        fn send(&self, request: &Request) -> cidf::Result<cidf::http::Response> {
+            let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            assert!(
+                calls <= RUNAWAY_LIMIT,
+                "runaway: {RUNAWAY_LIMIT} requests without a deadline or an interrupt"
+            );
+            Ok(cidf::http::Response {
+                status: 200,
+                headers: Vec::new(),
+                body: b"old".to_vec(),
+                url: request.url.clone(),
+            })
         }
-        let wait = |_d: Duration| {
-            if flag.swap(true, Ordering::SeqCst) {
-                waits_after_signal.set(waits_after_signal.get() + 1);
-            }
-        };
+    }
+
+    fn wait_on_a_frozen_clock(
+        never: &Never,
+        interrupt: Option<&AtomicBool>,
+        wait: &dyn Fn(Duration),
+    ) {
         let clock = || Duration::ZERO;
+        // the sleep between two requests is a loop of waits of its own: count those too
+        let waits = std::sync::atomic::AtomicU64::new(0);
+        let counted = |delay: Duration| {
+            assert!(
+                waits.fetch_add(1, Ordering::SeqCst) < RUNAWAY_LIMIT,
+                "runaway: {RUNAWAY_LIMIT} waits without a deadline or an interrupt"
+            );
+            wait(delay);
+        };
         let result = wait_for_identity(
-            &Never,
+            never,
             "https://site.example.com/__release.txt",
             "site",
             Some("new"),
             &["0123456789abcdef0123456789abcdef01234567"],
             Duration::from_secs(120),
-            &wait,
+            &counted,
             &clock,
-            Some(&flag),
+            interrupt,
         );
         assert!(result.is_err());
+    }
+
+    /// With a clock that never moves and no interrupt the wait has nothing that ends it: the double
+    /// must stop the test, not let it run (and, for a double that records, grow) for ever.
+    #[test]
+    #[should_panic(expected = "runaway")]
+    fn a_wait_that_nothing_ends_is_stopped_by_the_request_limit() {
+        wait_on_a_frozen_clock(&Never::default(), None, &|_d: Duration| {});
+    }
+
+    #[test]
+    fn interrupt_is_observed_inside_the_wait() {
+        let flag = AtomicBool::new(false);
+        let waits_after_signal = Cell::new(0u32);
+        let wait = |_d: Duration| {
+            if flag.swap(true, Ordering::SeqCst) {
+                waits_after_signal.set(waits_after_signal.get() + 1);
+            }
+        };
+        wait_on_a_frozen_clock(&Never::default(), Some(&flag), &wait);
         assert_eq!(
             waits_after_signal.get(),
             0,
