@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1"
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "1afb9ade0b91ccd01302ac51d78d5765f12cb9df" }
 cidr = { git = "https://git.corbet.ch/corbet-forge/cidr.git", rev = "3b560be14f23e0fa2422532bfb11d19f6a3faa19" }
