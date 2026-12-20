@@ -2,12 +2,27 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard};
+
+/// Held while a test writes an executable and while it forks a child. Tests run as threads of one
+/// process: a child forked by one test while another test still has its stub open for writing
+/// inherits that descriptor until its exec, and the stub then cannot be run (`ETXTBSY`). With this
+/// lock no fork overlaps an open stub.
+static EXEC_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn exec_lock() -> MutexGuard<'static, ()> {
+    EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Write `bytes` to `path` as an executable (mode 0755) under the exec lock.
+pub fn install_exec(path: &Path, bytes: &[u8]) {
+    let _guard = exec_lock();
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
+    install_exec(path, body.as_bytes());
 }
 
 fn fixture(root: &Path, node_name: &str) -> std::path::PathBuf {
@@ -74,6 +89,7 @@ fn write_delivery(root: &Path, targets: &str) {
 }
 
 fn run_check(root: &Path, fake_node: &Path) -> Output {
+    let _guard = exec_lock();
     Command::new(env!("CARGO_BIN_EXE_cidd"))
         .args(["check", "--repo-root"])
         .arg(root)

@@ -21,6 +21,26 @@ pub mod uploader;
 
 pub use uploader::{UploadRequest, Uploader};
 
+/// Held while a test writes an executable and while it forks a child, so no fork overlaps an open
+/// stub (`ETXTBSY`). One lock for the whole library test binary.
+#[cfg(test)]
+pub(crate) static EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn exec_lock() -> std::sync::MutexGuard<'static, ()> {
+    EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt as _;
+
+#[cfg(test)]
+pub(crate) fn install_exec(path: &std::path::Path, bytes: &[u8]) {
+    let _guard = exec_lock();
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// The one error type of the library.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

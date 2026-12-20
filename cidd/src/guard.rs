@@ -655,6 +655,8 @@ impl GitPermitSource {
     }
 
     fn run(&self, dir: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>, String)> {
+        #[cfg(test)]
+        let _exec_guard = crate::exec_lock();
         let mut child = self
             .git(dir, args)
             .stdin(Stdio::null())
@@ -1031,9 +1033,8 @@ mod tests {
 
     // ---- the permit over git and SSH, against a local repository behind a stand-in `ssh` ----
 
-    use std::os::unix::fs::PermissionsExt;
-
     fn git(dir: &Path, args: &[&str]) -> String {
+        let _guard = crate::exec_lock();
         let output = Command::new("git")
             .current_dir(dir)
             .args([
@@ -1092,15 +1093,14 @@ mod tests {
         );
         let dump = root.path().join("ssh-env");
         let ssh = root.path().join("fake-ssh");
-        std::fs::write(
+        crate::install_exec(
             &ssh,
             format!(
                 "#!/bin/sh\nenv > {}\nfor last; do :; done\nexec sh -c \"$last\"\n",
                 dump.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            )
+            .as_bytes(),
+        );
         Declarations {
             url: format!("ssh://git@declarations.test{}", bare.display()),
             ssh: ssh.display().to_string(),
@@ -1168,12 +1168,10 @@ mod tests {
             ],
         );
         let ssh = root.path().join("fake-ssh");
-        std::fs::write(
+        crate::install_exec(
             &ssh,
-            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            b"#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+        );
         let source = GitPermitSource::new(
             &format!("ssh://git@declarations.test{}", bare.display()),
             &ssh.display().to_string(),

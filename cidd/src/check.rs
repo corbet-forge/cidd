@@ -228,6 +228,8 @@ fn configured_assets_directory(
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "node".to_owned());
     let env_arg = worker.env.clone().unwrap_or_default();
+    #[cfg(test)]
+    let _exec_guard = crate::exec_lock();
     let output = std::process::Command::new(&node)
         .current_dir(&dir)
         .env_remove("CLOUDFLARE_API_TOKEN")
@@ -378,11 +380,14 @@ pub fn check_migrations(_repo_root: &Path, _target: &Target) -> Vec<String> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Mutex;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn tree(root: &Path, extra: &str) -> std::path::PathBuf {
         fs::create_dir_all(root.join(".ci")).unwrap();
@@ -398,20 +403,19 @@ mod tests {
         )
         .unwrap();
         let node = root.join("fake-node");
-        fs::write(
+        crate::install_exec(
             &node,
             format!(
                 "#!/bin/sh\ncat <<'JSON'\n{{\"name\":\"site\",\"main\":\"src/index.js\",\"workers_dev\":false,\"preview_urls\":false{extra}}}\nJSON\n"
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+            )
+            .as_bytes(),
+        );
         node
     }
 
     #[test]
     fn check_refuses_configurations_delivery_refuses() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         let cases = [
             (
                 "observability",
@@ -479,7 +483,7 @@ mod tests {
 
     #[test]
     fn check_passes_a_good_worker_configuration() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let node = tree(tmp.path(), r#","compatibility_date":"2026-12-01""#);
         std::env::set_var("CIDR_NODE", &node);
@@ -491,7 +495,7 @@ mod tests {
 
     #[test]
     fn check_applies_the_assets_dotfile_rule_but_allows_dot_well_known() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let node = tree(
             tmp.path(),
@@ -518,7 +522,7 @@ mod tests {
 
     #[test]
     fn check_scans_the_configured_assets_directory() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let node = tree(
             tmp.path(),
