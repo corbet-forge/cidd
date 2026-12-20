@@ -5272,7 +5272,7 @@ class_name = "Room"
 
     #[test]
     fn an_empty_or_unreadable_status_time_refuses_the_required_status() {
-        for created in ["", "yesterday", "example 10:00:00"] {
+        for created in ["", "yesterday", "2026-12-17T10:00:00"] {
             let fixture = guard_fixture();
             *fixture.api.ci.lock().unwrap() = vec![CommitStatus {
                 state: StatusState::Success,

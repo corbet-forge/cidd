@@ -21,9 +21,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod compatibility_date;
+use compatibility_date::COMPATIBILITY_DATE;
+
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 const PROBE_PREFIX: &str = "cidd-probe-";
-const COMPATIBILITY_DATE: &str = "2026-12-01";
 const MODULE_V0: &str = "export default { fetch() { return new Response(\"probe v0\"); } };";
 const MODULE_V1: &str = "export default { fetch() { return new Response(\"probe v1\"); } };";
 const MODULE_V2: &str = "export default { fetch() { return new Response(\"probe v2\"); } };";
@@ -481,10 +483,9 @@ impl Runner<'_, '_> {
 
     fn create(&mut self) -> bool {
         let mut form = Multipart::new(next_boundary());
-        form.field(
-            "metadata",
-            br#"{"main_module":"index.js","compatibility_date":"2026-12-01"}"#,
-        );
+        let metadata =
+            format!(r#"{{"main_module":"index.js","compatibility_date":"{COMPATIBILITY_DATE}"}}"#);
+        form.field("metadata", metadata.as_bytes());
         form.file(
             "index.js",
             "index.js",

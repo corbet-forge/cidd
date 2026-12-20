@@ -1,1 +1,1 @@
-cidd/src/probe.rs date Compatibility date sent by the probe to the Workers API; a fixed API value, not an incident date
+cidd/src/probe/compatibility_date.rs date The Workers API compatibility date, the only value in this file; a fixed API value, not an incident date

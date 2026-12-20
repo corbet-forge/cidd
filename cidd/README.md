@@ -391,8 +391,8 @@ descriptions name the target or Worker, never the account id.
    128 MiB total (a generous second bound), 25 MiB per asset, and 64 MiB for the uncompressed files under `worker/`
    (per file and in total). The 64 MiB is Cloudflare's documented Worker size limit on the Free and the Paid plan
    ("Worker size (uncompressed): 64 MiB"; "There is no compressed size limit. Only the uncompressed bundle size
-   counts"; the gzip size is shown for reference only), see https://developers.cloudflare.com/workers/platform/limits/
-   . That page does not say whether source maps count, so every file under `worker/`, `.map`
+   counts"; the gzip size is shown for reference only), see https://developers.cloudflare.com/workers/platform/limits/.
+   That page does not say whether source maps count, so every file under `worker/`, `.map`
    files included, counts against the 64 MiB. A SvelteKit Worker of 11.9 MB of code and 16.5 MB of maps passes. It then unpacks into a fresh temp dir
    refusing absolute paths, `..`, dot-prefixed path components (except the component `.well-known` exactly under
    `assets/`), symlinks, hardlinks and device files. Only regular-file tar entries count against `release.json`'s
