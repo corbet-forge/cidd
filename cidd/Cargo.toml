@@ -1,0 +1,34 @@
+[package]
+name = "cidd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Deliver a published release to its target, prove it, record it, roll back"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+
+[lib]
+name = "cidd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cidd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+blake3 = "1"
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "1afb9ade0b91ccd01302ac51d78d5765f12cb9df" }
+cidr = { git = "https://git.corbet.ch/corbet-forge/cidr.git", rev = "3b560be14f23e0fa2422532bfb11d19f6a3faa19" }
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+signal-hook = "0.4"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+toml = "1.0"
