@@ -1276,12 +1276,12 @@ class_name = "Room"
             .is_empty());
         let with = PERMIT.replacen(
             "worker = \"site\"\n",
-            "worker = \"site\"\nrelease_authors = [\"forgejo-actions\", \"yves\"]\n",
+            "worker = \"site\"\nrelease_authors = [\"forgejo-actions\", \"author-a\"]\n",
             1,
         );
         assert_eq!(
             parse(&with).unwrap().find("site").unwrap().release_authors,
-            vec!["forgejo-actions", "yves"]
+            vec!["forgejo-actions", "author-a"]
         );
         for bad in ["\"\"", "\"two words\""] {
             let text = PERMIT.replacen(
