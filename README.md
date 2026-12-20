@@ -531,3 +531,7 @@ outcome `rolled_back_by_hand` with status success `<worker> <version first 8> li
 - It never writes a deployment without re-reading and comparing the newest deployment first.
 - It never follows redirects when checking the live target, and its HTTP clients never read `HTTP_PROXY`,
   `HTTPS_PROXY` or `ALL_PROXY`.
+
+## Licence
+
+LGPL-3.0-only WITH LGPL-3.0-linking-exception (see `LICENSE` and `LICENSES/`).
