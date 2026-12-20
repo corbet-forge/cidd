@@ -74,7 +74,7 @@ name = "site"                                   # a target of .ci/delivery.toml
 program = "site"
 account = "0123456789abcdef0123456789abcdef"
 worker = "site"
-first_activation = "register 2026-12-18 #123: the site goes live on landing"
+first_activation = "register #123: the site goes live on landing"
 sums = "external"                               # optional: "external" (default: --expect-sums is mandatory) or "release" (the release's own SHA256SUMS)
 release_authors = ["forgejo-actions"]          # optional, for source = "release": only releases created by these accounts are delivered
 source = "spool"                               # optional: "package" (default), "release" or "spool"; see "Where the release comes from"
@@ -392,7 +392,7 @@ descriptions name the target or Worker, never the account id.
    (per file and in total). The 64 MiB is Cloudflare's documented Worker size limit on the Free and the Paid plan
    ("Worker size (uncompressed): 64 MiB"; "There is no compressed size limit. Only the uncompressed bundle size
    counts"; the gzip size is shown for reference only), see https://developers.cloudflare.com/workers/platform/limits/
-   (read 2026-12-18). That page does not say whether source maps count, so every file under `worker/`, `.map`
+   . That page does not say whether source maps count, so every file under `worker/`, `.map`
    files included, counts against the 64 MiB. A SvelteKit Worker of 11.9 MB of code and 16.5 MB of maps passes. It then unpacks into a fresh temp dir
    refusing absolute paths, `..`, dot-prefixed path components (except the component `.well-known` exactly under
    `assets/`), symlinks, hardlinks and device files. Only regular-file tar entries count against `release.json`'s

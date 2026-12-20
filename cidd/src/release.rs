@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Limits checked against `release.json` before anything is unpacked or read into memory.
 ///
-/// Cloudflare's documented limits (https://developers.cloudflare.com/workers/platform/limits/, read 2026-12-18):
+/// Cloudflare's documented limits (https://developers.cloudflare.com/workers/platform/limits/):
 /// a Worker is at most 64 MiB uncompressed on the Free and the Paid plan, with no compressed size limit, and a
 /// static asset is at most 25 MiB. The page does not say whether source maps count against the Worker size, so
 /// every file under `worker/`, `.map` files included, counts (see [`crate::upload::MAX_WORKER_SIZE`]).

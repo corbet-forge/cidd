@@ -257,7 +257,7 @@ contains = "<title>"
             "account = \"0123456789abcdef0123456789abcdef\"",
             "worker = \"site\"",
             "credential = \"cloudflare-deploy\"",
-            "approved = { by = \"owner\", on = \"2026-12-17\", register = \"x\" }",
+            "approved = { by = \"owner\", on = \"example\", register = \"x\" }",
             "ring = \"direct\"",
         ] {
             let text = VALID.replace("program = \"site\"", &format!("program = \"site\"\n{line}"));

@@ -2,13 +2,13 @@
 
 ## Unreleased
 
-### Changed: an incomplete status list is refused (2026-12-18)
+### Changed: an incomplete status list is refused
 
 - Both readers of commit statuses (the CI gate and the `release-sums` binding) use `cidf`'s `statuses_listing` and refuse a list
   that `cidf` reports as cut (`truncated`) or whose forge total (`X-Total-Count`) is larger than the rows read. The 1000-row
   refusal stays as a fallback. `cidf` is pinned to the commit that adds the flag.
 
-### Added: the `spool` source (2026-12-18)
+### Added: the `spool` source
 
 - A permit target may say `source = "spool"`: `cidd deliver --bundle-dir <dir> --bundle-owner <account|uid>` reads
   `release.json`, `SHA256SUMS` and `bundle.tar.gz` of one commit and program from the build unit's directory and
@@ -16,18 +16,18 @@
   account and not writable by anyone else, no component is a symlink, and each file has one link. The strictest
   source: no job token can touch what is delivered. `package` stays strict, `release` the declared weaker option.
 
-### Added: the `release-sums` status binding (2026-12-18)
+### Added: the `release-sums` status binding
 
 - For `source = "release"`, every status of the context `release-sums` on the delivered commit must carry
   `sha256:<digest of the fetched SHA256SUMS>` and at least one must be `success`; a conflicting or missing one refuses
   the delivery (tamper-evident, not tamper-proof). No asset may be newer than the newest required success status.
 
-### Added: `release_authors` (2026-12-18)
+### Added: `release_authors`
 
 - A permit target may list `release_authors`: with `source = "release"`, a release created by another account is
   refused before anything is downloaded. Empty (default): any creator, recorded in the journal.
 
-### Added: the release can come from a forge release's assets (2026-12-18)
+### Added: the release can come from a forge release's assets
 
 - A permit target may say `source = "release"`: `release.json`, `SHA256SUMS` and `bundle.tar.gz` are the assets of the
   forge release `delivery-<program>-<commit>` of the delivered repository, which the pipeline job can create with its
@@ -40,7 +40,7 @@
   caller cannot lower the level by leaving the flag out. The trust is stated in the README and the contract. For a `release`
   source the release must exist and not be a draft, and its creator is recorded in the journal.
 
-### Changed: delivery runs in a host unit with credential files (2026-12-18)
+### Changed: delivery runs in a host unit with credential files
 
 - The Cloudflare token is the file `cloudflare-token` of the unit's credentials directory (`$CREDENTIALS_DIRECTORY`
   or `--credentials-dir`), read only after every gate has passed; the forge token is `forge-token` and the
@@ -50,19 +50,19 @@
   fetched and verified (sums, metadata, bindings) before the token is read.
 - `GITHUB_EVENT_NAME` and `GITHUB_REF` are optional (absent in a unit); checked when present.
 
-### Added: R2 jurisdiction (2026-12-18)
+### Added: R2 jurisdiction
 
 - An R2 binding may carry `jurisdiction` (`eu`, `fedramp`, `fedramp-high` or `us`); it is sent in the version metadata. The permit names
   buckets as `"bucket"` (no jurisdiction) or `{ bucket = "...", jurisdiction = "eu" }` (exactly that jurisdiction).
   A jurisdiction the permit does not name, a missing one, or another one is refused.
 
-### Changed: the Worker size cap follows the platform (2026-12-18)
+### Changed: the Worker size cap follows the platform
 
 - The 10 MiB uncompressed cap on `worker/` is replaced by Cloudflare's documented Worker size limit, 64 MiB
   uncompressed (Free and Paid; "there is no compressed size limit"), counting source maps. Per module and in total,
   in the release check and again in the uploader. The 128 MiB release total stays as the generous second bound.
 
-### Changed: delivery has one mode, a job of the repository's pipeline (2026-12-18)
+### Changed: delivery has one mode, a job of the repository's pipeline
 
 `cidd` is the same program; only its host changes. Delivery runs as a job rendered by `ccid` on a push to `main`
 after the release job of the same commit is green.

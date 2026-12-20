@@ -812,7 +812,7 @@ name = "site"
 program = "site"
 account = "0123456789abcdef0123456789abcdef"
 worker = "site"
-first_activation = "register 2026-12-18: the style site goes live on landing"
+first_activation = "register example: the style site goes live on landing"
 hosts = ["site.example.com"]
 
 [target.bindings]
@@ -856,7 +856,7 @@ class_name = "Room"
             .first_activation
             .as_deref()
             .unwrap()
-            .starts_with("register 2026-12-18"));
+            .starts_with("register example"));
         assert!(permit.find("other").is_none());
     }
 
@@ -874,15 +874,12 @@ class_name = "Room"
     #[test]
     fn a_target_without_first_activation_parses_and_says_so() {
         let text = PERMIT.replace(
-            "first_activation = \"register 2026-12-18: the style site goes live on landing\"\n",
+            "first_activation = \"register example: the style site goes live on landing\"\n",
             "",
         );
         let permit = parse(&text).unwrap();
         assert!(permit.find("site").unwrap().first_activation.is_none());
-        let blank = PERMIT.replace(
-            "register 2026-12-18: the style site goes live on landing",
-            " ",
-        );
+        let blank = PERMIT.replace("register example: the style site goes live on landing", " ");
         assert!(parse(&blank).is_err());
     }
 

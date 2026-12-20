@@ -1878,7 +1878,7 @@ name = "site"
 program = "site"
 account = "{ACCOUNT}"
 worker = "site"
-first_activation = "register 2026-12-18: the site goes live on landing"
+first_activation = "register example: the site goes live on landing"
 hosts = ["{HOST}"]
 
 [target.bindings]
@@ -3102,7 +3102,7 @@ class_name = "Room"
     #[test]
     fn a_target_without_first_activation_is_refused_before_the_token_is_opened() {
         let permit = permit_toml().replace(
-            "first_activation = \"register 2026-12-18: the site goes live on landing\"\n",
+            "first_activation = \"register example: the site goes live on landing\"\n",
             "",
         );
         let fixture = Fixture::new(
@@ -5018,7 +5018,7 @@ class_name = "Room"
                 "first activation",
                 |f| {
                     let text = permit_toml().replace(
-                        "first_activation = \"register 2026-12-18: the site goes live on landing\"\n",
+                        "first_activation = \"register example: the site goes live on landing\"\n",
                         "",
                     );
                     *f.permit.permit.lock().unwrap() = Some(text.into_bytes());
@@ -5272,7 +5272,7 @@ class_name = "Room"
 
     #[test]
     fn an_empty_or_unreadable_status_time_refuses_the_required_status() {
-        for created in ["", "yesterday", "2026-12-17 10:00:00"] {
+        for created in ["", "yesterday", "example 10:00:00"] {
             let fixture = guard_fixture();
             *fixture.api.ci.lock().unwrap() = vec![CommitStatus {
                 state: StatusState::Success,
@@ -5860,7 +5860,7 @@ program = "{}"
 account = "{ACCOUNT}"
 worker = "{}"
 source = "spool"
-first_activation = "register 2026-12-18: the site goes live on landing"
+first_activation = "register example: the site goes live on landing"
 hosts = ["{HOST}"]
 
 [target.bindings]

@@ -33,8 +33,7 @@ const MAX_ASSET_SIZE: u64 = 26_214_400;
 
 /// The size limit of one Worker: 64 MiB, uncompressed, on the Free and the Paid plan.
 ///
-/// Source: Cloudflare's "Workers limits" page, https://developers.cloudflare.com/workers/platform/limits/ (read
-/// 2026-12-18): "Worker size (uncompressed): 64 MiB", and "There is no compressed size limit. Only the
+/// Source: Cloudflare's "Workers limits" page, https://developers.cloudflare.com/workers/platform/limits/: "Worker size (uncompressed): 64 MiB", and "There is no compressed size limit. Only the
 /// uncompressed bundle size counts. The gzip value is shown for reference but is not a limit." The page says
 /// nothing about source maps, so cidd counts every file under `worker/`, `.map` files included (the conservative
 /// reading). An earlier version of cidd assumed a 10 MiB compressed limit; the page no longer says that.
