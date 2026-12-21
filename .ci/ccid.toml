@@ -38,6 +38,7 @@ commands = [
   ["sh", "cdpl/contrib/publish-phases/fleet-source-current.test.sh"],
   ["sh", "cdpl/contrib/publish-phases/no-kernel-compile-guard.test.sh"],
   ["sh", "cdpl/contrib/publish-phases/fleet-package-sources.test.sh"],
+  ["bash", "cdpl/contrib/publish-trigger/publish-newest-green.test.sh"],
 ]
 
 [checks.release-hook-syntax]

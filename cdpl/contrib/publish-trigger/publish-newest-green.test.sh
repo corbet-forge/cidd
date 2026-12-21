@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# scripts/forgejo/publish-newest-green.test.sh: the publication's decision (srv unit queue-land-publish@ runs it after every landing) against a stubbed forge: the newest
+# green commit already published ends at once; a commit that changes no build or render input publishes and renders nothing; a render-heal commit (it changes the generated tree only) publishes nothing
+# and starts the render of workloads. With UNIT_PATH (the check
+# unit-path-publish-newest-green: the unit's evaluated PATH, hosts/srv/queue.nix) the script runs with exactly that PATH behind the stub, as on srv.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d); trap 'find "$tmp" -delete' EXIT
+fail=0; no() { echo "FAIL: $*"; fail=1; }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@invalid GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+# the forge: main with A (published), B (green, a change of docs only) and H (a render-heal commit: the generated tree only); the checkout the unit runs in, with the forge as origin
+git init -q --bare -b main "$tmp/forge.git"
+git init -q -b main "$tmp/w"; mkdir -p "$tmp/w/scripts/forgejo" "$tmp/w/scripts/publish-phases" "$tmp/w/docs"
+cp "$here/publish-newest-green.sh" "$tmp/w/scripts/forgejo/"; cp "$here/../publish-phases/fleet-source-current.sh" "$tmp/w/scripts/publish-phases/"
+git -C "$tmp/w" add -A; git -C "$tmp/w" commit -q -m A; A=$(git -C "$tmp/w" rev-parse HEAD)
+echo x > "$tmp/w/docs/x.md"; git -C "$tmp/w" add -A; git -C "$tmp/w" commit -q -m B; B=$(git -C "$tmp/w" rev-parse HEAD)
+mkdir -p "$tmp/w/gitops/rendered/corbet-devops"; echo y > "$tmp/w/gitops/rendered/corbet-devops/c.yaml"; git -C "$tmp/w" add -A; git -C "$tmp/w" commit -q -m H; H=$(git -C "$tmp/w" rev-parse HEAD)
+git -C "$tmp/w" push -q "$tmp/forge.git" main; git -C "$tmp/w" remote add origin "file://$tmp/forge.git"
+# curl: commits of main ($LIST, newest first: B and A unless a case says otherwise), statuses of $GREEN green, the signed pointer naming $PUBLISHED, workloads' last render marker $RENDERED
+mkdir "$tmp/bin"
+cat > "$tmp/bin/curl" <<EOF
+#!/bin/sh
+for u; do :; done
+case \$u in
+  *corbet-infra/workloads/commits*) printf '[{"commit":{"message":"render\\\\n\\\\nRendered-From: infra@%s"}}]' "\${RENDERED:-$A}" ;;
+  *commits\?sha=main*) if [ -n "\${LIST:-}" ]; then printf '%s' "\$LIST"; else printf '[{"sha":"$B"},{"sha":"$A"}]'; fi ;;
+  *statuses/\${GREEN:-$B}*) if [ -n "\${STATUSES:-}" ]; then printf '%s' "\$STATUSES"; else printf '[{"id":1,"context":"ci / ci-verdict (push)","status":"success"},{"id":2,"context":"render-fresh / render-fresh (push)","status":"success"}]'; fi ;;
+  *statuses/*) printf '[]' ;;
+  *stable.json) printf '{"payload":"%s"}' "\$(printf '{"deploymentSet":{"hosts":[{"planes":[{"artifact":{"provenance":{"source":{"revision":"%s"}}}}]}]}}' "\$PUBLISHED" | base64 -w0)" ;;
+  *) echo "curl stub: unexpected \$u" >&2; exit 22 ;;
+esac
+EOF
+chmod +x "$tmp/bin/curl"
+pub() { # pub PUBLISHED: the script in the checkout, as the unit starts it (sh, push event), its output
+  (cd "$tmp/w" && env PATH="$tmp/bin:${UNIT_PATH:-$PATH}" PUBLISHED="$1" GITHUB_EVENT_NAME=push GITHUB_SERVER_URL=https://forge.example \
+    GITHUB_REPOSITORY=corbet-infra/infra-corbet-ch FORGE_TOKEN=t sh scripts/forgejo/publish-newest-green.sh 2>&1)
+}
+out=$(pub "$B") || no "published already: exit $?: $out"
+grep -q "the newest green commit is published already" <<< "$out" || no "published already: $out"
+out=$(pub "$A") || no "docs only: exit $?: $out"
+if ! grep -q "newest green commit of main: $B" <<< "$out" || ! grep -q "no build input changed between the published revision and $B: not publishing" <<< "$out" \
+  || grep -q "starting" <<< "$out"; then no "a docs-only commit: $out"; fi
+! grep -q "command not found" <<< "$out" || no "a command is missing: $out"
+# a render-heal commit (only gitops/rendered differs from the last render of workloads, B): nothing is published (no build input), the render IS started: workloads must follow the heal
+# without waiting for the next unrelated merge. The unit's systemctl does not exist here, so the start prints its warning; the line before it names the instance.
+list="[{\"sha\":\"$H\"},{\"sha\":\"$B\"},{\"sha\":\"$A\"}]"
+out=$(LIST=$list GREEN=$H RENDERED=$B pub "$A") || no "a render-heal commit: exit $?: $out"
+grep -q "newest green commit of main: $H" <<< "$out" || no "a render-heal commit: not the newest green: $out"
+grep -q "no build input changed between the published revision and $H: not publishing" <<< "$out" || no "a render-heal commit must publish nothing: $out"
+grep -q "starting fleet-render@$H.service" <<< "$out" || no "a render-heal commit must start the render of workloads: $out"
+! grep -q "starting fleet-publish" <<< "$out" || no "a render-heal commit started a publication: $out"
+# the render of workloads has followed it already (its marker is H): nothing to start
+out=$(LIST=$list GREEN=$H RENDERED=$H pub "$A") || no "a rendered heal commit: exit $?: $out"
+grep -q "no render input changed: not rendering" <<< "$out" || no "a heal commit that is rendered already must start nothing: $out"
+! grep -q "starting" <<< "$out" || no "a rendered heal commit started a unit: $out"
+# the gate of the ccid CI (the publication units set FLEET_CI_GATE_WORKFLOWS and FLEET_CI_GATE_CONTEXT_MAP): verify, history and render each with their own status; the old pair's statuses do not stand in for them
+ccid_env=(FLEET_CI_GATE_WORKFLOWS='verify history render' FLEET_CI_GATE_CONTEXT_MAP='verify=verify / verify (push);history=history / history (push);render=render / render (push)')
+st() { printf '{"id":%s,"context":"%s / %s (push)","status":"%s"}' "$1" "$2" "$2" "$3"; }
+out=$(env "${ccid_env[@]}" STATUSES="[$(st 1 verify success),$(st 2 history success),$(st 3 render success)]" bash -c "$(declare -f pub); tmp=$tmp; pub $A") || no "ccid gate green: exit $?: $out"
+grep -q "newest green commit of main: $B" <<< "$out" || no "ccid gate green: $out"
+out=$(env "${ccid_env[@]}" STATUSES="[$(st 1 verify success),$(st 2 history failure),$(st 3 render success)]" bash -c "$(declare -f pub); tmp=$tmp; pub $A") || no "ccid gate, history red: exit $?: $out"
+grep -q "has every gating workflow (verify history render) green yet: nothing to publish" <<< "$out" || no "a red history must stop the publication: $out"
+out=$(env "${ccid_env[@]}" bash -c "$(declare -f pub); tmp=$tmp; pub $A") || no "ccid gate, only the old pair is green: exit $?: $out"
+grep -q "nothing to publish" <<< "$out" || no "the old pair's statuses must not stand in for the ccid gate: $out"
+[ "$fail" = 0 ] && echo "publish-newest-green: all tests passed"
+exit "$fail"
