@@ -22,7 +22,9 @@ A release is cut by dispatching its release workflow on `main`. It carries, with
 | Program (workflow) | Asset | What |
 |---|---|---|
 | `cidd` (`.forgejo/workflows/release-cidd.yml`) | `cidd-v<version>-x86_64-unknown-linux-musl` | the binary, static (musl); `cidd --version` names the release |
+| `cidd` (`.forgejo/workflows/release-cidd.yml`) | `cidd-v<version>-aarch64-unknown-linux-musl` | the binary, static (musl, aarch64); `cidd --version` names the release |
 | `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `nixdeploy-v<version>-x86_64-unknown-linux-musl` | the binary, static (musl); `nixdeploy --version` names the release and `nixdeploy publish-queue --help` answers |
+| `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `nixdeploy-v<version>-aarch64-unknown-linux-musl` | the binary, static (musl, aarch64); `nixdeploy --version` names the release and `nixdeploy publish-queue --help` answers |
 | `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `nixdeploy-publisher-v<version>.py` | the publisher's queue worker |
 | `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `nixdeploy-publication-v<version>.sh` | the build side's descriptor helpers |
 | `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `fleet-wait-v<version>` | the wait tool |

@@ -4,17 +4,18 @@ schema = 1
 name = "cidd"
 kind = "binary"
 version = "cidd/Cargo.toml"
-platforms = ["linux-x86_64"]
+platforms = ["linux-x86_64", "linux-aarch64"]
 build = ["ccid", "check", "--repo", ".", "--check", "cidd-release-build"]
 
 [program.artifacts]
 linux-x86_64 = "cidd-v{version}-x86_64-unknown-linux-musl"
+linux-aarch64 = "cidd-v{version}-aarch64-unknown-linux-musl"
 
 [[program]]
 name = "cdpl"
 kind = "binary"
 version = "cdpl/Cargo.toml"
-platforms = ["linux-x86_64"]
+platforms = ["linux-x86_64", "linux-aarch64"]
 build = ["ccid", "check", "--repo", ".", "--check", "cdpl-release-build"]
 
 [program.artifacts]
@@ -25,3 +26,4 @@ linux-x86_64 = [
   "fleet-wait-v{version}",
   "cdpl-contrib-v{version}.tar.gz",
 ]
+linux-aarch64 = "nixdeploy-v{version}-aarch64-unknown-linux-musl"
