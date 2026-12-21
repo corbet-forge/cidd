@@ -28,6 +28,6 @@ A release is cut by dispatching its release workflow on `main`. It carries, with
 | `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `nixdeploy-publisher-v<version>.py` | the publisher's queue worker |
 | `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `nixdeploy-publication-v<version>.sh` | the build side's descriptor helpers |
 | `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `fleet-wait-v<version>` | the wait tool |
-| `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `cdpl-contrib-v<version>.tar.gz` | the `cdpl/contrib/` helper scripts (metrics, selectors, publish guard, render source, pointer, render-to-workloads, render-land, deadman, reachability-gate) |
+| `cdpl` (`.forgejo/workflows/release-cdpl.yml`) | `cdpl-contrib-v<version>.tar.gz` | the `cdpl/contrib/` helper scripts (metrics, selectors, publish guard, render source, pointer, render-to-workloads, render-land, deadman, reachability-gate, publish-helpers) |
 
 The releases are declared once, in `.ci/release.toml`; each program is built from the commit the release is dispatched on by its build script in `.ci/` (`cidd-release-build.sh`, `cdpl-release-build.sh`), only when a release is dispatched. The changes of each `cdpl` release are in [`cdpl/CHANGELOG.md`](cdpl/CHANGELOG.md).
