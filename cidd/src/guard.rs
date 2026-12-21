@@ -125,7 +125,7 @@ fn repo_path(repo: &RepoId) -> String {
 
 fn failure(answer: &cidf::http::Response) -> Error {
     match answer.status {
-        401 => Error::Forge(cidf::Error::Unauthorized),
+        401 => Error::Forge(cidf::Error::Unauthorized(answer.excerpt())),
         403 => Error::Forge(cidf::Error::Forbidden(answer.excerpt())),
         status => Error::Forge(cidf::Error::Status {
             status,
@@ -953,7 +953,7 @@ mod tests {
         let (unauthorized, _) = facts_with_error(401);
         assert!(matches!(
             unauthorized.branch(&repo(), "main"),
-            Err(Error::Forge(cidf::Error::Unauthorized))
+            Err(Error::Forge(cidf::Error::Unauthorized(_)))
         ));
         let (no_id, _) = facts(200, r#"{"commit":{}}"#);
         assert!(no_id.branch(&repo(), "main").is_err());

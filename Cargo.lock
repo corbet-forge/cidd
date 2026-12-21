@@ -196,8 +196,8 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "blake3",
- "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf.git?rev=1afb9ade0b91ccd01302ac51d78d5765f12cb9df)",
- "cidk",
+ "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf.git?branch=main)",
+ "cidk 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidk.git?branch=main)",
  "cidr",
  "clap",
  "flate2",
@@ -216,12 +216,13 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf.git?rev=151eac77ead524329356756409d22040d1d717be#151eac77ead524329356756409d22040d1d717be"
+source = "git+https://git.corbet.ch/corbet-forge/cidf.git?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "ureq 3.6.0",
 ]
@@ -229,7 +230,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf.git?rev=1afb9ade0b91ccd01302ac51d78d5765f12cb9df#1afb9ade0b91ccd01302ac51d78d5765f12cb9df"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?rev=6abbb5e42375c2ce4b4a118dd88dca524b9797d3#6abbb5e42375c2ce4b4a118dd88dca524b9797d3"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -242,21 +243,28 @@ dependencies = [
 [[package]]
 name = "cidk"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidk.git?rev=e3a2d9b553a46df28c901d2a14321042f5d0c8fd#e3a2d9b553a46df28c901d2a14321042f5d0c8fd"
+source = "git+https://git.corbet.ch/corbet-forge/cidk.git?branch=main#5e82a042239e38b7aab8b08b4264045521e4e15a"
+
+[[package]]
+name = "cidk"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-forge/cidk?rev=9fe9d7cecca1e511ac6e6908d158ebb5656e69a8#9fe9d7cecca1e511ac6e6908d158ebb5656e69a8"
 
 [[package]]
 name = "cidr"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidr.git?rev=3b560be14f23e0fa2422532bfb11d19f6a3faa19#3b560be14f23e0fa2422532bfb11d19f6a3faa19"
+version = "0.1.6"
+source = "git+https://git.corbet.ch/corbet-forge/cidr.git?branch=main#3a585c0f2f06d126dc0e792c5c8f73b192e06f57"
 dependencies = [
  "anyhow",
- "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf.git?rev=151eac77ead524329356756409d22040d1d717be)",
+ "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf?rev=6abbb5e42375c2ce4b4a118dd88dca524b9797d3)",
+ "cidk 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidk?rev=9fe9d7cecca1e511ac6e6908d158ebb5656e69a8)",
  "clap",
  "flate2",
  "hex",
+ "pinfile",
  "serde",
  "serde_json",
- "sha1",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -928,6 +936,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pinfile"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=62d265fa90668009700210efd3bd5f34da8f7f52#62d265fa90668009700210efd3bd5f34da8f7f52"
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1195,6 +1208,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
 ]
 
 [[package]]
