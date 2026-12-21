@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# fleet-render-land: start the home workloads render for the revision that has just landed (unit fleet-render-land). Two events start it:
+#   * fleet-render-land.path, whenever the receiver records a landing (landed-nixos.json: written only when the target or the revision changes);
+#   * the end of every successful push render (OnSuccess= of fleet-render@): see "owed" below.
+# The record it reads is converged-nixos.json, which the receiver rewrites on EVERY run, about once a minute, with a fresh `recordedAt`, so this script can run at any
+# time and must cost nothing when nothing has landed:
+#   * landed-revision.json (the copy the render units read over their directory bind) is
+#     rewritten only when its content would change: written beside it and renamed over it, on a difference only, so no watcher of it sees an event
+#     for an identical write;
+#   * a revision is requested once (the marker file), however often the record is rewritten, and an unchanged revision prints nothing.
+#
+# Owed. A render reads landed-revision.json at one point of its run (fleet-render.sh) and a start of a unit that is running is a no-op (systemd joins the request to
+# the running job): a render of this very commit that began before the landing, started by the publication step or the queue the moment the commit reached main, can be past that
+# read when the landing arrives, and then it renders the PREVIOUS landed revision, ends, and the landing's own start was lost. So a landing makes this script OWE one render (the file <marker>.owed) and the owed render is requested only
+# when no instance of that name is running; the end of the running instance (OnSuccess=) runs this script again, which then finds the unit idle and starts it. The start
+# comes after the landing record was written, so the run reads the landed revision. One run per landing, no timer, no polling: the next event is the end of the run.
+#
+# Environment (the unit sets them; all three FRL paths below are required, with no
+# caller-specific defaults in this moved copy — the previous caller set only
+# FRL_MARKER and relied on the other two defaults, so a later caller-switch slice
+# must set all three before this copy serves):
+#   FRL_RECORD (required: the converged record to read),
+#   FRL_LANDED (required: the landed-revision.json copy the render units read),
+#   FRL_MARKER (required: the last revision a render was requested for),
+#   FRL_SYSTEMCTL (the test's stand-in).
+set -eu
+record=${FRL_RECORD:?FRL_RECORD: the converged record to read}
+landed=${FRL_LANDED:?FRL_LANDED: the landed-revision.json copy the render units read}
+marker=${FRL_MARKER:?FRL_MARKER: the file that holds the last revision a render was requested for}
+owed=$marker.owed
+systemctl_bin=${FRL_SYSTEMCTL:-systemctl}
+
+rev=$(jq -r '.sourceRevision // empty' "$record")
+case "$rev" in *[!0-9a-f]* | "") echo "no landed revision in the converged record"; exit 0 ;; esac
+[ "${#rev}" -eq 40 ] || { echo "not a full commit id: $rev"; exit 0; }
+
+# the render units see the pipeline's directory over their bind, not this host's record: hand them the landed revision there,
+# atomically, and only when it differs from what is there
+want=$(jq -n --arg r "$rev" '{sourceRevision: $r}')
+if [ "$(cat "$landed" 2> /dev/null || true)" != "$want" ]; then
+  printf '%s\n' "$want" > "$landed.new" && chmod 0644 "$landed.new" && mv -f "$landed.new" "$landed"
+fi
+
+# a new revision owes a render (the owed file first: a crash between the two writes leaves the marker behind, and the next run owes again)
+if [ "$(cat "$marker" 2> /dev/null || true)" != "$rev" ]; then
+  printf '%s\n' "$rev" > "$owed"
+  printf '%s\n' "$rev" > "$marker"
+fi
+[ -e "$owed" ] || exit 0
+
+unit="fleet-render@$rev.service"
+case $("$systemctl_bin" show -p ActiveState --value "$unit") in
+  active | activating | reloading | deactivating)
+    echo "$unit is running and may have read an older landed revision: its render stays owed, the end of that run starts it again"
+    exit 0
+    ;;
+esac
+"$systemctl_bin" start --no-block "$unit"
+rm -f "$owed"
+echo "started $unit"

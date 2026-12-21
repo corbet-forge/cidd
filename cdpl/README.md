@@ -16,6 +16,7 @@ release of this repository by version and checksum and compiles nothing.
 | `contrib/render/` | the landed-revision choice for cluster rendering (`render_source_home`, `render_source_fra`, `render_head_is_landed_source`; the generated tree is declared by the caller) and its test |
 | `contrib/pointer/` | the signed `stable.json` pointer reader (`verified_payload`, `revision`, `fetch`, verified through `nixdeploy verify-release`) and its stdlib-only test |
 | `contrib/render-to-workloads/` | the sealed one-commit render publisher into the workloads repository (signed render with the `Argocd-gpg-seal` step; needs `git`, `gpg`, `rsync`, `ssh`, and takes `COPY_TO_WORKLOADS` as the copy step stand-in point) and its test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
+| `contrib/render-land/` | the owed-render trigger (`fleet-render-land`): hands a landed revision to the render units once and owes the render while one is running; run only by a host unit that sets the three required `FRL_RECORD`, `FRL_LANDED` and `FRL_MARKER` variables (`FRL_SYSTEMCTL` is the test's stand-in) and its test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 
 ```
 cargo test --locked -p nixdeploy
@@ -29,6 +30,7 @@ bash cdpl/contrib/guard/fleet-publish-guard.test.sh
 bash cdpl/contrib/render/render-source.test.sh
 python3 cdpl/contrib/pointer/test_pointer.py
 bash cdpl/contrib/render-to-workloads/render-to-workloads.test.sh
+bash cdpl/contrib/render-land/fleet-render-land.test.sh cdpl/contrib/render-land/fleet-render-land
 ```
 
 Build: `cargo build --release --locked`. Run: `nixdeploy --help` lists the subcommands; `publisher/` and `fleet-wait/` are run as they are (their settings are listed in their own READMEs).

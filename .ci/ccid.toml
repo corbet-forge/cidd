@@ -26,6 +26,7 @@ commands = [
   ["bash", "cdpl/contrib/render/render-source.test.sh"],
   ["python3", "cdpl/contrib/pointer/test_pointer.py"],
   ["bash", "cdpl/contrib/render-to-workloads/render-to-workloads.test.sh"],
+  ["bash", "cdpl/contrib/render-land/fleet-render-land.test.sh", "cdpl/contrib/render-land/fleet-render-land"],
 ]
 
 [checks.release-hook-syntax]
