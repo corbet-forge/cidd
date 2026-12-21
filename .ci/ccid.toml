@@ -13,9 +13,22 @@ jobs = ["verify"]
 kind = "cargo"
 workspace = true
 
+[checks.cdpl-scripts]
+kind = "commands"
+commands = [
+  ["sh", "cdpl/publisher/nixdeploy-publisher.test.sh"],
+  ["sh", "cdpl/publisher/nixdeploy-publication.test.sh"],
+  ["bash", "cdpl/fleet-wait/fleet-wait.test.sh"],
+  ["bash", "cdpl/contrib/metrics/nixdeploy-metrics.test.sh"],
+  ["bash", "cdpl/contrib/metrics/nixdeploy-box-metrics.test.sh"],
+]
+
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test"]
+checks = ["test", "cdpl-scripts"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
+
+[runtime]
+tools = ["python3", "jq", "git", "coreutils"]

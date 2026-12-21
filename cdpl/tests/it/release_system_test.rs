@@ -58,7 +58,7 @@ fn artifact(path: &str, byte: u8, revision_digit: char) -> Artifact {
         provenance: ArtifactProvenance {
             source: SourceProvenance {
                 repository: "https://github.com/example/infra".to_string(),
-                revision: std::iter::repeat(revision_digit).take(40).collect(),
+                revision: std::iter::repeat_n(revision_digit, 40).collect(),
                 lock_digest: format!("sha256:{}", format!("{:02x}", byte).repeat(32)),
             },
             builder: BuilderProvenance {
@@ -492,7 +492,7 @@ fn verified_inventory_contains_every_plane_and_managed_boot_root_once() {
         .get_mut("nixos")
         .unwrap()
         .boot = Some(ReleaseBootSpec::Managed {
-        roles: nixdeploy::release::ReleaseBootRoles {
+        roles: Box::new(nixdeploy::release::ReleaseBootRoles {
             primary: nixdeploy::release::ReleaseBootArtifact {
                 artifact: artifact(PATH_B, 2, 'b'),
                 image: Some("provider-image-id".to_string()),
@@ -501,7 +501,7 @@ fn verified_inventory_contains_every_plane_and_managed_boot_root_once() {
                 artifact: artifact(PATH_C, 3, 'c'),
                 image: None,
             }),
-        },
+        }),
     });
     let envelope = nixdeploy::release::sign_release(
         DeploymentSet::new(hosts),

@@ -1,9 +1,5 @@
 # cdpl
 
-<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
-**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
-<!-- ccid:security:end -->
-
 Delivery of prebuilt system closures: signed release pointers, receivers and activation. The deployment system's own code,
 released as files; the Nix modules that run it on a machine live in the deployer repository `nixdeploy`, which fetches a
 release of this repository by version and checksum and compiles nothing.
@@ -14,12 +10,15 @@ release of this repository by version and checksum and compiles nothing.
 | `lib/schema.json` | the manifest schema, compiled into the binary |
 | [`publisher/`](publisher/README.md) | the publisher's queue worker (Python) and the build side's descriptor helpers (sh + jq) |
 | [`fleet-wait/`](fleet-wait/README.md) | a read-only wait-for-fact tool for the people and agents who land changes (landed, converged, published, CI gates) |
+| `contrib/metrics/` | the metrics writer helpers (`nixdeploy-metrics`, `nixdeploy-box-metrics`) and their tests |
 
 ```
-cargo test --locked
-sh publisher/nixdeploy-publisher.test.sh
-sh publisher/nixdeploy-publication.test.sh
-bash fleet-wait/fleet-wait.test.sh
+cargo test --locked -p nixdeploy
+sh cdpl/publisher/nixdeploy-publisher.test.sh
+sh cdpl/publisher/nixdeploy-publication.test.sh
+bash cdpl/fleet-wait/fleet-wait.test.sh
+bash cdpl/contrib/metrics/nixdeploy-metrics.test.sh
+bash cdpl/contrib/metrics/nixdeploy-box-metrics.test.sh
 ```
 
 Build: `cargo build --release --locked`. Run: `nixdeploy --help` lists the subcommands; `publisher/` and `fleet-wait/` are run as they are (their settings are listed in their own READMEs).

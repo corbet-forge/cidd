@@ -241,7 +241,7 @@ impl fmt::Display for CompatibilityError {
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ReleaseBootSpec {
     None,
-    Managed { roles: ReleaseBootRoles },
+    Managed { roles: Box<ReleaseBootRoles> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1196,6 +1196,7 @@ impl PromotionLock {
     fn acquire(path: &Path) -> Result<Self, PromotionError> {
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(path)
