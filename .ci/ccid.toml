@@ -33,6 +33,7 @@ commands = [
   ["sh", "cdpl/contrib/publish-helpers/fleet-eval-cache.test.sh"],
   ["sh", "cdpl/contrib/publish-helpers/fleet-cron-slot.test.sh"],
   ["sh", "cdpl/contrib/publish-helpers/fleet-phase-metrics.test.sh"],
+  ["sh", "cdpl/contrib/publish-phases/fleet-build-phases.test.sh"],
 ]
 
 [checks.release-hook-syntax]

@@ -20,6 +20,7 @@ release of this repository by version and checksum and compiles nothing.
 | `contrib/deadman/` | the dead-man switch for hand-driven network changes (`deadman.sh`): arms a countdown (`DEADMAN_STATE`, `DEADMAN_REJECTED_FILE`, `DEADMAN_PLANE`, `DEADMAN_PAUSE`; the `DEADMAN_SYSTEMD_RUN_DIR`, `DEADMAN_CURRENT_SYSTEM` and `DEADMAN_PROFILES_DIR` overrides default to the production paths) that rolls back to the armed generation on expiry and holds the paused timers until `release`, and its hermetic test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 | `contrib/reachability-gate/` | the post-activation reachability health gate (`reachability-gate.sh`): the LAN address and route, the gateway, the LAN peers, the sshd banner and (optionally) the overlay address and peers, all configured through `GATE_*` variables, and its hermetic test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 | `contrib/publish-helpers/` | the fleet publication helpers sourced by host-closure publication jobs: the crash-recoverable heartbeat-directory lease (`fleet-cache-lock`, configured through `FLEET_CACHE_LOCK` and the `FLEET_LOCK_*` variables), the evaluation-receipt cache (`fleet-eval-cache`, schema 1, keyed on the source, lock, client, daemon, system, hosts, planes and exclude inputs), the scheduled-run slot check (`fleet-cron-slot`, the full slot is the quarter holding minute 17) and best-effort phase timings (`fleet-phase-metrics`), and their tests. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
+| `contrib/publish-phases/` | the two-phase fleet publication transaction (`fleet-build-phases`): phase A realizes every selected installable in one batch and leaves per-run out-links as GC roots; phase B, under the cache-writer lease, audits the union once, publishes to the signed cache once and writes the mirror-spool request. Sourced library (not executable) and its test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 
 ```
 cargo test --locked -p nixdeploy
@@ -40,6 +41,7 @@ sh cdpl/contrib/publish-helpers/fleet-cache-lock.test.sh
 sh cdpl/contrib/publish-helpers/fleet-eval-cache.test.sh
 sh cdpl/contrib/publish-helpers/fleet-cron-slot.test.sh
 sh cdpl/contrib/publish-helpers/fleet-phase-metrics.test.sh
+sh cdpl/contrib/publish-phases/fleet-build-phases.test.sh
 ```
 
 Build: `cargo build --release --locked`. Run: `nixdeploy --help` lists the subcommands; `publisher/` and `fleet-wait/` are run as they are (their settings are listed in their own READMEs).
@@ -58,7 +60,7 @@ A release is cut by dispatching the release workflow (`.forgejo/workflows/releas
 | `nixdeploy-publisher-v<version>.py` | the publisher's queue worker |
 | `nixdeploy-publication-v<version>.sh` | the descriptor helpers |
 | `fleet-wait-v<version>` | the wait tool |
-| `cdpl-contrib-v<version>.tar.gz` | the `cdpl/contrib/` helper scripts (metrics, selectors, publish guard, render source, pointer, render-to-workloads, render-land, deadman, reachability-gate, publish-helpers), entries sorted, owned by 0:0, mtime fixed to the commit time |
+| `cdpl-contrib-v<version>.tar.gz` | the `cdpl/contrib/` helper scripts (metrics, selectors, publish guard, render source, pointer, render-to-workloads, render-land, deadman, reachability-gate, publish-helpers, publish-phases), entries sorted, owned by 0:0, mtime fixed to the commit time |
 
 The receiver starts `nix`, `nix-store` and the activation commands of the machine by name or by configured path. A deployment consumes a release by pinning its version and the checksum from `SHA256SUMS`; the deployer repository `nixdeploy` fetches the files and verifies them. The changes of each release are in [CHANGELOG.md](CHANGELOG.md).
 
