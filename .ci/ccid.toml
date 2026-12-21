@@ -21,6 +21,10 @@ commands = [
   ["bash", "cdpl/fleet-wait/fleet-wait.test.sh"],
   ["bash", "cdpl/contrib/metrics/nixdeploy-metrics.test.sh"],
   ["bash", "cdpl/contrib/metrics/nixdeploy-box-metrics.test.sh"],
+  ["sh", "cdpl/contrib/selectors/nixdeploy-selectors.test.sh"],
+  ["bash", "cdpl/contrib/guard/fleet-publish-guard.test.sh"],
+  ["bash", "cdpl/contrib/render/render-source.test.sh"],
+  ["python3", "cdpl/contrib/pointer/test_pointer.py"],
 ]
 
 [jobs.verify]

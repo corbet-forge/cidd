@@ -11,6 +11,10 @@ release of this repository by version and checksum and compiles nothing.
 | [`publisher/`](publisher/README.md) | the publisher's queue worker (Python) and the build side's descriptor helpers (sh + jq) |
 | [`fleet-wait/`](fleet-wait/README.md) | a read-only wait-for-fact tool for the people and agents who land changes (landed, converged, published, CI gates) |
 | `contrib/metrics/` | the metrics writer helpers (`nixdeploy-metrics`, `nixdeploy-box-metrics`) and their tests |
+| `contrib/selectors/` | the host/plane selector grammar for delivery actions (`nixdeploy-selectors`: allow-lists, deny-list, named selectors) and its test |
+| `contrib/guard/` | the fleet-publish no-downgrade guard (`publish_guard`) and unit coalescing (`publish_coalesce`) helpers and their test |
+| `contrib/render/` | the landed-revision choice for cluster rendering (`render_source_home`, `render_source_fra`, `render_head_is_landed_source`; the generated tree is declared by the caller) and its test |
+| `contrib/pointer/` | the signed `stable.json` pointer reader (`verified_payload`, `revision`, `fetch`, verified through `nixdeploy verify-release`) and its stdlib-only test |
 
 ```
 cargo test --locked -p nixdeploy
@@ -19,6 +23,10 @@ sh cdpl/publisher/nixdeploy-publication.test.sh
 bash cdpl/fleet-wait/fleet-wait.test.sh
 bash cdpl/contrib/metrics/nixdeploy-metrics.test.sh
 bash cdpl/contrib/metrics/nixdeploy-box-metrics.test.sh
+sh cdpl/contrib/selectors/nixdeploy-selectors.test.sh
+bash cdpl/contrib/guard/fleet-publish-guard.test.sh
+bash cdpl/contrib/render/render-source.test.sh
+python3 cdpl/contrib/pointer/test_pointer.py
 ```
 
 Build: `cargo build --release --locked`. Run: `nixdeploy --help` lists the subcommands; `publisher/` and `fleet-wait/` are run as they are (their settings are listed in their own READMEs).
