@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "443171a8b33d2b76a064ec102b487b14c8db54f8e2b3580eaf702f0cd8ec8d38",
+  "manifest_sha256": "0e76d1f0281d9972a33b450ff4b2afe2d6b3a400ef05c83c5dfd1be5caebc4ee",
   "jobs": {
     "verify": {
       "job": "verify",
@@ -10,6 +10,7 @@
       "checks": [
         "test",
         "cdpl-scripts",
+        "release-hook-syntax",
         "portable-paths"
       ],
       "workflow": "ci",

@@ -9,6 +9,12 @@
 - contract: `auto-restart-queued` (the sub-state of a failed service whose restart waits behind other jobs, systemd 254 and later) counts as `auto-restart`.
 - switch: the switch unit asks the floor (`floor_permits`) before it activates the journal's target, so a hand-started unit with a stale or restored journal cannot put a closure below the floor on the machine; it records that nothing ran and why.
 
+## 0.3.0
+
+- `nixdeploy`: this package now lives in the `corbet-forge/cidd` workspace as `cdpl/`, released together with `cidd` by the release flow declared in `.ci/release.toml`: the static `nixdeploy` binary, the publisher scripts, `fleet-wait`, and the new deterministic `cdpl-contrib` tarball of `contrib/`.
+- `nixdeploy publish-queue`: the publisher queue worker as a subcommand of the binary: verify each immutable request descriptor, promote it in process, and remove its queue root only after the durable terminal result.
+- `contrib/`: the helper scripts (metrics, selectors, publish guard, render source and pointer helpers) are part of the release bundle as `cdpl-contrib-v<version>.tar.gz`.
+
 ## 0.2.0
 
 - receiver: the whole gate has ONE declared deadline, `gateDeadlineSeconds` (default 600): the `healthGate` commands and the contract (state, readiness and failed-units probes, settle and stable waits) share it. A probe still running when it passes is killed with its process group and the gate FAILS with "timed out ... while <step>"; the journal keeps the same words. A deferred unit's start is bounded (30 s) and only ever a note. A hung probe can no longer hold the run, and its lock, forever.
