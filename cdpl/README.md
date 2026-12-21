@@ -129,15 +129,24 @@ machine as it is, pins nothing and ends as `failed` with stage `blocked`, whose 
 later run continues it forward (activate again, judge again). Without a declaration a failure is pinned and rolled back, as
 before.
 
-## The publisher as a subcommand (not done)
+## The publisher as a subcommand
 
-The queue worker stays Python until it is rewritten on its own (one unit, its tests as the contract). A Rust
-`nixdeploy publish-queue` needs: strict JSON reading that refuses duplicate keys (serde_json does not by default: a
-visitor or a `serde_json::Value` pass with a key set); the descriptor checks (`requestId`, `sha256:` deployment set,
-token and plane allow-lists, store-path containment with no symlink escape); the canonical request encoding and its
-SHA-256; the drain loop (one pass, or a watch window polled at an interval); the hand-over to `promote` as a function
-call instead of a child process; the terminal-result read and the directory `fsync` before a queue root is removed. The
-two shell tests drive the worker from outside and stay the contract.
+`nixdeploy publish-queue` (`src/publish_queue.rs`) is the Rust queue worker: the same checks, messages and stdout lines as
+`publisher/nixdeploy-publisher.py`, but it calls `promote` in process instead of spawning the configured runtime, so the
+publisher container no longer needs Python 3. The Python worker stays for transition compatibility until a later `infra`
+switch adopts the subcommand from a published release; the two shell tests in `publisher/` remain the external contract
+for both.
+
+What the subcommand carries over, item for item: strict JSON reading that refuses duplicate keys at every nesting level
+(a `serde` visitor, not serde_json's default `Value`); immutable `O_NOFOLLOW` descriptor reading (`0444`, at most 1 MiB,
+unchanged across the read); the descriptor checks (`requestId` canonical SHA-256, `sha256:` deployment set, token and
+plane allow-lists, store-path containment with no symlink escape, exact UTC `builtAt`); the canonical request encoding
+(sorted keys, compact separators, Python `json.dumps` string escaping); the drain loop (newest first, one pass or a
+watch window polled at an interval); the in-process hand-over to `promote`; and the terminal-result read plus directory
+`fsync` before a queue root is removed. Configuration is flags with the Python worker's environment variables as
+defaults (`NIXDEPLOY_PUBLISH_QUEUE`, `NIXDEPLOY_PUBLISH_STATE`, `NIXDEPLOY_MANIFEST_SIGNING_KEY`,
+`NIXDEPLOY_STORE_ROOT`, `NIXDEPLOY_PUBLISH_POINTER`, `NIXDEPLOY_PUBLISH_ORIGIN_EPOCH`,
+`NIXDEPLOY_PUBLISH_WATCH_SECONDS`, `NIXDEPLOY_PUBLISH_WATCH_INTERVAL`).
 
 ## Licence
 

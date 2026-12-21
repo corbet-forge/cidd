@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nixdeploy::promote;
 use nixdeploy::publish;
+use nixdeploy::publish_queue;
 use nixdeploy::receive;
 use nixdeploy::rollout;
 use nixdeploy::switch;
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
     match subcommand.as_str() {
         "receive" => receive_main(rest),
         "publish" => publish_main(rest),
+        "publish-queue" => publish_queue_main(rest),
         "promote" => promote_main(rest),
         "rollout" => rollout_main(rest),
         "notify" => notify_main(rest),
@@ -231,6 +233,35 @@ fn switch_main(args: &[String]) -> ExitCode {
     }
 }
 
+fn publish_queue_main(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", publish_queue::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match publish_queue::parse_args(args) {
+        Ok(config) => config,
+        Err(publish_queue::PublishQueueError::Usage(message)) => {
+            eprintln!(
+                "nixdeploy publish-queue: {}\n\n{}",
+                message,
+                publish_queue::USAGE
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
+        Err(error) => {
+            eprintln!("nixdeploy publisher: {}", error);
+            return ExitCode::FAILURE;
+        }
+    };
+    match publish_queue::run(&parsed) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("nixdeploy publisher: {}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn publish_main(args: &[String]) -> ExitCode {
     let parsed = match publish::parse_args(args) {
         Ok(a) => a,
@@ -275,6 +306,11 @@ nixdeploy -- deliver a prebuilt closure to a machine that did not build it.
       Render the manifest, sign it, write it and its detached signature.
       Builds nothing and uploads nothing. `nixdeploy publish` with no arguments
       prints its own flags.
+
+  nixdeploy publish-queue [--queue DIR] [--state DIR] [--signing-key-file FILE] ...
+      The publisher queue worker: verify each immutable request descriptor, promote it
+      in process, and remove its queue root only after the durable terminal result.
+      See `nixdeploy publish-queue --help`.
 
   nixdeploy promote --targets FILE --origin DIR --expected-base ID|none ...
       Trusted release-service boundary: content-address, sign, journal and atomically move

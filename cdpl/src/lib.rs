@@ -30,6 +30,7 @@ pub mod notify;
 pub mod outcome;
 pub mod promote;
 pub mod publish;
+pub mod publish_queue;
 pub mod receive;
 pub mod release;
 pub mod report;
