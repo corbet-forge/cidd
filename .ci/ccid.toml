@@ -35,6 +35,7 @@ commands = [
   ["sh", "cdpl/contrib/publish-helpers/fleet-phase-metrics.test.sh"],
   ["sh", "cdpl/contrib/publish-phases/fleet-build-phases.test.sh"],
   ["sh", "cdpl/contrib/publish-phases/fleet-batched-realization.test.sh"],
+  ["sh", "cdpl/contrib/publish-phases/fleet-source-current.test.sh"],
 ]
 
 [checks.release-hook-syntax]
