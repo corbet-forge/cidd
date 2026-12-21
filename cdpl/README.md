@@ -17,6 +17,8 @@ release of this repository by version and checksum and compiles nothing.
 | `contrib/pointer/` | the signed `stable.json` pointer reader (`verified_payload`, `revision`, `fetch`, verified through `nixdeploy verify-release`) and its stdlib-only test |
 | `contrib/render-to-workloads/` | the sealed one-commit render publisher into the workloads repository (signed render with the `Argocd-gpg-seal` step; needs `git`, `gpg`, `rsync`, `ssh`, and takes `COPY_TO_WORKLOADS` as the copy step stand-in point) and its test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 | `contrib/render-land/` | the owed-render trigger (`fleet-render-land`): hands a landed revision to the render units once and owes the render while one is running; run only by a host unit that sets the three required `FRL_RECORD`, `FRL_LANDED` and `FRL_MARKER` variables (`FRL_SYSTEMCTL` is the test's stand-in) and its test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
+| `contrib/deadman/` | the dead-man switch for hand-driven network changes (`deadman.sh`): arms a countdown (`DEADMAN_STATE`, `DEADMAN_REJECTED_FILE`, `DEADMAN_PLANE`, `DEADMAN_PAUSE`; the `DEADMAN_SYSTEMD_RUN_DIR`, `DEADMAN_CURRENT_SYSTEM` and `DEADMAN_PROFILES_DIR` overrides default to the production paths) that rolls back to the armed generation on expiry and holds the paused timers until `release`, and its hermetic test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
+| `contrib/reachability-gate/` | the post-activation reachability health gate (`reachability-gate.sh`): the LAN address and route, the gateway, the LAN peers, the sshd banner and (optionally) the overlay address and peers, all configured through `GATE_*` variables, and its hermetic test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 
 ```
 cargo test --locked -p nixdeploy
@@ -31,6 +33,8 @@ bash cdpl/contrib/render/render-source.test.sh
 python3 cdpl/contrib/pointer/test_pointer.py
 bash cdpl/contrib/render-to-workloads/render-to-workloads.test.sh
 bash cdpl/contrib/render-land/fleet-render-land.test.sh cdpl/contrib/render-land/fleet-render-land
+bash cdpl/contrib/deadman/deadman.test.sh
+bash cdpl/contrib/reachability-gate/reachability-gate.test.sh
 ```
 
 Build: `cargo build --release --locked`. Run: `nixdeploy --help` lists the subcommands; `publisher/` and `fleet-wait/` are run as they are (their settings are listed in their own READMEs).
@@ -40,17 +44,18 @@ The crate's tests start no external tool: the store, the substituter and the clo
 
 ## Releases
 
-A release is cut by dispatching the release workflow (`.forgejo/workflows/release.yml`) on `main`. It carries, with a `SHA256SUMS` file, on the forge's release page:
+A release is cut by dispatching the release workflow (`.forgejo/workflows/release-cdpl.yml`) on `main`. The releases are declared once in `.ci/release.toml`; each program is built from the commit the release is dispatched on by its build script in `.ci/` (`cdpl-release-build.sh`), only when a release is dispatched. It carries, with a `SHA256SUMS` file, on the forge's release page:
 
 | Asset | What |
 |---|---|
 | `nixdeploy-v<version>-x86_64-unknown-linux-musl` | the binary, static (musl), no libraries at run time; `nixdeploy --version` names the release |
+| `nixdeploy-v<version>-aarch64-unknown-linux-musl` | the binary, static (musl, aarch64); `nixdeploy --version` names the release |
 | `nixdeploy-publisher-v<version>.py` | the publisher's queue worker |
 | `nixdeploy-publication-v<version>.sh` | the descriptor helpers |
 | `fleet-wait-v<version>` | the wait tool |
+| `cdpl-contrib-v<version>.tar.gz` | the `cdpl/contrib/` helper scripts (metrics, selectors, publish guard, render source, pointer, render-to-workloads, render-land, deadman, reachability-gate), entries sorted, owned by 0:0, mtime fixed to the commit time |
 
-The receiver starts `nix`, `nix-store` and the activation commands of the machine by name or by configured path. A release
-is built from the tagged commit by `.ci/release-build.sh`, only when one is dispatched. A deployment consumes a release by pinning its version and the checksum from `SHA256SUMS`; the deployer repository `nixdeploy` fetches the files and verifies them. The changes of each release are in [CHANGELOG.md](CHANGELOG.md).
+The receiver starts `nix`, `nix-store` and the activation commands of the machine by name or by configured path. A deployment consumes a release by pinning its version and the checksum from `SHA256SUMS`; the deployer repository `nixdeploy` fetches the files and verifies them. The changes of each release are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Transitions
 
