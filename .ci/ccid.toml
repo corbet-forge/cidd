@@ -25,6 +25,7 @@ commands = [
   ["bash", "cdpl/contrib/guard/fleet-publish-guard.test.sh"],
   ["bash", "cdpl/contrib/render/render-source.test.sh"],
   ["python3", "cdpl/contrib/pointer/test_pointer.py"],
+  ["bash", "cdpl/contrib/render-to-workloads/render-to-workloads.test.sh"],
 ]
 
 [checks.release-hook-syntax]
@@ -39,7 +40,7 @@ workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
 [runtime]
-tools = ["python3", "jq", "git", "coreutils"]
+tools = ["python3", "jq", "git", "coreutils", "gnupg", "rsync"]
 
 # The releases of this repository are cut by cidr's release flow (.ci/release.toml; forge release only, no registry):
 # this repository's own programs, cidd and cdpl (the nixdeploy binary, publisher scripts, fleet-wait and the contrib
