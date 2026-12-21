@@ -197,6 +197,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "cidf 0.1.0 (git+https://git.corbet.ch/corbet-forge/cidf.git?rev=1afb9ade0b91ccd01302ac51d78d5765f12cb9df)",
+ "cidk",
  "cidr",
  "clap",
  "flate2",
@@ -237,6 +238,11 @@ dependencies = [
  "sha2 0.11.3",
  "ureq 3.6.0",
 ]
+
+[[package]]
+name = "cidk"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-forge/cidk.git?rev=e3a2d9b553a46df28c901d2a14321042f5d0c8fd#e3a2d9b553a46df28c901d2a14321042f5d0c8fd"
 
 [[package]]
 name = "cidr"

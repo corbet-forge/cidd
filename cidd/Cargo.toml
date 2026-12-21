@@ -19,6 +19,7 @@ anyhow = "1"
 base64 = "0.23"
 blake3 = "1"
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "1afb9ade0b91ccd01302ac51d78d5765f12cb9df" }
+cidk = { git = "https://git.corbet.ch/corbet-forge/cidk.git", rev = "e3a2d9b553a46df28c901d2a14321042f5d0c8fd", default-features = false }
 cidr = { git = "https://git.corbet.ch/corbet-forge/cidr.git", rev = "3b560be14f23e0fa2422532bfb11d19f6a3faa19" }
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"

@@ -1,9 +1,11 @@
 //! A secret held in memory. Its `Debug` and `Display` always print `[redacted]`.
+//!
+//! File and environment reading is delegated to the shared `cidk::leaf` reader in
+//! [`cidk::leaf::Mode::ModeChecked`]: one trailing newline (then one `\r`) is removed, and a file
+//! accessible by group or others is refused.
 
 use crate::{Error, Result};
 use std::fmt;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// Test and development fallback only: the Cloudflare API token as an environment variable, used when no
@@ -14,97 +16,60 @@ pub const FORGE_TOKEN_VAR: &str = "CIDD_FORGE_TOKEN";
 /// Test and development fallback only: the package-write token as an environment variable.
 pub const PACKAGE_TOKEN_VAR: &str = "CIDD_PACKAGE_TOKEN";
 /// The credentials directory a systemd unit provides (`LoadCredential=`, `ImportCredential=`).
-pub const CREDENTIALS_DIRECTORY_VAR: &str = "CREDENTIALS_DIRECTORY";
+pub const CREDENTIALS_DIRECTORY_VAR: &str = cidk::leaf::CREDENTIALS_DIRECTORY_VAR;
 /// The Cloudflare API token, a file of the credentials directory.
-pub const CLOUDFLARE_TOKEN_FILE: &str = "cloudflare-token";
+pub const CLOUDFLARE_TOKEN_FILE: &str = cidk::leaf::names::CLOUDFLARE_TOKEN;
 /// The forge token that reads the repository and the release and sets commit statuses.
-pub const FORGE_TOKEN_FILE: &str = "forge-token";
+pub const FORGE_TOKEN_FILE: &str = cidk::leaf::names::FORGE_TOKEN;
 /// The forge token that may write generic packages (the journal). When absent, the forge token is used.
-pub const PACKAGE_TOKEN_FILE: &str = "package-token";
+pub const PACKAGE_TOKEN_FILE: &str = cidk::leaf::names::PACKAGE_TOKEN;
 /// The SSH command (read-only fetch key, pinned host keys) that `ccid`'s job runtime sets for the job.
 pub const SSH_COMMAND_VAR: &str = "GIT_SSH_COMMAND";
 
 /// A credential value. It is never printed through `Debug`, `Display` or serialization.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
+pub struct Secret(cidk::leaf::Secret);
 
 impl Secret {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(cidk::leaf::Secret::new(value))
     }
 
     pub fn expose(&self) -> &str {
-        &self.0
+        self.0.expose()
     }
 
     /// Read a credential file. The file must not be readable or writable by group or others, and one trailing
     /// newline is removed.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let meta = fs::metadata(path).map_err(|e| {
-            Error::Secret(format!("cannot read credential {}: {e}", path.display()))
-        })?;
-        if !meta.is_file() {
+        let Some(file_name) = path.file_name() else {
             return Err(Error::Secret(format!(
                 "credential {} is not a regular file",
                 path.display()
             )));
-        }
-        let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(Error::Secret(format!(
-                "credential {} is accessible by group or others (mode {:o})",
-                path.display(),
-                mode & 0o777
-            )));
-        }
-        let bytes = fs::read(path).map_err(|e| {
-            Error::Secret(format!("cannot read credential {}: {e}", path.display()))
-        })?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| Error::Secret(format!("credential {} is not UTF-8", path.display())))?;
-        let trimmed = text.strip_suffix('\n').unwrap_or(&text);
-        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-        if trimmed.is_empty() {
-            return Err(Error::Secret(format!(
-                "credential {} is empty",
-                path.display()
-            )));
-        }
-        Ok(Self(trimmed.to_owned()))
+        };
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        cidk::leaf::Directory::in_dir(parent)
+            .read(&file_name.to_string_lossy(), cidk::leaf::Mode::ModeChecked)
+            .map(Self)
+            .map_err(|e| Error::Secret(e.to_string()))
     }
 
     /// Read a credential from the environment variable `name`. An unset, empty or non-UTF-8 variable is refused;
     /// the error names the variable, never its value.
     pub fn from_env(name: &str) -> Result<Self> {
-        Self::from_env_value(name, std::env::var_os(name))
-    }
-
-    fn from_env_value(name: &str, value: Option<std::ffi::OsString>) -> Result<Self> {
-        let Some(value) = value else {
-            return Err(Error::Secret(format!(
-                "the environment variable {name} is not set"
-            )));
-        };
-        let text = value
-            .into_string()
-            .map_err(|_| Error::Secret(format!("the environment variable {name} is not UTF-8")))?;
-        let trimmed = text.trim_end_matches(['\n', '\r']);
-        if trimmed.is_empty() {
-            return Err(Error::Secret(format!(
-                "the environment variable {name} is empty"
-            )));
-        }
-        Ok(Self(trimmed.to_owned()))
+        cidk::leaf::secret_from_env(name)
+            .map(Self)
+            .map_err(|e| Error::Secret(e.to_string()))
     }
 
     /// Replace every occurrence of the secret in `text` with `[redacted]`.
     pub fn redact(&self, text: &str) -> String {
-        if self.0.is_empty() {
-            text.to_owned()
-        } else {
-            text.replace(&self.0, "[redacted]")
-        }
+        self.0.redact(text)
     }
 }
 
@@ -150,22 +115,19 @@ pub enum TokenSource {
 impl TokenSource {
     /// The directory given, else `$CREDENTIALS_DIRECTORY`, else the environment.
     pub fn resolve(directory: Option<std::path::PathBuf>) -> Self {
-        match directory.or_else(|| {
-            std::env::var_os(CREDENTIALS_DIRECTORY_VAR)
-                .filter(|value| !value.is_empty())
-                .map(std::path::PathBuf::from)
-        }) {
-            Some(directory) => TokenSource::Directory(directory),
-            None => TokenSource::Environment,
+        match cidk::leaf::Directory::resolve(directory.as_deref()) {
+            Ok(dir) => TokenSource::Directory(dir.as_path().to_path_buf()),
+            Err(_) => TokenSource::Environment,
         }
     }
 
     /// Open one credential now.
     pub fn open(&self, credential: Credential) -> Result<Secret> {
         match self {
-            TokenSource::Directory(directory) => {
-                Secret::from_file(directory.join(credential.file()))
-            }
+            TokenSource::Directory(directory) => cidk::leaf::Directory::in_dir(directory)
+                .read(credential.file(), cidk::leaf::Mode::ModeChecked)
+                .map(Secret)
+                .map_err(|e| Error::Secret(e.to_string())),
             TokenSource::Environment => Secret::from_env(credential.variable()),
         }
     }
@@ -174,18 +136,14 @@ impl TokenSource {
     pub fn open_package(&self) -> Result<Secret> {
         match self {
             TokenSource::Directory(directory) => {
-                let path = directory.join(PACKAGE_TOKEN_FILE);
-                // Fall back to the forge token only when the file is absent: a file that is there but cannot be
-                // read or is too open is an error, not a reason to use another credential.
-                match fs::symlink_metadata(&path) {
-                    Ok(_) => Secret::from_file(path),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        self.open(Credential::Forge)
-                    }
-                    Err(e) => Err(Error::Secret(format!(
-                        "cannot read credential {}: {e}",
-                        path.display()
-                    ))),
+                match cidk::leaf::Directory::in_dir(directory)
+                    .read(PACKAGE_TOKEN_FILE, cidk::leaf::Mode::ModeChecked)
+                {
+                    Ok(secret) => Ok(Secret(secret)),
+                    // Fall back to the forge token only when the file is absent: a file that is there but cannot be
+                    // read or is too open is an error, not a reason to use another credential.
+                    Err(cidk::leaf::ReadError::Absent { .. }) => self.open(Credential::Forge),
+                    Err(err) => Err(Error::Secret(err.to_string())),
                 }
             }
             TokenSource::Environment => match std::env::var_os(PACKAGE_TOKEN_VAR) {
@@ -211,7 +169,15 @@ impl fmt::Display for Secret {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_credential(dir: &Path, name: &str, text: &[u8], mode: u32) -> std::path::PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
 
     #[test]
     fn debug_and_display_are_redacted() {
@@ -221,61 +187,68 @@ mod tests {
     }
 
     #[test]
+    fn delivered_file_and_directory_names() {
+        assert_eq!(CLOUDFLARE_TOKEN_FILE, "cloudflare-token");
+        assert_eq!(FORGE_TOKEN_FILE, "forge-token");
+        assert_eq!(PACKAGE_TOKEN_FILE, "package-token");
+        assert_eq!(CREDENTIALS_DIRECTORY_VAR, "CREDENTIALS_DIRECTORY");
+    }
+
+    #[test]
     fn refuses_group_or_world_readable_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("credential");
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(b"token\n").unwrap();
-        f.flush().unwrap();
-        drop(f);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let err = Secret::from_file(&path).unwrap_err().to_string();
-        assert!(err.contains("group or others"), "{err}");
-        assert!(!err.contains("token"));
+        for loose in [0o644, 0o640, 0o604] {
+            let path = write_credential(dir.path(), "credential", b"token-value\n", loose);
+            let err = Secret::from_file(&path).unwrap_err().to_string();
+            assert!(err.contains("group or others"), "mode {loose:o}: {err}");
+            assert!(!err.contains("token-value"), "mode {loose:o}: {err}");
+        }
     }
 
     #[test]
     fn reads_private_file_and_trims_one_newline() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("credential");
-        fs::write(&path, b"token-value\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let s = Secret::from_file(&path).unwrap();
-        assert_eq!(s.expose(), "token-value");
+        let path = write_credential(dir.path(), "credential", b"token-value\n", 0o600);
+        assert_eq!(Secret::from_file(&path).unwrap().expose(), "token-value");
+        let path = write_credential(dir.path(), "credential", b"token-value\r\n", 0o600);
+        assert_eq!(Secret::from_file(&path).unwrap().expose(), "token-value");
+        let path = write_credential(dir.path(), "credential", b"token-value\n\n", 0o600);
+        assert_eq!(Secret::from_file(&path).unwrap().expose(), "token-value\n");
+        let path = write_credential(dir.path(), "credential", b"token-value\n", 0o400);
+        assert_eq!(Secret::from_file(&path).unwrap().expose(), "token-value");
     }
 
     #[test]
-    fn environment_value_is_read_and_refused_without_naming_a_value() {
-        let ok = Secret::from_env_value("CIDD_X", Some("token-value\n".into())).unwrap();
-        assert_eq!(ok.expose(), "token-value");
-        let unset = Secret::from_env_value("CIDD_X", None)
+    fn refuses_empty_or_newline_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in [&b""[..], b"\n"] {
+            let path = write_credential(dir.path(), "credential", text, 0o600);
+            let err = Secret::from_file(&path).unwrap_err().to_string();
+            assert!(err.contains("empty"), "{err}");
+        }
+    }
+
+    #[test]
+    fn from_env_on_an_unset_variable_names_the_variable_never_a_value() {
+        let err = Secret::from_env("CIDD_TEST_UNSET_SECRET_VAR")
             .unwrap_err()
             .to_string();
         assert!(
-            unset.contains("CIDD_X") && unset.contains("not set"),
-            "{unset}"
+            err.contains("CIDD_TEST_UNSET_SECRET_VAR") && err.contains("not set"),
+            "{err}"
         );
-        let empty = Secret::from_env_value("CIDD_X", Some("\n".into()))
-            .unwrap_err()
-            .to_string();
-        assert!(empty.contains("empty"), "{empty}");
     }
 
     #[test]
     fn a_package_token_that_is_there_but_too_open_is_an_error_not_a_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        for (name, text) in [("forge-token", "forge\n"), ("package-token", "package\n")] {
-            let path = dir.path().join(name);
-            fs::write(&path, text).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        write_credential(dir.path(), "forge-token", b"forge\n", 0o600);
+        write_credential(dir.path(), "package-token", b"package\n", 0o600);
         let source = TokenSource::Directory(dir.path().to_path_buf());
         assert_eq!(source.open_package().unwrap().expose(), "package");
-        fs::set_permissions(
-            dir.path().join("package-token"),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
+        write_credential(dir.path(), "package-token", b"package\n", 0o644);
+        assert!(source.open_package().is_err());
+        write_credential(dir.path(), "package-token", b"", 0o600);
         assert!(source.open_package().is_err());
         fs::remove_file(dir.path().join("package-token")).unwrap();
         assert_eq!(source.open_package().unwrap().expose(), "forge");
