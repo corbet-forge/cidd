@@ -216,7 +216,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf.git?branch=main#961f61ea72daa39ffc34573b12405c96d9996db0"
+source = "git+https://git.corbet.ch/corbet-forge/cidf.git?branch=main#3adf08e119c2fab40aa900cf98d09cdae7ff1181"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -230,12 +230,12 @@ dependencies = [
 [[package]]
 name = "cidk"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidk.git?branch=main#5e82a042239e38b7aab8b08b4264045521e4e15a"
+source = "git+https://git.corbet.ch/corbet-forge/cidk.git?branch=main#5391e3eb0be7de3ae48e775e29ecfd6c5d350da4"
 
 [[package]]
 name = "cidr"
 version = "0.1.6"
-source = "git+https://git.corbet.ch/corbet-forge/cidr.git?branch=main#f4eb241d9558e10de07e39c379a7bd67cadd28e6"
+source = "git+https://git.corbet.ch/corbet-forge/cidr.git?branch=main#fe8d495de24a654f88f809e74c640febad3ba775"
 dependencies = [
  "anyhow",
  "cidf",
@@ -920,7 +920,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pinfile"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#fd3a4f8ecf51f3f9bb7c7c2dacff03f0f44f4669"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#aae407c850c359b06bdcced5457e442c8a6a5aaa"
 
 [[package]]
 name = "pkg-config"
@@ -992,15 +992,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
