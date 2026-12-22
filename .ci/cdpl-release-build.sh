@@ -4,7 +4,6 @@
 #   nixdeploy-v<version>-aarch64-unknown-linux-musl  one static aarch64 Linux binary (musl, linked by the toolchain's own rust-lld)
 #   nixdeploy-publisher-v<version>.py                the publisher's queue worker (python3, standard library only)
 #   nixdeploy-publication-v<version>.sh              the build side's descriptor helpers (POSIX sh + jq), sourced by the builder
-#   fleet-wait-v<version>                            the wait tool (bash, git, curl, jq)
 #   cdpl-contrib-v<version>.tar.gz                   the contrib/ helper scripts, entries sorted, owned by 0:0, mtime fixed to the commit time
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
@@ -118,7 +117,6 @@ build_target aarch64-unknown-linux-musl nixdeploy nixdeploy "nixdeploy $CIDR_REL
 
 install -m 0644 "$work/cdpl/publisher/nixdeploy-publisher.py" "$CIDR_RELEASE_DIR/nixdeploy-publisher-v${CIDR_RELEASE_VERSION}.py"
 install -m 0644 "$work/cdpl/publisher/nixdeploy-publication.sh" "$CIDR_RELEASE_DIR/nixdeploy-publication-v${CIDR_RELEASE_VERSION}.sh"
-install -m 0755 "$work/cdpl/fleet-wait/fleet-wait" "$CIDR_RELEASE_DIR/fleet-wait-v${CIDR_RELEASE_VERSION}"
 
 # --- contrib helper scripts ----------------------------------------------------------------------------------------
 mtime=$(git -C "$root" log -1 --format=%ct HEAD)

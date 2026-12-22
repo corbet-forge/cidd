@@ -9,14 +9,12 @@ release of this repository by version and checksum and compiles nothing.
 | `src/`, `tests/`, `Cargo.toml` | `nixdeploy`, publisher and receiver in one binary: `publish` signs a manifest naming what each machine should run; `receive` sizes that change against the machine's OWN store from narinfo metadata and activates, refuses, or routes the refusal to a reimage, reporting a typed outcome; `promote`, `rollout`, `notify`, `watch`, `recover`, `verify-release` around them (`nixdeploy --help`) |
 | `lib/schema.json` | the manifest schema, compiled into the binary |
 | [`publisher/`](publisher/README.md) | the publisher's queue worker (Python) and the build side's descriptor helpers (sh + jq) |
-| [`fleet-wait/`](fleet-wait/README.md) | a read-only wait-for-fact tool for the people and agents who land changes (landed, converged, published, CI gates) |
 | `contrib/metrics/` | the metrics writer helpers (`nixdeploy-metrics`, `nixdeploy-box-metrics`) and their tests |
 | `contrib/selectors/` | the host/plane selector grammar for delivery actions (`nixdeploy-selectors`: allow-lists, deny-list, named selectors) and its test |
 | `contrib/guard/` | the fleet-publish no-downgrade guard (`publish_guard`) and unit coalescing (`publish_coalesce`) helpers and their test |
 | `contrib/render/` | the landed-revision choice for cluster rendering (`render_source_home`, `render_source_fra`, `render_head_is_landed_source`; the generated tree is declared by the caller) and its test |
 | `contrib/pointer/` | the signed `stable.json` pointer reader (`verified_payload`, `revision`, `fetch`, verified through `nixdeploy verify-release`) and its stdlib-only test |
 | `contrib/render-to-workloads/` | the sealed one-commit render publisher into the workloads repository (signed render with the `Argocd-gpg-seal` step; needs `git`, `gpg`, `rsync`, `ssh`, and takes `COPY_TO_WORKLOADS` as the copy step stand-in point) and its test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
-| `contrib/render-land/` | the owed-render trigger (`fleet-render-land`): hands a landed revision to the render units once and owes the render while one is running; run only by a host unit that sets the three required `FRL_RECORD`, `FRL_LANDED` and `FRL_MARKER` variables (`FRL_SYSTEMCTL` is the test's stand-in) and its test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 | `contrib/deadman/` | the dead-man switch for hand-driven network changes (`deadman.sh`): arms a countdown (`DEADMAN_STATE`, `DEADMAN_REJECTED_FILE`, `DEADMAN_PLANE`, `DEADMAN_PAUSE`; the `DEADMAN_SYSTEMD_RUN_DIR`, `DEADMAN_CURRENT_SYSTEM` and `DEADMAN_PROFILES_DIR` overrides default to the production paths) that rolls back to the armed generation on expiry and holds the paused timers until `release`, and its hermetic test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 | `contrib/reachability-gate/` | the post-activation reachability health gate (`reachability-gate.sh`): the LAN address and route, the gateway, the LAN peers, the sshd banner and (optionally) the overlay address and peers, all configured through `GATE_*` variables, and its hermetic test. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
 | `contrib/publish-helpers/` | the fleet publication helpers sourced by host-closure publication jobs: the crash-recoverable heartbeat-directory lease (`fleet-cache-lock`, configured through `FLEET_CACHE_LOCK` and the `FLEET_LOCK_*` variables), the evaluation-receipt cache (`fleet-eval-cache`, schema 1, keyed on the source, lock, client, daemon, system, hosts, planes and exclude inputs), the scheduled-run slot check (`fleet-cron-slot`, the full slot is the quarter holding minute 17) and best-effort phase timings (`fleet-phase-metrics`), and their tests. It ships inside the `cdpl-contrib-v<version>.tar.gz` asset |
@@ -27,7 +25,6 @@ release of this repository by version and checksum and compiles nothing.
 cargo test --locked -p nixdeploy
 sh cdpl/publisher/nixdeploy-publisher.test.sh
 sh cdpl/publisher/nixdeploy-publication.test.sh
-bash cdpl/fleet-wait/fleet-wait.test.sh
 bash cdpl/contrib/metrics/nixdeploy-metrics.test.sh
 bash cdpl/contrib/metrics/nixdeploy-box-metrics.test.sh
 sh cdpl/contrib/selectors/nixdeploy-selectors.test.sh
@@ -35,7 +32,6 @@ bash cdpl/contrib/guard/fleet-publish-guard.test.sh
 bash cdpl/contrib/render/render-source.test.sh
 python3 cdpl/contrib/pointer/test_pointer.py
 bash cdpl/contrib/render-to-workloads/render-to-workloads.test.sh
-bash cdpl/contrib/render-land/fleet-render-land.test.sh cdpl/contrib/render-land/fleet-render-land
 bash cdpl/contrib/deadman/deadman.test.sh
 bash cdpl/contrib/reachability-gate/reachability-gate.test.sh
 sh cdpl/contrib/publish-helpers/fleet-cache-lock.test.sh
@@ -50,10 +46,10 @@ sh cdpl/contrib/publish-phases/fleet-package-sources.test.sh
 bash cdpl/contrib/publish-trigger/publish-newest-green.test.sh
 ```
 
-Build: `cargo build --release --locked`. Run: `nixdeploy --help` lists the subcommands; `publisher/` and `fleet-wait/` are run as they are (their settings are listed in their own READMEs).
+Build: `cargo build --release --locked`. Run: `nixdeploy --help` lists the subcommands; `publisher/` is run as it is (its settings are listed in its own README).
 
 The crate's tests start no external tool: the store, the substituter and the clock are fakes. The publisher tests need
-`python3` and `jq`, the wait tool's test `git`.
+`python3` and `jq`.
 
 ## Releases
 
@@ -65,8 +61,7 @@ A release is cut by dispatching the release workflow (`.forgejo/workflows/releas
 | `nixdeploy-v<version>-aarch64-unknown-linux-musl` | the binary, static (musl, aarch64); `nixdeploy --version` names the release |
 | `nixdeploy-publisher-v<version>.py` | the publisher's queue worker |
 | `nixdeploy-publication-v<version>.sh` | the descriptor helpers |
-| `fleet-wait-v<version>` | the wait tool |
-| `cdpl-contrib-v<version>.tar.gz` | the `cdpl/contrib/` helper scripts (metrics, selectors, publish guard, render source, pointer, render-to-workloads, render-land, deadman, reachability-gate, publish-helpers, publish-phases, publish-trigger), entries sorted, owned by 0:0, mtime fixed to the commit time |
+| `cdpl-contrib-v<version>.tar.gz` | the `cdpl/contrib/` helper scripts (metrics, selectors, publish guard, render source, pointer, render-to-workloads, deadman, reachability-gate, publish-helpers, publish-phases, publish-trigger), entries sorted, owned by 0:0, mtime fixed to the commit time |
 
 The receiver starts `nix`, `nix-store` and the activation commands of the machine by name or by configured path. A deployment consumes a release by pinning its version and the checksum from `SHA256SUMS`; the deployer repository `nixdeploy` fetches the files and verifies them. The changes of each release are in [CHANGELOG.md](CHANGELOG.md).
 

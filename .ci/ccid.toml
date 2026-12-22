@@ -18,7 +18,6 @@ kind = "commands"
 commands = [
   ["sh", "cdpl/publisher/nixdeploy-publisher.test.sh"],
   ["sh", "cdpl/publisher/nixdeploy-publication.test.sh"],
-  ["bash", "cdpl/fleet-wait/fleet-wait.test.sh"],
   ["bash", "cdpl/contrib/metrics/nixdeploy-metrics.test.sh"],
   ["bash", "cdpl/contrib/metrics/nixdeploy-box-metrics.test.sh"],
   ["sh", "cdpl/contrib/selectors/nixdeploy-selectors.test.sh"],
@@ -26,7 +25,6 @@ commands = [
   ["bash", "cdpl/contrib/render/render-source.test.sh"],
   ["python3", "cdpl/contrib/pointer/test_pointer.py"],
   ["bash", "cdpl/contrib/render-to-workloads/render-to-workloads.test.sh"],
-  ["bash", "cdpl/contrib/render-land/fleet-render-land.test.sh", "cdpl/contrib/render-land/fleet-render-land"],
   ["bash", "cdpl/contrib/deadman/deadman.test.sh"],
   ["bash", "cdpl/contrib/reachability-gate/reachability-gate.test.sh"],
   ["sh", "cdpl/contrib/publish-helpers/fleet-cache-lock.test.sh"],
@@ -56,7 +54,7 @@ command = ["ccid:run-declared-checks"]
 tools = ["python3", "jq", "git", "coreutils", "gnupg", "rsync"]
 
 # The releases of this repository are cut by cidr's release flow (.ci/release.toml; forge release only, no registry):
-# this repository's own programs, cidd and cdpl (the nixdeploy binary, publisher scripts, fleet-wait and the contrib
+# this repository's own programs, cidd and cdpl (the nixdeploy binary, publisher scripts and the contrib
 # bundle), compiled from the commit the release is dispatched on, never on a commit of its own. Each is one static
 # Linux program (x86_64, musl) plus SHA256SUMS; contributing deployers fetch by version and checksum and never compile.
 [checks.cidd-release-build]
