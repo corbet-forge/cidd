@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- changed: `contrib/` names no installation any more. `render-to-workloads.sh` takes its targets from `WORKLOADS_TARGETS_FILE` and its host key, policy file and commit identity from `WORKLOADS_*`; `publish-newest-green.sh` needs `FLEET_POINTER_URL`, `FLEET_RENDERED_REPO`, `FLEET_BUILD_INPUTS` and `FLEET_RENDER_INPUTS`; the publication helpers take `FLEET_RESCUE_HOST`, `FLEET_SOURCE_REWRITES`, `FLEET_SOURCE_FORGE`, `FLEET_BUILD_INPUTS` and `FLEET_MIRROR_GROUP` (default `remote`). A deployer must set them: an unset required value is an error, never a built-in default.
 - `publish-queue` stops with exit 1 on a `NIXDEPLOY_PUBLISH_WATCH_SECONDS` or `_INTERVAL` that is not a number, as the Python worker did, instead of taking the default; `inf` no longer panics.
 - `publish-queue` prints what the Python worker's log held: the recover and promote result lines, and on a failed step `nixdeploy <step>: <reason>` before the worker's own `... failed with exit 1`.
 - removed: `fleet-wait` (the asset `fleet-wait-v<version>`) and `contrib/render-land/`. Both programs have their successors in other letters of the family: `cida` releases `fleet-wait` under the same name and command line, and `cide` holds the owed-render trigger (`render_land`).

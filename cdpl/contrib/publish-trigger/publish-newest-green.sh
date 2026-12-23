@@ -1,12 +1,16 @@
 #!/bin/sh
-# Publication follows GREEN, not the head (EN1, 2026-11-05). With pushes every 30-60 s the head is never the commit whose ci has just finished; so the publication job resolves the
+# Publication follows GREEN, not the head . With pushes every 30-60 s the head is never the commit whose ci has just finished; so the publication job resolves the
 # NEWEST commit of main whose gating workflows (FLEET_CI_GATE_WORKFLOWS; ci-verdict AND render-fresh by default) are all success, and starts the publication units for that commit. The units re-read the gate themselves and refuse anything
 # that is not newer than the signed pointer (the no-downgrade guard): "superseded" for publication means a newer GREEN commit is already published, never "a newer push exists".
 #
 #   env: FORGE_TOKEN (the job token: reads statuses and commits), GITHUB_EVENT_NAME, GITHUB_SERVER_URL, GITHUB_REPOSITORY; run in a checkout with `origin` = the repository.
+#   From the deployer, all required: FLEET_POINTER_URL (the signed stable.json, e.g. https://rollout.example.org/nixdeploy/stable.json), FLEET_RENDERED_REPO (owner/name of the
+#   repository the render is published into), FLEET_BUILD_INPUTS (see fleet-source-current.sh) and FLEET_RENDER_INPUTS (the paths whose change needs a new render).
 #   event push (the end of ci): publish only when a build input changed since the published revision (the list is FLEET_BUILD_INPUTS of fleet-source-current.sh), render only when a render
 #   input did; schedule and workflow_dispatch: always ask the units (their own freshness logic decides), cron variants on schedule.
 set -eu
+: "${FLEET_POINTER_URL:?the address of the signed pointer is not set}" "${FLEET_RENDERED_REPO:?the rendered repository is not set}"
+: "${FLEET_BUILD_INPUTS:?the build inputs are not set}" "${FLEET_RENDER_INPUTS:?the render inputs are not set}"
 script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 . "$script_dir/../publish-phases/fleet-source-current.sh"
 api="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY"
@@ -21,7 +25,7 @@ run_green() { # <sha> <workflow file>: an Actions run of that workflow on exactl
   get "actions/runs?head_sha=$1&limit=50" | jq -e --arg w "$2" '[.workflow_runs[]? | select(.workflow_id == $w and .status == "success")] | length > 0' >/dev/null
 }
 # The gate: the workflows whose verdicts are all required (a workflow <w> is the file <w>.yml) and the status context each one posts on a push to main. These are the two variables the
-# publication units read (hosts/srv/fleet-publish.nix: FLEET_CI_GATE_WORKFLOWS, FLEET_CI_GATE_CONTEXT_MAP; the unit queue-land-publish@ of hosts/srv/queue.nix sets the same values). Unset, the
+# publication units read (FLEET_CI_GATE_WORKFLOWS, FLEET_CI_GATE_CONTEXT_MAP; whatever starts this script sets the same values). Unset, the
 # hand pair ci and render-fresh: the runner jobs that run this script (the `publish` jobs of those two workflows) have no such environment.
 gate_workflows=${FLEET_CI_GATE_WORKFLOWS:-ci render-fresh}
 gate_map=${FLEET_CI_GATE_CONTEXT_MAP:-"ci=ci / ci-verdict (push);render-fresh=render-fresh / render-fresh (push)"}
@@ -47,21 +51,21 @@ newest_green() {
 target=$(newest_green) || { echo "no commit among the last 40 of main has every gating workflow ($gate_workflows) green yet: nothing to publish"; exit 0; }
 echo "newest green commit of main: $target"
 
-# complete history of main (local disk when the srv copy answers), then the questions about the published pointer
+# complete history of main (local disk when a nearby copy answers), then the questions about the published pointer
 unshallow=
 [ "$(git rev-parse --is-shallow-repository)" != true ] || unshallow=--unshallow
 # shellcheck disable=SC2086
 git fetch --quiet $unshallow origin "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null \
   || GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 git -c "http.extraHeader=Authorization: token $FORGE_TOKEN" fetch --quiet $unshallow origin "+refs/heads/main:refs/remotes/origin/main"
-# The first fetch reads the srv copy (the runner's GIT_CONFIG_SYSTEM rewrites the forge URLs to it), a push mirror that can lag a landing: it succeeds with a stale main and lacks the commit
-# the forge API just named (2026-11-14: 7406199d1, the job ran 42 s after its landing, started no unit, and nothing ran after it). Ask the forge itself; when even it lacks the commit the
+# The first fetch may read a nearby copy (a runner's GIT_CONFIG_SYSTEM can rewrite the forge URLs to it), a push mirror that can lag a landing: it succeeds with a stale main and lacks the commit
+# the forge API just named (seen once: the job ran seconds after a landing, started no unit, and nothing ran after it). Ask the forge itself; when even it lacks the commit the
 # run FAILS, because "the next run picks it up" is false when no other run is coming.
 if ! git cat-file -e "$target^{commit}" 2>/dev/null; then
-  echo "the green commit $target is not in the history fetched from the srv copy (lagging mirror): asking the forge directly"
+  echo "the green commit $target is not in the history fetched from the nearby copy (lagging mirror): asking the forge directly"
   GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 git -c "http.extraHeader=Authorization: token $FORGE_TOKEN" fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main" || true
   git cat-file -e "$target^{commit}" 2>/dev/null || { echo "ERROR: the green commit $target is not on the forge's main either" >&2; exit 1; }
 fi
-published=$(curl -fsS --max-time 30 https://rollout.corbet.ch/nixdeploy/stable.json | jq -r .payload | base64 -d \
+published=$(curl -fsS --max-time 30 "$FLEET_POINTER_URL" | jq -r .payload | base64 -d \
   | jq -r '[.deploymentSet.hosts[].planes[].artifact.provenance.source.revision] | unique | .[]')
 base=
 all_equal=1
@@ -95,8 +99,8 @@ if [ "$event" = push ] && [ -n "$base" ]; then
   # shellcheck disable=SC2086
   matches $FLEET_BUILD_INPUTS || do_publish=0
   # "a render input changed" is judged against the last SUCCESSFULLY rendered revision (the Rendered-From trailer of the newest workloads commit that has one: hand commits like removals carry none), never against the published one: otherwise
-  # a failed render is not retried by the next publication (TM1, 2026-11-05). Unreadable marker: fall back to the published base.
-  rendered=$(get_repo corbet-infra/workloads "commits?sha=main&limit=30&stat=false&verification=false&files=false" 2>/dev/null \
+  # a failed render is not retried by the next publication. Unreadable marker: fall back to the published base.
+  rendered=$(get_repo "$FLEET_RENDERED_REPO" "commits?sha=main&limit=30&stat=false&verification=false&files=false" 2>/dev/null \
     | jq -r '.[].commit.message' | sed -n 's/^Rendered-From: infra@\([0-9a-f]\{40\}\).*/\1/p' | head -1) || rendered=
   render_changed=$changed
   if [ -n "$rendered" ] && git cat-file -e "$rendered^{commit}" 2>/dev/null; then
@@ -107,8 +111,9 @@ if [ "$event" = push ] && [ -n "$base" ]; then
   fi
   changed_publish=$changed; changed=$render_changed
   # gitops/rendered: a render-heal commit changes only it. It is no build input (nothing is published for it), but the render of workloads must follow it: fleet-render takes main's own tree when
-  # it differs from srv's landed revision only in the generated tree (kubernetes/corbet-devops/scripts/render-source.sh). Without it the heal waited for the next unrelated merge.
-  matches .forgejo/workflows/fleet-publish.yml kubernetes hosts modules lib nix catalog configs flake.nix flake.lock tools/celler gitops/rendered || do_render=0
+  # it differs from the landed revision only in the generated tree (render-source.sh). Without it the heal waited for the next unrelated merge.
+  # shellcheck disable=SC2086
+  matches $FLEET_RENDER_INPUTS || do_render=0
   changed=$changed_publish
 fi
 suffix=

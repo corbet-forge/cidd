@@ -4,6 +4,8 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=0
 export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_CONFIG_COUNT
+FLEET_SOURCE_FORGE=https://git.example.org
+FLEET_SOURCE_REWRITES="old-a/tool:archive/tool-history old-b/tool:archive/tool-history old-a/lib:libre/lib"
 . "$SCRIPT_DIR/fleet-package-sources.sh"
 prepare_fleet_package_sources
 check_url() {
@@ -13,27 +15,26 @@ check_url() {
     exit 1
   }
 }
-for old_owner in corbet-labs corbet-foss; do
-  for old_url in "https://github.com/$old_owner/sporewright.git" \
-    "ssh://git@github.com/$old_owner/sporewright.git" \
-    "git@github.com:$old_owner/sporewright.git"; do
-    check_url "$old_url" https://git.corbet.ch/corbet-archv/corbet-foss--sporewright-private-history.git
+for mapping in old-a/tool:archive/tool-history old-b/tool:archive/tool-history old-a/lib:libre/lib; do
+  old=${mapping%%:*}
+  for old_url in "https://github.com/$old.git" "ssh://git@github.com/$old.git" "git@github.com:$old.git"; do
+    check_url "$old_url" "https://git.example.org/${mapping#*:}.git"
   done
 done
-for old_owner in corbet-labs corbet-libs; do
-  for old_url in "https://github.com/$old_owner/typst-compile.git" \
-    "ssh://git@github.com/$old_owner/typst-compile.git" \
-    "git@github.com:$old_owner/typst-compile.git"; do
-    check_url "$old_url" https://git.corbet.ch/corbet-libre/typst-compile.git
-  done
-done
-# Fresh public Sporewright keeps its independent identity. No broad host or
-# namespace rewrite may capture it, an unrelated upstream, or a lookalike host.
-for url in https://git.corbet.ch/corbet-libre/sporewright.git \
-  https://github.com/typst/typst.git \
-  https://github.com/corbet-labs/other.git \
-  https://github.com.example/corbet-labs/sporewright.git \
-  https://github.com:8443/corbet-labs/sporewright.git; do
+# No broad host or namespace rewrite may capture an unrelated repository or a lookalike host.
+for url in https://git.example.org/libre/tool.git \
+  https://github.com/other/tool.git \
+  https://github.com/old-a/other.git \
+  https://github.com.example/old-a/tool.git \
+  https://github.com:8443/old-a/tool.git; do
   check_url "$url" "$url"
 done
+# No table is an error, an empty one rewrites nothing.
+if (unset FLEET_SOURCE_REWRITES; prepare_fleet_package_sources 2>/dev/null); then
+  echo "fleet package sources: an unset table was accepted" >&2
+  exit 1
+fi
+before=$GIT_CONFIG_COUNT
+FLEET_SOURCE_REWRITES='' prepare_fleet_package_sources
+[ "$GIT_CONFIG_COUNT" = "$before" ]
 echo FLEET_PACKAGE_SOURCES_TEST_OK

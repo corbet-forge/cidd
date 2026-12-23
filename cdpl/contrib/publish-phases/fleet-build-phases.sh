@@ -69,8 +69,8 @@ fleet_add_rooted_targets() (
 )
 
 # These planners run in a subshell on purpose: a plain function would overwrite the caller's
-# realization_id/plane variables (fleet-build.sh reuses them after the call), and 54c9d042 published
-# the srv nixos plane as the rescue release because of exactly that.
+# realization_id/plane variables (a caller reuses them after the call); once that published
+# a nixos plane as the rescue release.
 fleet_plan_realization() (
   realization_plan=$1
   realization_id=$2
@@ -115,21 +115,27 @@ fleet_plan_plane() (
     >> "$publication_plan"
 )
 
-# The boot-authority leaf of one NixOS host's publication plan. corbet-server (flake attribute
-# nixnas) is managed: its nixos plane stays the host's own toplevel and the rescue bundle is only
-# the nixrescue boot role. Every other NixOS host is unmanaged. Arguments: publication plan,
-# realization plan, flake host attribute, runtime hostname, the host's realization ID.
+# The boot-authority leaf of one NixOS host's publication plan. FLEET_RESCUE_HOST (required, may be empty:
+# no host) is the flake attribute of the host that carries a rescue system: it is managed, its nixos plane stays
+# its own toplevel, and the installable `planes <runtime host>-nixrescue` is only its rescue boot role. Every
+# other NixOS host is unmanaged. Arguments: publication plan, realization plan, flake host attribute, runtime
+# hostname, the host's realization ID.
 fleet_plan_nixos_boot_plane() {
   _fpn_publication=$1
   _fpn_realization=$2
   _fpn_host=$3
   _fpn_runtime=$4
   _fpn_id=$5
-  if [ "$_fpn_host" = nixnas ]; then
-    _fpn_rescue=$(fleet_plan_installable planes srv-nixrescue) || return 1
-    fleet_plan_realization "$_fpn_realization" srv-nixrescue "$_fpn_host/nixrescue" "$_fpn_rescue" \
+  [ -n "${FLEET_RESCUE_HOST+set}" ] || {
+    echo "nixdeploy-build: FLEET_RESCUE_HOST is not set (empty: no host has a rescue system)" >&2
+    return 2
+  }
+  if [ "$_fpn_host" = "$FLEET_RESCUE_HOST" ]; then
+    _fpn_rescue_id=$_fpn_runtime-nixrescue
+    _fpn_rescue=$(fleet_plan_installable planes "$_fpn_rescue_id") || return 1
+    fleet_plan_realization "$_fpn_realization" "$_fpn_rescue_id" "$_fpn_host/nixrescue" "$_fpn_rescue" \
       || return $?
-    fleet_plan_plane "$_fpn_publication" "$_fpn_runtime" nixos nixos - managed "$_fpn_id" srv-nixrescue
+    fleet_plan_plane "$_fpn_publication" "$_fpn_runtime" nixos nixos - managed "$_fpn_id" "$_fpn_rescue_id"
   else
     fleet_plan_plane "$_fpn_publication" "$_fpn_runtime" nixos nixos - none "$_fpn_id" -
   fi
@@ -305,11 +311,11 @@ fleet_realized_path() {
   return 1
 }
 
-# The fleet cache (NX1, 2026-11-05): the Celler `fleet` on srv (lib/nix-cache-endpoints.nix `fleet`). The same
-# union of every selected closure is pushed there under the writer lease and read back the way a consumer reads
-# it, BEFORE anything is queued, so the signed pointer never names a path the Celler lacks. Celler deduplicates
-# and compresses on its side; a path it already holds costs one query. The push token is named by file in a
-# run-private client configuration and never appears on a command line. $4 is the celler client (fleet_celler_client).
+# The fleet cache: the Celler cache `fleet` at the deployer's Celler server. The same union of every selected
+# closure is pushed there under the writer lease and read back the way a consumer reads it, BEFORE anything is
+# queued, so the signed pointer never names a path the Celler lacks. Celler deduplicates and compresses on its
+# side; a path it already holds costs one query. The push token is named by file in a run-private client
+# configuration and never appears on a command line. $4 is the celler client (fleet_celler_client).
 fleet_celler_realized() {
   realization_results=$1
   celler_url=$2
@@ -343,9 +349,9 @@ fleet_celler_realized() {
   celler_push_rc=0
   {
     mkdir "$celler_config/celler" \
-      && printf '[servers.srv]\nendpoint = "%s"\ntoken-file = "%s"\n' "$celler_url" "$celler_token_file" \
+      && printf '[servers.cache]\nendpoint = "%s"\ntoken-file = "%s"\n' "$celler_url" "$celler_token_file" \
         > "$celler_config/celler/config.toml" \
-      && XDG_CONFIG_HOME="$celler_config" "$celler_client" push -j 3 --ignore-upstream-cache-filter srv:fleet "$@"
+      && XDG_CONFIG_HOME="$celler_config" "$celler_client" push -j 3 --ignore-upstream-cache-filter cache:fleet "$@"
   } || celler_push_rc=$?
   rm -f "$celler_config/celler/config.toml"
   rmdir "$celler_config/celler" "$celler_config" 2>/dev/null || true
@@ -360,18 +366,13 @@ fleet_celler_realized() {
   }
 }
 
-# The Frankfurt mirror (NX1; Julian 2026-11-05: the hosts outside the home get their closures from Frankfurt, not from srv over
-# 5G) is REQUESTED here and never awaited (ds-pubmirror, 2026-11-10). The selected NixOS targets of the mirrored hosts
-# (lib/nix-cache-endpoints.nix fleet.mirrorHosts minus mirrorDeferred, given as the remaining arguments) and the Frankfurt
-# nodes' `fra` targets are written to the request file $2/request (atomically, latest wins), under the writer lease. The
-# systemd path unit celler-fleet-mirror-request on srv (hosts/srv/celler-sync.nix) starts celler-fleet-mirror on that
-# change; the job pushes what Frankfurt lacks in the background, small paths first, every big path on its own with retries.
-# Why not push here, as until 2026-11-10: srv's uplink is a cellular 5G line (~0.3-1.2 MiB/s per stream, 150-280 ms RTT, resets
-# and 502s), Celler deduplicates only on the server so a path always crosses the line whole, and two image tarballs
-# (docker-image-ci-node, forge-tools; 96% of all bytes) are 180-510 MiB each: 340 publications spent 24,407 of 68,158 phase
-# seconds (35.8%) in this step, 30 of them failed (28 connection errors, 2 timeouts of the 1800 s bound) and a failed
-# upload keeps nothing, while the lease and every queued publication waited behind it. The mirrored hosts list the srv
-# Celler right behind Frankfurt, so a path that is not mirrored yet is fetched from srv: slower, never wrong.
+# A second cache near the hosts that sit far from the first one is REQUESTED here and never awaited: a slow
+# upload must not hold the writer lease and every queued publication. The selected NixOS targets of the mirrored
+# hosts (the remaining arguments) and the targets of the mirrored hosts in the plan group FLEET_MIRROR_GROUP
+# (IDs <group>-<host>, default group `remote`: realized, never published) are written to the request file
+# $2/request (atomically, latest wins), under the writer lease. The deployer's job watches that file and pushes
+# what the second cache lacks in the background. The mirrored hosts list the first cache behind the second, so a
+# path that is not mirrored yet is fetched from the first: slower, never wrong.
 # Returns 0 whatever happens to the request itself (a note), 1 only without writer ownership, 2 for bad arguments.
 fleet_celler_mirror_request() {
   realization_results=$1
@@ -397,9 +398,8 @@ fleet_celler_mirror_request() {
   while IFS='|' read -r mirror_id _label target; do
     case "$mirror_id" in
       nixos-*) case "$mirror_hosts" in *" ${mirror_id#nixos-} "*) set -- "$@" "$target" ;; esac ;;
-      # the Frankfurt nodes (plan group `fra`, realized but never published): their toplevel, kernel and module tree included,
-      # so a train's node substitutes its closure from its own site instead of receiving every NAR from archlxc over 5G (O3)
-      fra-*) case "$mirror_hosts" in *" ${mirror_id#fra-} "*) set -- "$@" "$target" ;; esac ;;
+      # the group that is realized but never published: the whole toplevel, so such a host substitutes it from the cache near it
+      "${FLEET_MIRROR_GROUP:-remote}"-*) case "$mirror_hosts" in *" ${mirror_id#"${FLEET_MIRROR_GROUP:-remote}"-} "*) set -- "$@" "$target" ;; esac ;;
     esac
   done < "$realization_results"
   if [ "$#" -eq 0 ]; then
@@ -415,7 +415,7 @@ fleet_celler_mirror_request() {
     return 0
   fi
   [ -z "$mirror_tmp" ] || rm -f "$mirror_tmp"
-  echo "note: NIXDEPLOY_MIRROR_FAILED the mirror request could not be written to $mirror_spool; the next publication or the 30-minute celler-fleet-mirror run completes the Frankfurt mirror" >&2
+  echo "note: NIXDEPLOY_MIRROR_FAILED the mirror request could not be written to $mirror_spool; the next publication or the mirror job's next run completes the mirror" >&2
   return 0
 }
 

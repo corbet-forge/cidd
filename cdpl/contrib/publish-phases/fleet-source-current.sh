@@ -1,27 +1,14 @@
 #!/bin/sh
 # Return success only when remote main contains build-relevant tree changes
-# beyond the exact Crow checkout. Network/history ambiguity returns false: this
+# beyond the exact CI checkout. Network/history ambiguity returns false: this
 # is an availability optimization, never permission to discard the only build.
 
-# The build inputs: every path whose change can change a delivered closure or the render. This one list is
-# both the freshness check below and the push trigger of .forgejo/workflows/fleet-publish.yml (fleet-source-current.test.sh
-# fails when they differ). A build input missing from the trigger publishes nothing until an unrelated push:
-# nix/ (the switch files), secrets/ and the fleet composition (catalog/, machines/, rings.toml) were missing
-# until 2026-10-19. tools/fra-train: the fra-conductor home-manager file copies the conductor into archlxc's generation, so a
-# conductor-only change reaches the machine only through a publication; with the directory missing here it published nothing and rode an
-# unrelated one (pinchain, 2026-11-11). Since 2026-12-11 the list is checked, not trusted: tools/buildinputs (check build-inputs) fails for every path a
-# delivered configuration reads (a path literal of a Nix file under these inputs) that the list does not cover; tools/queue was missing and the lander's fix
-# 119c84bf4 published nothing for an hour. The entries after tools/fra-train came from that check's first run.
-FLEET_BUILD_INPUTS=".forgejo/workflows/fleet-publish.yml flake.nix flake.lock catalog home hosts kubernetes lib machines modules nix pkgs rings.toml secrets
-scripts/forge-state.py tools/fra-train cloud/tofu/cf-fra/apps cloud/tofu/cf-fra/main.tf
-cloud/tofu/openbao-nas/k8s-api-ca/brh-fra-k8s.pem configs pins scripts/gce-image-gate.sh scripts/lib scripts/mesh-check.sh
-scripts/release-chain.sh scripts/release-handoff-ssh.sh scripts/release-mirror-request.sh scripts/release-publish-handoff.sh scripts/render-heal.sh tools/Cargo.lock
-tools/arch-lan-routes-apply.sh tools/celler tools/cfrg-review
-tools/corbet-data-land tools/delivery-time tools/drbd-heal-demote tools/drbd-init tools/drbd-promote tools/drbd-promote-refused tools/drbd-role-down
-tools/drbd-role-guard tools/drbd-role-reconcile tools/drbd-role-up tools/edge-silence tools/firewall-atomic-reload tools/fleet-render-land
-tools/fra-watchdog tools/heartbeat-shim.py tools/heavy-lock tools/mem-available.sh tools/net-follow-reconcile tools/net-follow-watch
-tools/queue tools/release-publish tools/renovate tools/runner-dispatch tools/srv-gate
-tools/swfs-roll-run tools/swfs-tool tools/workspace.nix tools/ygg-address.py tools/Cargo.toml"
+# The build inputs: every path whose change can change a delivered closure or the render. The list is the
+# deployer's, in FLEET_BUILD_INPUTS: pathspecs without spaces, separated by white space, e.g.
+# "flake.nix flake.lock hosts modules". The same list must drive the push trigger of the publication workflow,
+# and a check of the deployer should keep it complete: a build input that is missing publishes nothing until an
+# unrelated push. Without a list every question below answers as if the checkout were lagging: the run builds.
+FLEET_BUILD_INPUTS=${FLEET_BUILD_INPUTS-}
 
 fleet_source_has_newer_build_input() {
   local fleet_source_repo fleet_source_revision fleet_source_remote
@@ -29,6 +16,7 @@ fleet_source_has_newer_build_input() {
   fleet_source_repo=$1
   fleet_source_revision=$2
   fleet_source_remote=$3
+  [ -n "$FLEET_BUILD_INPUTS" ] || return 1
 
   case "$fleet_source_revision" in
     ''|*[!0-9a-f]*) return 1 ;;
@@ -90,6 +78,7 @@ fleet_build_is_current() {
   fleet_current_head=$2
   fleet_current_marker=$3
   fleet_current_remote=$4
+  [ -n "$FLEET_BUILD_INPUTS" ] || return 1
   [ -r "$fleet_current_marker" ] || return 1
   fleet_current_last=$(sed -n '1s/ .*//p' "$fleet_current_marker")
   for fleet_current_rev in "$fleet_current_last" "$fleet_current_head"; do

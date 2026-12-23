@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
-# render-to-workloads.sh: publish the render of this repository into corbet-infra/workloads as ONE commit, signed with
+# render-to-workloads.sh: publish the render of a repository into its workloads repository as ONE commit, signed with
 # the CI's own OpenPGP key, so that the agents (strict source integrity) accept it.
 #
-# Called by fleet-render.sh as its last step, inside the render lease (renders reach workloads in the order of their
-# source, never backwards), and only while kubernetes/flux/markers/ci-renders-workloads exists. It knows
-# nothing about the CI engine: it reads two credential FILES and needs git, gpg, ssh and rsync on PATH.
+# Meant as the last step of a render job, inside its lease (renders reach workloads in the order of their source, never
+# backwards). It knows nothing about the CI engine: it reads two credential FILES and needs git, gpg, ssh and rsync on PATH.
+# It knows nothing about one installation either: what is rendered, and every name, comes from the deployer.
 #
-# Usage: render-to-workloads.sh [--no-push] <infra checkout>
-#   <infra checkout>  a checkout whose HEAD holds the fresh render (gitops/rendered/...), committed and clean there:
-#                     HEAD is what the trailer `Rendered-From: infra@<sha>` names
-#   --no-push         do everything but the push (a dry run; the commit stays in the temporary clone and is discarded)
-# Environment:
-#   WORKLOADS_SIGNING_KEY_FILE  the armored PRIVATE key of the CI (no passphrase). Required
-#   WORKLOADS_DEPLOY_KEY_FILE   the SSH private key of the write deploy key of corbet-infra/workloads. Required for ssh:// URLs
-#   WORKLOADS_URL               the workloads repository URL. Required (no default); its host key is pinned below for
-#                               ssh:// URLs. A file:// URL is for tests
+# Usage: render-to-workloads.sh [--no-push] <source checkout>
+#   <source checkout>   a checkout whose HEAD holds the fresh render (gitops/rendered/...), committed and clean there:
+#                       HEAD is what the trailer `Rendered-From: infra@<sha>` names
+#   --no-push           do everything but the push (a dry run; the commit stays in the temporary clone and is discarded)
+# Environment (all required unless said otherwise):
+#   WORKLOADS_SIGNING_KEY_FILE  the armored PRIVATE key of the CI (no passphrase)
+#   WORKLOADS_DEPLOY_KEY_FILE   the SSH private key of the write deploy key of the workloads repository. For ssh:// URLs
+#   WORKLOADS_URL               the workloads repository URL, e.g. ssh://git@git.example.org/org/workloads.git.
+#                               A file:// URL is for tests
+#   WORKLOADS_SSH_HOST_KEY      the host key of that server, "<type> <base64>". For ssh:// URLs
+#   WORKLOADS_TARGETS_FILE      a bash file, sourced: it defines the sync functions and the array
+#                               targets=("<folder or pathspec>:<function>" ...). Each function makes <folder> of the
+#                               workloads checkout (the current directory) equal to the render of $src; it may call
+#                               copy_to_workloads <table>. An entry whose files another function writes names `true`
+#   WORKLOADS_POLICY_FILE       the source integrity policy (AppProject and public keys), relative to <source checkout>
+#   WORKLOADS_COMMIT_NAME, WORKLOADS_COMMIT_EMAIL   author and committer of the render commit
+#   WORKLOADS_SOURCE_NAME       optional: what the commit message calls the source repository (default: infra)
 # Exit 0 when workloads already equals the render or the push worked. Prints no secret.
 #
 # The seal: both agents verify, on every render, the signature of each workloads commit back to the newest
@@ -22,7 +30,7 @@
 # long unsealed run a render costs seconds per commit and the repo-server can time out. So once SEAL_EVERY or more commits lie between the
 # parent of the render commit and the newest seal, the render commit carries that trailer itself, but only after this script has
 # verified every one of those commits as Argo CD does: a good signature by a key of the AppProject's policy. The keys and the policy
-# come from THIS infra checkout (kubernetes/flux/31-brh-fra-k8s-source-integrity.yaml, what the principal
+# come from THE SOURCE checkout (WORKLOADS_POLICY_FILE, what the principal
 # pushes), never from the workloads tree, which a forged commit could change along with ci/verify-signatures.sh. A range that does
 # not verify gets no seal; the commit is then made and gated exactly as without this step.
 set -euo pipefail
@@ -30,76 +38,34 @@ set -euo pipefail
 die() { echo "render-to-workloads: $*" >&2; exit 1; }
 push=1
 if [ "${1:-}" = --no-push ]; then push=0; shift; fi
-src=$(cd "${1:?usage: render-to-workloads.sh [--no-push] <infra checkout>}" && pwd)
+src=$(cd "${1:?usage: render-to-workloads.sh [--no-push] <source checkout>}" && pwd)
 url=${WORKLOADS_URL:?the workloads URL is not set (WORKLOADS_URL)}
 signing_key=${WORKLOADS_SIGNING_KEY_FILE:?the CI signing key file is not set}
 [ -s "$signing_key" ] || die "the CI signing key is missing: $signing_key"
 for tool in git gpg gpgconf rsync; do command -v "$tool" >/dev/null || die "$tool is needed on PATH"; done
 command -v "${COPY_TO_WORKLOADS:-copy-to-workloads}" >/dev/null || die "copy-to-workloads is needed on PATH (or COPY_TO_WORKLOADS)"
 
-# The Forgejo SSH host key (the built-in server offers RSA only).
-# Pinned under an alias, so the check does not depend on the name or address the URL uses. The public key is
-# assembled from pieces on separate lines so no single source line carries a full key-looking literal.
-FORGEJO_SSH_HOST_KEY='ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQClasnnnQtK2uN7iobip4apO5JkMvHr6r2W+nlqYd1jeG5x6LEc+JG+9KEuLbPVxVS3uAXBVNe+y6Ez4EnnQZ8ar/1sA5tHsSr1pl4SSZMEyo0L0AUYbUoDD/RyAlj5+yEhpwh/kqVmZmFGlvpT1BY'
-FORGEJO_SSH_HOST_KEY+='rvN2XZOkn15MuS+I1yv9OdRUD5IzlS7UuD+LQWW19lNmDiK225NXuWwSnXS2roPgTwvrlz9opbZ+xH6LOUnSbNAmG1zI5Z3agMwooqWx3N5oy58U24pbRDmN+33zUjJ2MgP1E3XWk3oEaLWlWiNOhIjIA+oZGLPlWxAL88be+yD7wIlw+y5'
-FORGEJO_SSH_HOST_KEY+='vBdpYaR9/yR2jadXql3Hec99wOr/OIaEHhPggHzszDn9KK+SWHnXHGbrgvaK56v9QaeHzAd/aAm6T1b+m0pfr2xeCdrWIgTF3vfbz4oPyhVJ7PDWoDUpdW52U+sQUFv0CXdZ7NGU57FIQcBcD/YHTZoyRIOeyuiDnCSa0qBsiDPGi+GS3eW'
-FORGEJO_SSH_HOST_KEY+='e1LeUqRosromO3O8PbzRaI8uzUU/wE7l3MSnW2DCxzu2eUb2e09ybDXs8sYW5ymm7fOXBQY/1UawncJdPdKhNsQ1DJE0+6q63uUmEkqtB2/Voh7FHsPVt2K7vejbLF2iKjDG4JBfIf4GeEy+zMPbCKqa6nkDT2q1CMR8VHDZcO8jyYB8w=='
-# What this job renders into workloads: "<folder>:<function>", each function makes <folder> of the workloads checkout (the
-# current directory) equal to the render of $src. A second folder (argocd-control/<cluster>/ of apps-from-git, written by
-# `nas-gitops.py --emit`) plugs in as one more function and one more entry; the commit, the checks and the push stay one.
-sync_nas_k8s() { ci/nas-sync.sh "$src"; }
-# The copy step of the generated files (the release of the package copy-to-workloads of the letter chqp, pkgs/copy-to-workloads; COPY_TO_WORKLOADS names another build): it runs in the
-# workloads clone (the current directory) with the table configs/sync-workloads/<name>.toml of this checkout, whose source-root is this checkout.
+name=${WORKLOADS_SOURCE_NAME:-infra}
+targets_file=${WORKLOADS_TARGETS_FILE:?the targets file is not set (WORKLOADS_TARGETS_FILE)}
+[ -s "$targets_file" ] || die "the targets file is missing: $targets_file"
+targets_file=$(cd "$(dirname "$targets_file")" && pwd)/$(basename "$targets_file")
+commit_name=${WORKLOADS_COMMIT_NAME:?the commit author name is not set (WORKLOADS_COMMIT_NAME)}
+commit_email=${WORKLOADS_COMMIT_EMAIL:?the commit author address is not set (WORKLOADS_COMMIT_EMAIL)}
+policy_file=${WORKLOADS_POLICY_FILE:?the source integrity policy is not named (WORKLOADS_POLICY_FILE)}
+
+# The copy step of the generated files (the program copy-to-workloads; COPY_TO_WORKLOADS names another build): it runs in the
+# workloads clone (the current directory) with the table configs/sync-workloads/<name>.toml of the source checkout.
 copy_to_workloads() { "${COPY_TO_WORKLOADS:-copy-to-workloads}" . --table "$src/configs/sync-workloads/$1.toml" >/dev/null; }
-# The Celler bootstrap copies of the Frankfurt cluster (brh-fra-k8s/celler/celler-caches.json, celler-bootstrap.py): generated from
-# infra's lib/celler-caches.json and tools/celler/celler-bootstrap by copy-to-workloads (configs/sync-workloads/celler.toml), so they ride every render and can no
-# longer drift from their source (workloads ci/check-infra-copies.sh compares them with the Rendered-From revision). The folder's
-# other files are hand-written; copy-to-workloads writes only the two copies, and the clone is fresh, so nothing else in it changes.
-sync_celler() { copy_to_workloads celler; }
-# The Frankfurt collector (brh-fra-k8s/node-metrics/otelcol-config.json, node-metrics.patch.json): generated from infra's lib/collectors/frankfurt.nix and the fleet's
-# collection policy (catalog/collectors/, lib/generated-files.nix) by copy-to-workloads (configs/sync-workloads/o11y-collect.toml), compared by workloads ci/check-infra-copies.sh. The folder's
-# other files are hand-written; the sync writes only the two copies.
-sync_node_metrics() { copy_to_workloads o11y-collect; }
-# The Frankfurt copies of the per-app backups (configs/backup.nix through nixbackup's lib.appBackups, generated into configs/backup/fra/): brh-fra-k8s/<app>/app-backup.yaml and
-# brh-fra-k8s/jfs-<slot>/backup-readers.yaml and brh-fra-k8s/jfs-<slot>/after/gw-readers.yaml (the readers' Job), written by copy-to-workloads (configs/sync-workloads/app-backups.toml), compared by workloads ci/check-infra-copies.sh. The targets are
-# pathspecs of exactly those files: the directories' other files are hand-written and stay untouched.
-sync_app_backups() { copy_to_workloads app-backups; }
-# The keeper's helper of the pictures system (brh-fra-k8s/pixkeep, the whole directory): generated from configs/pix.nix `frankfurt` through nixpix's lib.keeperApp into
-# configs/pix/fra/ and copied here with the declaration configs/pix/tree.toml; workloads ci/check-infra-copies.sh compares every file. Every file of the directory is a copy,
-# so a file whose source is gone goes too, and with `frankfurt.enable = false` (nothing generated) the directory is left empty. The render stages the directory by name and git
-# refuses a name that is not there, so it is always made.
-sync_pixkeep() {
-  local f dir=brh-fra-k8s/pixkeep
-  mkdir -p "$dir"
-  find "$dir" -mindepth 1 -maxdepth 1 -type f -delete
-  for f in "$src"/configs/pix/fra/*.yaml; do
-    [ -e "$f" ] || continue
-    cp "$f" "$dir/"
-    cp "$src/configs/pix/tree.toml" "$dir/"
-  done
-}
-# The free model pool's Secrets and import list (brh-fra-k8s/freellmapi/external-secrets.yaml, providers.json): generated from configs/ai.nix `freellmapi` into
-# configs/ai/fra/freellmapi/ by lib/generated-files.nix, written by copy-to-workloads (configs/sync-workloads/ai.toml), compared by workloads ci/check-infra-copies.sh. The folder's other files are hand-written.
-sync_freellmapi() { copy_to_workloads ai; }
-# The forwards of the name tree (brh-fra-k8s/edge/forwards, the whole directory): the edge's maps and server, its certificates and the list of what was made, generated
-# by `cfrg forwards render` from the names repository into configs/forwards/fra/ (lib/generated-files.nix); workloads ci/check-infra-copies.sh compares every file. Every
-# file of the directory is a copy, so a file whose source is gone goes too; the directory is always made (the render stages it by name).
-sync_forwards() {
-  local f dir=brh-fra-k8s/edge/forwards
-  mkdir -p "$dir"
-  find "$dir" -mindepth 1 -maxdepth 1 -type f -delete
-  for f in "$src"/configs/forwards/fra/*; do
-    [ -f "$f" ] && cp "$f" "$dir/"
-  done
-  return 0
-}
-targets=(nas-k8s:sync_nas_k8s brh-fra-k8s/celler:sync_celler brh-fra-k8s/node-metrics:sync_node_metrics "brh-fra-k8s/*/app-backup.yaml:sync_app_backups" "brh-fra-k8s/jfs-*/backup-readers.yaml:true" "brh-fra-k8s/jfs-*/after/gw-readers.yaml:true" brh-fra-k8s/pixkeep:sync_pixkeep "brh-fra-k8s/freellmapi/external-secrets.yaml:sync_freellmapi" "brh-fra-k8s/freellmapi/providers.json:true" brh-fra-k8s/edge/forwards:sync_forwards)
+targets=()
+# shellcheck disable=SC1090
+. "$targets_file"
+[ "${#targets[@]}" -gt 0 ] || die "the targets file defines no target: $targets_file"
 
 # Seal once this many commits lie between the parent and the newest seal. Argo CD also verifies every seal of the whole history on
-# each render (its search step), so a seal on every render commit would only move the cost there: ~14 ms per commit or seal on
-# Frankfurt; at about 100 commits a day this keeps a render at a few seconds for years.
+# each render (its search step), so a seal on every render commit would only move the cost there: ~14 ms per commit or seal
+# as measured; at about 100 commits a day this keeps a render at a few seconds for years.
 SEAL_EVERY=200
-policy="$src/kubernetes/flux/31-brh-fra-k8s-source-integrity.yaml"
+policy="$src/$policy_file"
 [ -s "$policy" ] || die "the source integrity policy is missing: $policy"
 
 # the render must be committed in $src: the trailer names the commit that holds exactly this content
@@ -164,10 +130,11 @@ case "$url" in
     deploy_key=${WORKLOADS_DEPLOY_KEY_FILE:?the deploy key file is not set}
     [ -s "$deploy_key" ] || die "the deploy key is missing: $deploy_key"
     install -m600 "$deploy_key" "$keys/deploy"
-    printf 'forgejo-ssh %s\n' "$FORGEJO_SSH_HOST_KEY" >"$keys/known_hosts"
+    host_key=${WORKLOADS_SSH_HOST_KEY:?the SSH host key is not set (WORKLOADS_SSH_HOST_KEY)}
+    printf 'workloads-ssh %s\n' "$host_key" >"$keys/known_hosts"
     # unattended: a stalled server (no banner, a transfer that stops) fails in about a minute and releases the lease,
-    # never holds it until the unit times out (a stalled forge SSH banner once held fleet-render for hours)
-    export GIT_SSH_COMMAND="ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -F /dev/null -i $keys/deploy -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlias=forgejo-ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
+    # never holds it until the unit times out (a stalled SSH banner once held such a job for hours)
+    export GIT_SSH_COMMAND="ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -F /dev/null -i $keys/deploy -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlias=workloads-ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
     ;;
   file://*) ;;
   *) die "unsupported URL (ssh:// or, for tests, file://): $url" ;;
@@ -177,9 +144,9 @@ export GIT_TERMINAL_PROMPT=0
 # a FULL clone: ci/verify-signatures.sh checks the whole history and refuses a shallow one
 git clone --quiet --no-tags --branch main "$url" "$work/repo"
 cd "$work/repo"
-git config user.name "Julian Y. Richard Corbet"
-git config user.email "48553615+julian-corbet@users.noreply.github.com"
-# Forward only: the render of an OLDER infra commit never replaces the render of a newer one. fleet-render clamps the home render to the revision it has landed,
+git config user.name "$commit_name"
+git config user.email "$commit_email"
+# Forward only: the render of an OLDER source commit never replaces the render of a newer one. A render job may clamp its render to an older revision,
 # which can be behind what workloads already carries (a hand-bridged or earlier render); moving workloads back would undo state the clusters already run.
 last=$(git log -1 --format=%B --grep='^Rendered-From: infra@' | sed -n 's/^Rendered-From: infra@\([0-9a-f]\{40\}\).*/\1/p' | head -1)
 if [ -n "$last" ] && [ "$last" != "$rev" ] && git -C "$src" merge-base --is-ancestor "$rev" "$last" 2>/dev/null; then
@@ -207,8 +174,8 @@ while :; do
   stat=$(git diff --cached --shortstat | sed 's/^ *//')
   git --no-pager diff --cached --stat | tail -5
   printf '%s\n\n%s\n\nRendered-From: infra@%s\n' \
-    "render: ${paths[*]} from infra-corbet-ch ${rev:0:12}" \
-    "The render of infra-corbet-ch at ${rev:0:12} ($stat), made and signed by the CI (key ${fpr:24})." \
+    "render: ${paths[*]} from $name ${rev:0:12}" \
+    "The render of $name at ${rev:0:12} ($stat), made and signed by the CI (key ${fpr:24})." \
     "$rev" >"$work/msg"
   # the seal: on the parent this commit is made on, every iteration anew (a refused push starts again from a newer main)
   parent=$(git rev-parse --verify HEAD)

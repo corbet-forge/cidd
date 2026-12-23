@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# scripts/forgejo/publish-newest-green.test.sh: the publication's decision (srv unit queue-land-publish@ runs it after every landing) against a stubbed forge: the newest
+# scripts/forgejo/publish-newest-green.test.sh: the publication's decision (a publication unit runs it after every landing) against a stubbed forge: the newest
 # green commit already published ends at once; a commit that changes no build or render input publishes and renders nothing; a render-heal commit (it changes the generated tree only) publishes nothing
-# and starts the render of workloads. With UNIT_PATH (the check
-# unit-path-publish-newest-green: the unit's evaluated PATH, hosts/srv/queue.nix) the script runs with exactly that PATH behind the stub, as on srv.
+# and starts the render of workloads. With UNIT_PATH (the PATH the deployer's unit really has) the script runs with exactly that PATH behind the stub.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 tmp=$(mktemp -d); trap 'find "$tmp" -delete' EXIT
@@ -14,7 +13,7 @@ git init -q -b main "$tmp/w"; mkdir -p "$tmp/w/scripts/forgejo" "$tmp/w/scripts/
 cp "$here/publish-newest-green.sh" "$tmp/w/scripts/forgejo/"; cp "$here/../publish-phases/fleet-source-current.sh" "$tmp/w/scripts/publish-phases/"
 git -C "$tmp/w" add -A; git -C "$tmp/w" commit -q -m A; A=$(git -C "$tmp/w" rev-parse HEAD)
 echo x > "$tmp/w/docs/x.md"; git -C "$tmp/w" add -A; git -C "$tmp/w" commit -q -m B; B=$(git -C "$tmp/w" rev-parse HEAD)
-mkdir -p "$tmp/w/gitops/rendered/corbet-devops"; echo y > "$tmp/w/gitops/rendered/corbet-devops/c.yaml"; git -C "$tmp/w" add -A; git -C "$tmp/w" commit -q -m H; H=$(git -C "$tmp/w" rev-parse HEAD)
+mkdir -p "$tmp/w/gitops/rendered/cluster-a"; echo y > "$tmp/w/gitops/rendered/cluster-a/c.yaml"; git -C "$tmp/w" add -A; git -C "$tmp/w" commit -q -m H; H=$(git -C "$tmp/w" rev-parse HEAD)
 git -C "$tmp/w" push -q "$tmp/forge.git" main; git -C "$tmp/w" remote add origin "file://$tmp/forge.git"
 # curl: commits of main ($LIST, newest first: B and A unless a case says otherwise), statuses of $GREEN green, the signed pointer naming $PUBLISHED, workloads' last render marker $RENDERED
 mkdir "$tmp/bin"
@@ -22,7 +21,7 @@ cat > "$tmp/bin/curl" <<EOF
 #!/bin/sh
 for u; do :; done
 case \$u in
-  *corbet-infra/workloads/commits*) printf '[{"commit":{"message":"render\\\\n\\\\nRendered-From: infra@%s"}}]' "\${RENDERED:-$A}" ;;
+  *org/workloads/commits*) printf '[{"commit":{"message":"render\\\\n\\\\nRendered-From: infra@%s"}}]' "\${RENDERED:-$A}" ;;
   *commits\?sha=main*) if [ -n "\${LIST:-}" ]; then printf '%s' "\$LIST"; else printf '[{"sha":"$B"},{"sha":"$A"}]'; fi ;;
   *statuses/\${GREEN:-$B}*) if [ -n "\${STATUSES:-}" ]; then printf '%s' "\$STATUSES"; else printf '[{"id":1,"context":"ci / ci-verdict (push)","status":"success"},{"id":2,"context":"render-fresh / render-fresh (push)","status":"success"}]'; fi ;;
   *statuses/*) printf '[]' ;;
@@ -31,10 +30,15 @@ case \$u in
 esac
 EOF
 chmod +x "$tmp/bin/curl"
+export FLEET_POINTER_URL=https://rollout.example.org/nixdeploy/stable.json FLEET_RENDERED_REPO=org/workloads
+export FLEET_BUILD_INPUTS="flake.nix flake.lock hosts modules" FLEET_RENDER_INPUTS="flake.nix flake.lock hosts modules gitops/rendered"
 pub() { # pub PUBLISHED: the script in the checkout, as the unit starts it (sh, push event), its output
   (cd "$tmp/w" && env PATH="$tmp/bin:${UNIT_PATH:-$PATH}" PUBLISHED="$1" GITHUB_EVENT_NAME=push GITHUB_SERVER_URL=https://forge.example \
-    GITHUB_REPOSITORY=corbet-infra/infra-corbet-ch FORGE_TOKEN=t sh scripts/forgejo/publish-newest-green.sh 2>&1)
+    GITHUB_REPOSITORY=org/infra FORGE_TOKEN=t sh scripts/forgejo/publish-newest-green.sh 2>&1)
 }
+for v in FLEET_POINTER_URL FLEET_RENDERED_REPO FLEET_BUILD_INPUTS FLEET_RENDER_INPUTS; do
+  if out=$(unset "$v"; pub "$B") || ! grep -q "$v" <<< "$out"; then no "a run without $v was not refused: $out"; fi
+done
 out=$(pub "$B") || no "published already: exit $?: $out"
 grep -q "the newest green commit is published already" <<< "$out" || no "published already: $out"
 out=$(pub "$A") || no "docs only: exit $?: $out"

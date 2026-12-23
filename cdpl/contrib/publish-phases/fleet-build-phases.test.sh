@@ -57,7 +57,7 @@ mkdir -p "$target_a" "$target_b" "$shared" "$cargo_a" "$cargo_b"
 NIXDEPLOY_STORE_ROOT="$store"
 export NIXDEPLOY_STORE_ROOT
 
-# The srv publication plan: its nixos plane stays the host's own toplevel and the rescue bundle is
+# The rescue host's publication plan: its nixos plane stays the host's own toplevel and the rescue bundle is
 # only the nixrescue boot role. 54c9d042 published the rescue release as the nixos artifact because
 # the planners clobbered the caller's realization_id; the plan lines are checked exactly here.
 boot_real="$test_root/boot-real"
@@ -65,24 +65,29 @@ boot_pub="$test_root/boot-pub"
 : > "$boot_real"
 : > "$boot_pub"
 fleet_plan_installable() { printf '%s^out\n' "/nix/store/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh-$1-$2.drv"; }
-realization_id=nixos-nixnas
-fleet_plan_realization "$boot_real" "$realization_id" nixnas/nixos "$(fleet_plan_installable nixos nixnas)"
-fleet_plan_nixos_boot_plane "$boot_pub" "$boot_real" nixnas srv "$realization_id"
-fleet_plan_nixos_boot_plane "$boot_pub" "$boot_real" corbet-eu-vultr corbet-eu-vultr nixos-corbet-eu-vultr
-[ "$realization_id" = nixos-nixnas ] || {
+if (unset FLEET_RESCUE_HOST; fleet_plan_nixos_boot_plane "$boot_pub" "$boot_real" node-b node-b nixos-node-b 2>/dev/null); then
+  echo "fleet build phases test: an unset rescue host was accepted" >&2
+  exit 1
+fi
+FLEET_RESCUE_HOST=node-a-flake
+realization_id=nixos-node-a-flake
+fleet_plan_realization "$boot_real" "$realization_id" node-a-flake/nixos "$(fleet_plan_installable nixos node-a-flake)"
+fleet_plan_nixos_boot_plane "$boot_pub" "$boot_real" node-a-flake node-a "$realization_id"
+fleet_plan_nixos_boot_plane "$boot_pub" "$boot_real" node-b node-b nixos-node-b
+[ "$realization_id" = nixos-node-a-flake ] || {
   echo "fleet build phases test: a planner overwrote the caller's realization_id" >&2
   exit 1
 }
-[ "$(sed -n 1p "$boot_pub")" = "plane|srv|nixos|nixos|-|managed|nixos-nixnas|srv-nixrescue" ] || {
-  echo "fleet build phases test: srv plane is not primary nixos-nixnas + rescue srv-nixrescue" >&2
+[ "$(sed -n 1p "$boot_pub")" = "plane|node-a|nixos|nixos|-|managed|nixos-node-a-flake|node-a-nixrescue" ] || {
+  echo "fleet build phases test: node-a plane is not primary nixos-node-a-flake + rescue node-a-nixrescue" >&2
   cat "$boot_pub" >&2
   exit 1
 }
-[ "$(sed -n 2p "$boot_pub")" = "plane|corbet-eu-vultr|nixos|nixos|-|none|nixos-corbet-eu-vultr|-" ] || {
+[ "$(sed -n 2p "$boot_pub")" = "plane|node-b|nixos|nixos|-|none|nixos-node-b|-" ] || {
   echo "fleet build phases test: an unmanaged NixOS host gained boot authority" >&2
   exit 1
 }
-[ "$(cut -d'|' -f1 "$boot_real" | tr '\n' ' ')" = "nixos-nixnas srv-nixrescue " ]
+[ "$(cut -d'|' -f1 "$boot_real" | tr '\n' ' ')" = "nixos-node-a-flake node-a-nixrescue " ]
 rm -f "$boot_real" "$boot_pub"
 unset -f fleet_plan_installable
 unset realization_id
@@ -338,7 +343,7 @@ verifies_before=$(grep -c '^verify|' "$log" || true)
 fleet_celler_realized "$results" http://celler.test "$celler_token" "$celler_bin/celler"
 release_fleet_cache_lock
 trap cleanup EXIT HUP INT TERM
-grep -Fq "celler|push -j 3 --ignore-upstream-cache-filter srv:fleet $target_a $target_b|[servers.srv];endpoint = \"http://celler.test\";token-file = \"$celler_token\";" "$log"
+grep -Fq "celler|push -j 3 --ignore-upstream-cache-filter cache:fleet $target_a $target_b|[servers.cache];endpoint = \"http://celler.test\";token-file = \"$celler_token\";" "$log"
 if grep '^celler|' "$log" | grep -Fq 'not-a-real-token'; then
   echo "fleet build phases test: the Celler token reached a command line or the client configuration" >&2
   exit 1
@@ -347,51 +352,51 @@ fi
 grep -Fq "verify|--store http://celler.test/fleet -r $target_a $target_b" "$log"
 [ -z "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'celler-config.*' -newer "$celler_token" 2>/dev/null)" ]
 
-# The Frankfurt mirror is REQUESTED, never pushed or awaited by the publication (ds-pubmirror 2026-11-10): the NixOS targets of the named
-# hosts (and the `fra` targets of the named Frankfurt nodes) go into $spool/request atomically, under the lease, with no network at all
+# The second cache is REQUESTED, never pushed or awaited by the publication: the NixOS targets of the named
+# hosts (and the `remote` group targets of the named hosts) go into $spool/request atomically, under the lease, with no network at all
 # (no celler, no path-info); a request that cannot be written is a note (return 0); nothing named, nothing written.
 mirror_results="$test_root/mirror-results"
-printf 'nixos-corbet-eu-vultr|corbet-eu-vultr/nixos|%s\nnixos-nixnas|nixnas/nixos|%s\nfra-brh-fra-k8s-0|brh-fra-k8s-0/fra|%s\n' \
+printf 'nixos-node-b|node-b/nixos|%s\nnixos-node-a-flake|node-a-flake/nixos|%s\nremote-node-r|node-r/remote|%s\n' \
   "$target_a" "$target_b" "$shared" > "$mirror_results"
 mirror_rev=0123456789abcdef0123456789abcdef01234567
-if fleet_celler_mirror_request "$mirror_results" "$req_spool" "$mirror_rev" corbet-eu-vultr >/dev/null 2>&1; then
+if fleet_celler_mirror_request "$mirror_results" "$req_spool" "$mirror_rev" node-b >/dev/null 2>&1; then
   echo "fleet build phases test: the mirror request was written without writer ownership" >&2
   exit 1
 fi
 [ ! -e "$req_spool/request" ]
 acquire_fleet_cache_lock
 rc=0
-fleet_celler_mirror_request "$mirror_results" relative-spool "$mirror_rev" corbet-eu-vultr >/dev/null 2>&1 || rc=$?
+fleet_celler_mirror_request "$mirror_results" relative-spool "$mirror_rev" node-b >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || { echo "fleet build phases test: a relative mirror spool was accepted" >&2; exit 1; }
 rc=0
-fleet_celler_mirror_request "$mirror_results" "$req_spool" 'not a revision' corbet-eu-vultr >/dev/null 2>&1 || rc=$?
+fleet_celler_mirror_request "$mirror_results" "$req_spool" 'not a revision' node-b >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || { echo "fleet build phases test: a bad revision was accepted" >&2; exit 1; }
 cellers_before=$(grep -c '^celler|' "$log")
 verifies_before=$(grep -c '^verify|' "$log")
-fleet_celler_mirror_request "$mirror_results" "$req_spool" "$mirror_rev" corbet-us-e2-micro >/dev/null
+fleet_celler_mirror_request "$mirror_results" "$req_spool" "$mirror_rev" node-c >/dev/null
 [ ! -e "$req_spool/request" ] || { echo "fleet build phases test: a request was written for a host with no target" >&2; exit 1; }
-out=$(fleet_celler_mirror_request "$mirror_results" "$req_spool" "$mirror_rev" corbet-eu-vultr corbet-us-e2-micro)
+out=$(fleet_celler_mirror_request "$mirror_results" "$req_spool" "$mirror_rev" node-b node-c)
 case "$out" in *"NIXDEPLOY_MIRROR_QUEUED targets=1 revision=$mirror_rev"*) ;; *) echo "fleet build phases test: no QUEUED line: $out" >&2; exit 1 ;; esac
 [ "$(grep -c . "$req_spool/request")" -eq 2 ]
 [ "$(sed -n 1p "$req_spool/request")" = "revision $mirror_rev" ]
 [ "$(sed -n 2p "$req_spool/request")" = "$target_a" ]
-# no network step, whatever happened: the publication never talks to Frankfurt (the client and the read-back are the job's)
+# no network step, whatever happened: the publication never talks to the second cache (the client and the read-back are the job's)
 [ "$(grep -c '^celler|' "$log")" -eq "$cellers_before" ]
 [ "$(grep -c '^verify|' "$log")" -eq "$verifies_before" ]
-# a Frankfurt node named in the list: its `fra-<host>` realization is requested too (O3), the home host's still is not; the latest request replaces the earlier one
-fleet_celler_mirror_request "$mirror_results" "$req_spool" "$mirror_rev" corbet-eu-vultr brh-fra-k8s-0 >/dev/null
+# a host of the group named in the list: its `remote-<host>` realization is requested too, the unnamed host's still is not; the latest request replaces the earlier one
+fleet_celler_mirror_request "$mirror_results" "$req_spool" "$mirror_rev" node-b node-r >/dev/null
 [ "$(grep -c . "$req_spool/request")" -eq 3 ]
 grep -Fxq "$target_a" "$req_spool/request"
 grep -Fxq "$shared" "$req_spool/request"
 if grep -Fq "$target_b" "$req_spool/request"; then
-  echo "fleet build phases test: the mirror request names the home host's target" >&2
+  echo "fleet build phases test: the mirror request names the unnamed host's target" >&2
   exit 1
 fi
 [ -z "$(find "$req_spool" -name '.request.*' 2>/dev/null)" ] || { echo "fleet build phases test: a temporary request file was left behind" >&2; exit 1; }
 # a spool that cannot be created is a note, not a failure of the publication
 blocked="$test_root/blocked-spool"
 : > "$blocked"
-fleet_celler_mirror_request "$mirror_results" "$blocked/spool" "$mirror_rev" corbet-eu-vultr 2>"$test_root/mirror-note" >/dev/null
+fleet_celler_mirror_request "$mirror_results" "$blocked/spool" "$mirror_rev" node-b 2>"$test_root/mirror-note" >/dev/null
 grep -Fq 'NIXDEPLOY_MIRROR_FAILED the mirror request could not be written' "$test_root/mirror-note"
 rm -f "$blocked" "$test_root/mirror-note"
 release_fleet_cache_lock

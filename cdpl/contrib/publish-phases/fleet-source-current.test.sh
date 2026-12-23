@@ -2,6 +2,7 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+FLEET_BUILD_INPUTS="flake.nix flake.lock modules nix tools/conductor"
 . "$SCRIPT_DIR/fleet-source-current.sh"
 
 test_dir=$(mktemp -d "$PWD/.fleet-source-current-test.XXXXXX")
@@ -59,16 +60,21 @@ git -C "$writer" push -q origin main
 fleet_source_has_newer_build_input "$repo" "$build_input" "$remote"
 [ "$FLEET_SOURCE_LATEST" = "$(git --git-dir="$remote" rev-parse main)" ]
 
-# The Frankfurt train's own scripts are a build input too: archlxc's conductor is a copy of tools/fra-train made by its home-manager
-# generation, so a conductor-only change must publish (pinchain, 2026-11-11).
+# A single tool directory can be a build input of its own.
 build_input=$(git --git-dir="$remote" rev-parse main)
-mkdir -p "$writer/tools/fra-train"
-printf '%s\n' conductor > "$writer/tools/fra-train/conductor"
-git -C "$writer" add tools/fra-train/conductor
+mkdir -p "$writer/tools/conductor"
+printf '%s\n' conductor > "$writer/tools/conductor/run"
+git -C "$writer" add tools/conductor/run
 git -C "$writer" commit -qm 'conductor only'
 git -C "$writer" push -q origin main
 fleet_source_has_newer_build_input "$repo" "$build_input" "$remote"
 [ "$FLEET_SOURCE_LATEST" = "$(git --git-dir="$remote" rev-parse main)" ]
+
+# Without a list nothing may be discarded.
+if (FLEET_BUILD_INPUTS=''; fleet_source_has_newer_build_input "$repo" "$base" "$remote"); then
+  echo "fleet source test: an empty input list discarded a build" >&2
+  exit 1
+fi
 
 # Egress failure cannot manufacture a successful coalesce.
 if fleet_source_has_newer_build_input "$repo" "$base" "$test_dir/missing.git"; then
