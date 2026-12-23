@@ -25,6 +25,7 @@ pub mod ci_gate;
 pub mod contract;
 pub mod delta;
 pub mod hold;
+pub mod job;
 pub mod lease;
 pub mod manifest;
 pub mod metrics;
