@@ -7,7 +7,7 @@
 //! when a step fails. Keys are never read here: their paths are handed to the publish script.
 
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,8 +28,9 @@ Settings (environment):
             FLEET_FORGE_HOSTS            hosts the forge token is offered to (https)
             FORGEJO_GIT_USERNAME         the user of that token
             FLEET_INPUT_SSH_ALIAS, FLEET_INPUT_SSH_HOST, FLEET_INPUT_SSH_KEY
-                                         the private input's ssh alias, host and key file (a
-                                         relative key is in the credential directory)
+                                         the private input's ssh alias, host and key file. The
+                                         key is a path below the credential directory (not
+                                         absolute, no `..`); the job removes it when it ends
   optional  CI_CREDENTIALS_DIR           default ./.ci-credentials (forgejo-token,
                                          workloads-signing-key, workloads-deploy-key)
             FLEET_GENERATED_TREE         file in the clone defining `generated_path PATH`;
@@ -41,12 +42,13 @@ Settings (environment):
 Exit: 0 done or nothing to do; 75 try again later; 129/130/143 interrupted; 2 wrong settings;
 else the status of the step that failed.";
 
-const REQUIRED: [&str; 8] = [
+const REQUIRED: [&str; 9] = [
     "FLEET_RENDER_REPO",
     "FLEET_RENDER_ENV",
     "FLEET_RENDER_MARKER",
     "FLEET_RENDER_PUBLISH_SCRIPT",
     "FLEET_FORGE_HOSTS",
+    "FORGEJO_GIT_USERNAME",
     "FLEET_INPUT_SSH_ALIAS",
     "FLEET_INPUT_SSH_HOST",
     "FLEET_INPUT_SSH_KEY",
@@ -118,17 +120,21 @@ fn status_code(status: ExitStatus) -> u8 {
     }
 }
 
+/// No further step starts once the job was asked to stop.
+fn go_on() -> Result<(), u8> {
+    interrupted().map_or(Ok(()), Err)
+}
+
 /// Run one step with the job's environment.
 fn run(env: &Env, dir: Option<&Path>, program: &str, args: &[&str]) -> Result<u8, u8> {
+    go_on()?;
     let mut command = Command::new(program);
     command.args(args).env_clear().envs(env);
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
     let status = command.status();
-    if let Some(code) = interrupted() {
-        return Err(code);
-    }
+    go_on()?;
     match status {
         Ok(status) => Ok(status_code(status)),
         Err(e) => {
@@ -170,6 +176,17 @@ fn render(mut env: Env, cwd: &Path) -> Result<(), u8> {
         }
     }
     let value = |env: &Env, name: &str| get(env, name).unwrap_or_default();
+    // The key file is shredded at the end: only one the job was handed, below the credentials.
+    let key_name = PathBuf::from(value(&env, "FLEET_INPUT_SSH_KEY"));
+    if !key_name
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        eprintln!(
+            "fleet-render: FLEET_INPUT_SSH_KEY must be a path below the credential directory"
+        );
+        return Err(2);
+    }
 
     // Nothing is published for a commit CI has not passed.
     let gate = CiGate::new(env.clone().into_iter().collect());
@@ -227,7 +244,7 @@ fn render(mut env: Env, cwd: &Path) -> Result<(), u8> {
         &hosts.split_whitespace().collect::<Vec<_>>(),
     )
     .map_err(say)?;
-    let key = credentials.join(value(&env, "FLEET_INPUT_SSH_KEY"));
+    let key = credentials.join(&key_name);
     let ssh_state = credentials.join("ssh");
     held.key = Some(key.clone());
     held.ssh_state = Some(ssh_state.clone());
@@ -308,6 +325,7 @@ fn publish(env: &Env, work: &Path, credentials: &Path, healed: bool) -> Result<(
     println!("== publish the render to workloads (one commit, signed with the CI key) ==");
     let tree = work.display().to_string();
     // gnupg from the clone's pinned nixpkgs: the host profile has none.
+    go_on()?;
     let out = Command::new("nix")
         .args(["build", "--no-link", "--print-out-paths", "--inputs-from"])
         .args([tree.as_str(), "nixpkgs#gnupg^out"])
@@ -316,9 +334,7 @@ fn publish(env: &Env, work: &Path, credentials: &Path, healed: bool) -> Result<(
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| say(format!("fleet-render: cannot run nix: {e}")))?;
-    if let Some(code) = interrupted() {
-        return Err(code);
-    }
+    go_on()?;
     if !out.status.success() {
         return Err(status_code(out.status));
     }

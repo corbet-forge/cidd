@@ -208,3 +208,46 @@ fn a_termination_waits_for_the_step_and_keeps_its_directory() {
     assert!(!job.exists("locks/render") && job.exists("credentials/input-key"));
     assert_eq!(job.scratch_left(), 1);
 }
+
+#[test]
+fn a_key_outside_the_credential_directory_is_refused_and_left_alone() {
+    let job = Job::new("outside");
+    let outside = job.0.join("outside-key");
+    fs::write(&outside, "not a key\n").expect("key");
+    for key in [outside.display().to_string(), "../outside-key".to_string()] {
+        let (code, out) = job.run(&[("FLEET_INPUT_SSH_KEY", &key)]);
+        assert_eq!(code, Some(2), "{out}");
+        assert!(out.contains("below the credential directory"), "{out}");
+    }
+    let (code, out) = job.run(&[("FORGEJO_GIT_USERNAME", "")]);
+    assert_eq!(code, Some(2), "{out}");
+    assert!(out.contains("FORGEJO_GIT_USERNAME is not set"), "{out}");
+    assert!(outside.exists() && !job.exists("locks/render"));
+    assert_eq!(job.log(), "");
+}
+
+#[test]
+fn a_termination_between_two_steps_starts_no_further_step() {
+    let job = Job::new("between");
+    // Asked between the render and the heal: the job asks git for its push address there.
+    let path = std::env::var_os("PATH").expect("PATH");
+    let git = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|file| file.is_file())
+        .expect("git");
+    let stand_in = job.0.join("bin/git");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *get-url*) kill -TERM $PPID ;; esac\nexec {} \"$@\"\n",
+            git.display()
+        ),
+    )
+    .expect("git");
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).expect("mode");
+    let (code, out) = job.run(&[]);
+    assert_eq!(code, Some(143), "{out}");
+    let log = job.log();
+    assert!(log.contains("nixidy") && !log.contains("heal"), "{log}");
+    assert!(!job.exists("locks/render"));
+}
