@@ -49,6 +49,7 @@ fn main() -> ExitCode {
         "switch" => switch_main(rest),
         "recover" => recover_main(rest),
         "verify-release" => verify_release_main(rest),
+        "ci-gate" => ExitCode::from(nixdeploy::ci_gate::CiGate::from_process().main(rest)),
         // The release check asks the shipped binary which version it is.
         "-V" | "--version" => {
             println!("nixdeploy {}", env!("CARGO_PKG_VERSION"));
@@ -301,6 +302,10 @@ nixdeploy -- deliver a prebuilt closure to a machine that did not build it.
       Read the manifest, size the change against THIS machine's own store, and
       activate, refuse, or route the refusal to a reimage. Prints one JSON outcome.
       Config defaults to /etc/nixdeploy/config.json.
+
+  nixdeploy ci-gate <commit|also|all|render-state|render-skips-ci|newer-green> <commit id>
+      Publish nothing that CI has not passed: ask the forge about a commit and wait.
+      `nixdeploy ci-gate` with no arguments prints its settings.
 
   nixdeploy publish --targets FILE --revision REV --signing-key-file FILE --out FILE
       Render the manifest, sign it, write it and its detached signature.

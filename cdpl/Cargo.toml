@@ -56,6 +56,11 @@ ureq = { version = "2", features = ["tls"] }
 # no new crate to compile or to trust.
 url = "2"
 
+# `ci-gate` asks the forge with the system's certificate store, as curl does: a forge may carry a
+# certificate of a private CA, which ureq's built-in roots do not know. Both crates are in the build already.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+
 # gethostname(2) (receive.rs): the manifest is one combined document keyed by hostname (see
 # lib/manifest.nix), so the receiver needs its own hostname to find its entry in it. Reused
 # from nixnet's own dependency list rather than shelling out to a `hostname` command or a

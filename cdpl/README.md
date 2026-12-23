@@ -6,7 +6,7 @@ release of this repository by version and checksum and compiles nothing.
 
 | Path | What it is |
 |---|---|
-| `src/`, `tests/`, `Cargo.toml` | `nixdeploy`, publisher and receiver in one binary: `publish` signs a manifest naming what each machine should run; `receive` sizes that change against the machine's OWN store from narinfo metadata and activates, refuses, or routes the refusal to a reimage, reporting a typed outcome; `promote`, `rollout`, `notify`, `watch`, `recover`, `verify-release` around them (`nixdeploy --help`) |
+| `src/`, `tests/`, `Cargo.toml` | `nixdeploy`, publisher and receiver in one binary: `publish` signs a manifest naming what each machine should run; `receive` sizes that change against the machine's OWN store from narinfo metadata and activates, refuses, or routes the refusal to a reimage, reporting a typed outcome; `promote`, `rollout`, `notify`, `watch`, `recover`, `verify-release` around them; `ci-gate` lets nothing be published that CI has not passed (`nixdeploy --help`) |
 | `lib/schema.json` | the manifest schema, compiled into the binary |
 | [`publisher/`](publisher/README.md) | the publisher's queue worker (Python) and the build side's descriptor helpers (sh + jq) |
 | `contrib/metrics/` | the metrics writer helpers (`nixdeploy-metrics`, `nixdeploy-box-metrics`) and their tests |

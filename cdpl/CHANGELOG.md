@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: `nixdeploy ci-gate`, the port of the publication helper `ci-gate.sh`: `commit`, `also`, `all`, `render-state`, `render-skips-ci`, `newer-green`, with the same environment variables, output lines and exit codes. `FLEET_CI_GATE_API` has no built-in value here. A value that is not a number where one is needed stops with exit 2. A failed request adds no line of its own to stderr (the shell helper printed curl's).
 - changed: `contrib/` names no installation any more. `render-to-workloads.sh` takes its targets from `WORKLOADS_TARGETS_FILE` and its host key, policy file and commit identity from `WORKLOADS_*`; `publish-newest-green.sh` needs `FLEET_POINTER_URL`, `FLEET_RENDERED_REPO`, `FLEET_BUILD_INPUTS` and `FLEET_RENDER_INPUTS`; the publication helpers take `FLEET_RESCUE_HOST`, `FLEET_SOURCE_REWRITES`, `FLEET_SOURCE_FORGE`, `FLEET_BUILD_INPUTS` and `FLEET_MIRROR_GROUP` (default `remote`). A deployer must set them: an unset required value is an error, never a built-in default.
 - `publish-queue` stops with exit 1 on a `NIXDEPLOY_PUBLISH_WATCH_SECONDS` or `_INTERVAL` that is not a number, as the Python worker did, instead of taking the default; `inf` no longer panics.
 - `publish-queue` prints what the Python worker's log held: the recover and promote result lines, and on a failed step `nixdeploy <step>: <reason>` before the worker's own `... failed with exit 1`.
