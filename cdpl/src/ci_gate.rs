@@ -52,12 +52,10 @@ pub struct CiGate {
 }
 
 /// The system's certificate store, as curl uses it: a forge may carry a certificate of a CA of its own.
-fn agent() -> ureq::Agent {
+pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    let builder = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(20));
+    let builder = ureq::AgentBuilder::new().redirects(0).timeout(timeout);
     // ring is what ureq 2 itself uses; the replacement would add aws-lc, C code, to the static build.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -105,7 +103,7 @@ impl CiGate {
     pub fn new(env: HashMap<String, String>) -> CiGate {
         CiGate {
             env,
-            agent: agent(),
+            agent: agent(Duration::from_secs(20)),
         }
     }
 

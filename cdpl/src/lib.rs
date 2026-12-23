@@ -26,6 +26,7 @@ pub mod contract;
 pub mod delta;
 pub mod hold;
 pub mod job;
+pub mod job_env;
 pub mod lease;
 pub mod manifest;
 pub mod metrics;
