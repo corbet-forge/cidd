@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- receiver: the restart is a state and an action. New `restart` config (`command`, `armed`, `gate`, `confirmed`, `bootedPath`) and subcommand `nixdeploy restart`; states `restartRequired`, `restartSent`, `startVerified`, `startFailed` in `restart-<plane>.json`; a start that came up on another kernel pins the target; metrics `nixdeploy_restart_required_since_seconds` and `nixdeploy_restart_failed`. Nothing changes without `restart`.
+- receiver: `activation.inhibited` holds a target that only a restart can reach (no pin), and `realizeWrapper` puts a bounding command in front of the fetch.
 - added: `nixdeploy fleet-render`, the port of `fleet-render.sh` over the modules below, with the same order of steps, lines and exit codes. What the shell script named itself (repository, environment, marker, publish script, forge hosts, input key) is set by the deployer, `nixdeploy fleet-render --help`; a missing one is exit 2 before anything runs. The clone line names the repository; the message for a missing input key no longer names it. Nothing calls it yet; `fleet-render.sh` stays until the job is moved.
 - added: `render_source`, the port of `contrib/render/render-source.sh` (home) and of the render job's choice of the tree. The printed lines say "the host's landed" revision. `render_source_fra` is not ported (the job does not call it). Used by no command yet.
 - added: `job_env`, the ports of `forgejo-git-auth.sh`, the SSH setup of a private input and `nix-config.sh`. Forge hosts, the input alias and host, the key file, the push address, `FORGEJO_GIT_USERNAME`, `FLEET_NIX_SUBSTITUTERS` and `FLEET_NIX_TRUSTED_KEYS` are given by the deployer, none is built in. Used by no command yet.

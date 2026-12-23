@@ -137,6 +137,15 @@ pub struct ReceiverConfig {
     /// with an actuator declared by the previous closure.
     #[serde(default)]
     pub boot_role_reconcile: Option<BootRoleReconcileConfig>,
+    /// A command in front of the fetch of a target's closure, to bound it, e.g.
+    /// `systemd-run --scope --collect -p MemoryHigh=300M --`. Substitution runs in the
+    /// realizing process (the receiver is root on the store), so a limit around it holds.
+    #[serde(default)]
+    pub realize_wrapper: Option<String>,
+    /// The restart a switch can not replace (`restart.rs`). Absent: a new kernel waits for
+    /// whoever restarts the machine.
+    #[serde(default)]
+    pub restart: Option<restart::RestartConfig>,
     /// Where this run's outcome is reported, if anywhere. Off unless configured.
     #[serde(default)]
     pub metrics: MetricsConfig,
@@ -237,6 +246,8 @@ fn default_nix_binary() -> String {
 fn default_state_directory() -> PathBuf {
     PathBuf::from("/var/lib/nixdeploy")
 }
+
+pub mod restart;
 
 const REJECTED_TARGET_STATE_VERSION: u32 = 1;
 const REIMAGE_OWED_STATE_VERSION: u32 = 1;
@@ -425,6 +436,22 @@ pub trait Env {
     /// Waits before the one retry of a failed activation (`activate_with_retry`). Injected so a
     /// test runs the retry without sitting through the real pause.
     fn pause(&self, duration: Duration);
+
+    /// The closure a link such as `/run/booted-system` names.
+    fn resolve_link(&self, path: &Path) -> Result<String, String> {
+        fs::canonicalize(path)
+            .map(|resolved| resolved.display().to_string())
+            .map_err(|e| format!("resolving {}: {}", path.display(), e))
+    }
+
+    /// The kernel and module tree of a system closure.
+    fn kernel_of(&self, system: &str) -> Result<restart::Kernel, String> {
+        let resolve = |name: &str| self.resolve_link(&Path::new(system).join(name));
+        Ok(restart::Kernel {
+            image: resolve("kernel")?,
+            modules: resolve("kernel-modules")?,
+        })
+    }
 }
 
 pub struct DeltaSources {
@@ -505,7 +532,7 @@ impl Env for RealEnv {
     }
 
     fn realize(&self, cfg: &ReceiverConfig, target: &str) -> Result<(), String> {
-        realize_with_nix_store(&cfg.nix_binary, target)
+        realize_with_nix_store(&cfg.nix_binary, cfg.realize_wrapper.as_deref(), target)
     }
 
     fn shipped_config(&self, cfg: &ReceiverConfig, target: &str) -> Result<Option<String>, String> {
@@ -551,9 +578,25 @@ const REALIZE_STDERR_TAIL: usize = 1200;
 /// adapter draws: configured substituters may copy the prebuilt closure, but neither this
 /// machine nor a remote builder may build it. The target is an output path, never a derivation.
 /// Realizing an already-valid path is a no-op, so this costs nothing once the closure is there.
-fn realize_with_nix_store(nix_binary: &str, target: &str) -> Result<(), String> {
+fn realize_with_nix_store(
+    nix_binary: &str,
+    wrapper: Option<&str>,
+    target: &str,
+) -> Result<(), String> {
     let nix_store = nix_store_binary(nix_binary);
-    let output = Command::new(&nix_store)
+    let mut command = match wrapper {
+        Some(wrapper) => {
+            let mut words = activate::tokenize(wrapper)
+                .map_err(|e| format!("realizeWrapper: {}", e))?
+                .into_iter();
+            let program = words.next().ok_or("realizeWrapper is empty")?;
+            let mut command = Command::new(program);
+            command.args(words).arg(&nix_store);
+            command
+        }
+        None => Command::new(&nix_store),
+    };
+    let output = command
         .args(["--option", "builders", "", "--option", "max-jobs", "0"])
         .arg("--realise")
         .arg(target)
@@ -802,7 +845,21 @@ pub fn run_with(config_path: &Path, env: &dyn Env) -> Outcome {
         reimage_owed: owed.is_some(),
         ..Measured::default()
     };
-    let outcome = converge(&cfg, env, &mut measured, config_digest.as_deref());
+    // A restart that ended on the old kernel pins its target before the publication is read.
+    let outcome = match restart::settle(&cfg, env) {
+        Ok(()) => converge(&cfg, env, &mut measured, config_digest.as_deref()),
+        Err(detail) => Outcome::Failed {
+            stage: Stage::State,
+            detail,
+        },
+    };
+    let passed = matches!(
+        outcome,
+        Outcome::Converged { .. } | Outcome::AlreadyCurrent { .. }
+    );
+    if let Err(detail) = restart::observe(&cfg, env, passed) {
+        eprintln!("nixdeploy: restart state not updated: {}", detail);
+    }
 
     if matches!(
         outcome,
@@ -835,6 +892,7 @@ fn report(cfg: &ReceiverConfig, env: &dyn Env, outcome: &Outcome, measured: &Mea
             ceiling: measured.ceiling,
             reimage_owed: measured.reimage_owed,
             contract_notes: contract_notes_of_this_run(cfg, measured),
+            restart: restart::metrics(cfg),
             timestamp: env.now_unix(),
         },
     );
@@ -2154,6 +2212,26 @@ fn held_by_preflight(cfg: &ReceiverConfig, target: &str, allow: &[String]) -> Op
     }
 }
 
+/// Asks the backend whether `target` may replace the running system at all without a restart
+/// (NixOS: its switch inhibitors). A no holds: the switch would refuse, and a refused switch
+/// would pin a target that is not at fault.
+fn held_by_inhibitors(cfg: &ReceiverConfig, target: &str) -> Option<Outcome> {
+    let command = cfg.activation.inhibited.as_ref()?;
+    let detail = match activate::run_with_arguments(command, &[target]) {
+        Ok(result) if result.succeeded() => return None,
+        Ok(result) => result.to_string(),
+        Err(error) => error.to_string(),
+    };
+    eprintln!(
+        "nixdeploy: {} can not be switched to on the running system ({}: {}); it is not pinned",
+        target, command, detail
+    );
+    Some(Outcome::Held {
+        units: Vec::new(),
+        reason: HeldReason::Guard,
+    })
+}
+
 /// Runs `receiver.holdWhile`, the operator's pre-activation gate.
 ///
 /// Returns `None` when no guard is configured or it said yes. A guard that declined, or
@@ -3395,6 +3473,9 @@ fn converge_following(
     if let Some(outcome) = held_by_preflight(cfg, &target.store_path, &target.allow_units) {
         return outcome;
     }
+    if let Some(outcome) = held_by_inhibitors(cfg, &target.store_path) {
+        return outcome;
+    }
     // The operator's own "is it my turn / is the cluster safe" question, asked last so that
     // the cheaper, target-specific checks have already spoken. A guard that cannot run holds.
     if let Some(outcome) = held_by_guard(cfg) {
@@ -4442,7 +4523,7 @@ mod tests {
     fn realize_retrying_busy(nix: &Path, target: &str) -> Result<(), String> {
         let mut last = Ok(());
         for _ in 0..20 {
-            last = realize_with_nix_store(&nix.display().to_string(), target);
+            last = realize_with_nix_store(&nix.display().to_string(), None, target);
             match &last {
                 Err(e) if e.contains("Text file busy") => {
                     std::thread::sleep(Duration::from_millis(50))
@@ -4504,6 +4585,7 @@ mod tests {
     fn a_missing_nix_store_is_a_failed_realization_not_a_silent_success() {
         let error = realize_with_nix_store(
             "/nonexistent-nixdeploy-test/bin/nix",
+            None,
             "/nix/store/dddddddddddddddddddddddddddddddd-x",
         )
         .expect_err("a nix-store that cannot start cannot have realized anything");

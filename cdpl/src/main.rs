@@ -40,6 +40,7 @@ fn main() -> ExitCode {
 
     match subcommand.as_str() {
         "receive" => receive_main(rest),
+        "restart" => restart_main(rest),
         "publish" => publish_main(rest),
         "publish-queue" => publish_queue_main(rest),
         "promote" => promote_main(rest),
@@ -182,6 +183,15 @@ fn receive_main(args: &[String]) -> ExitCode {
     ExitCode::from(outcome.exit_code())
 }
 
+fn restart_main(args: &[String]) -> ExitCode {
+    let outcome = receive::restart::run(&receive::parse_args(args));
+    println!(
+        "{}",
+        serde_json::to_string(&outcome).expect("RestartOutcome always serializes")
+    );
+    ExitCode::from(outcome.exit_code())
+}
+
 fn notify_main(args: &[String]) -> ExitCode {
     let options = match notify::parse_args(args) {
         Ok(options) => options,
@@ -311,6 +321,10 @@ nixdeploy -- deliver a prebuilt closure to a machine that did not build it.
   nixdeploy ci-gate <commit|also|all|render-state|render-skips-ci|newer-green> <commit id>
       Publish nothing that CI has not passed: ask the forge about a commit and wait.
       `nixdeploy ci-gate` with no arguments prints its settings.
+
+  nixdeploy restart [-config PATH]
+      Restart the machine if its running system needs another kernel and nothing speaks
+      against it (`restart` in the receiver config). Prints one JSON line.
 
   nixdeploy publish --targets FILE --revision REV --signing-key-file FILE --out FILE
       Render the manifest, sign it, write it and its detached signature.

@@ -48,6 +48,10 @@ pub struct ActivationAdapter {
     /// receiver completes such a switch before it accepts any target.
     #[serde(default)]
     pub pending: Option<String>,
+    /// Takes the target; exits non-zero when it can only be reached through a restart, and a
+    /// live switch must not be tried.
+    #[serde(default)]
+    pub inhibited: Option<String>,
     /// Exit codes of `activate` that mean "the target is selected, but some jobs failed" (on
     /// NixOS: 4 from `switch-to-configuration`). With a target that declares a contract
     /// (`contract.rs`) such an exit is not the end of the run: the machine is judged by the
@@ -600,7 +604,7 @@ fn run_capturing(cmd: &str) -> Result<String, AdapterError> {
 /// Minimal shell-word splitting (whitespace-separated, single/double quotes respected, no
 /// globbing/expansion/escapes beyond that) -- Nix store paths never contain literal spaces,
 /// so this only ever needs to split `"<path> arg1 arg2 ..."`.
-fn tokenize(s: &str) -> Result<Vec<String>, String> {
+pub(crate) fn tokenize(s: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -688,6 +692,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            inhibited: None,
             selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
@@ -717,6 +722,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            inhibited: None,
             selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "new-path").expect("activate should run");
@@ -734,6 +740,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            inhibited: None,
             selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
@@ -778,6 +785,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            inhibited: None,
             selected_exit_codes: Vec::new(),
         };
         let err = current_path(&adapter).unwrap_err();
@@ -819,6 +827,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            inhibited: None,
             selected_exit_codes: Vec::new(),
         };
         assert!(matches!(rollback(&adapter, "previous-path"), Ok(None)));

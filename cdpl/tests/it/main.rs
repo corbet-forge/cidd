@@ -13,5 +13,6 @@ mod pipeline_test;
 mod publish_queue_test;
 mod release_system_test;
 mod render_source_test;
+mod restart_test;
 mod rings_test;
 mod safety_test;

@@ -146,6 +146,19 @@ machine as it is, pins nothing and ends as `failed` with stage `blocked`, whose 
 later run continues it forward (activate again, judge again). Without a declaration a failure is pinned and rolled back, as
 before.
 
+## Restarts
+
+A live switch cannot replace the running kernel. With `restart` in the receiver config a publication run records that
+a restart is owed (`restart-<plane>.json`, `restartRequired`), and `nixdeploy restart`, started by the machine's own
+timer, restarts it: `restartSent` is written before the command runs, `startVerified` once a run in the new boot passed
+(and `confirmed`, if given, agrees), `startFailed` when the machine came up with another kernel. A failed start pins the
+target and its kernel is not restarted into again. No restart, with the reason recorded and printed, when: the
+running system has not passed this receiver's gate, it changes the state epoch or passed a point of no return, `armed`
+(nothing can end a restart that hangs) or `gate` says no, or that kernel failed before.
+
+`activation.inhibited` holds, without a pin, a target that the running system cannot be switched to live.
+`realizeWrapper` puts a command in front of the fetch, to bound its memory.
+
 ## The publisher as a subcommand
 
 `nixdeploy publish-queue` (`src/publish_queue.rs`) is the Rust queue worker: the same checks, messages and stdout lines as

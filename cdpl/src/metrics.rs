@@ -113,9 +113,18 @@ pub struct RunReport<'a> {
     /// converged with notes is not the same as one that converged cleanly, and this is the series
     /// an alert is written against. 0 for a run that judged no contract.
     pub contract_notes: u32,
+    /// The restart state of a receiver with `restart` configured: since when a restart is owed,
+    /// and whether the last one failed to start.
+    pub restart: Option<RestartMetrics>,
     /// UNIX seconds. Passed in rather than read here so a test can pin it, and so every
     /// metric in one exposition carries the same instant.
     pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestartMetrics {
+    pub required_since: Option<u64>,
+    pub failed: bool,
 }
 
 /// A sink that did not work, named so `receive.rs` can print it without having to know how
@@ -202,6 +211,24 @@ pub fn render(report: &RunReport<'_>) -> String {
     out.push_str("# TYPE nixdeploy_contract_notes gauge\n");
     let _ = writeln!(out, "nixdeploy_contract_notes {}", report.contract_notes);
 
+    if let Some(restart) = report.restart {
+        out.push_str(
+            "# HELP nixdeploy_restart_required_since_seconds Since when the running system needs \
+             a restart for its kernel; 0 when it needs none.\n",
+        );
+        out.push_str("# TYPE nixdeploy_restart_required_since_seconds gauge\n");
+        let _ = writeln!(
+            out,
+            "nixdeploy_restart_required_since_seconds {}",
+            restart.required_since.unwrap_or(0)
+        );
+        out.push_str(
+            "# HELP nixdeploy_restart_failed 1 when the last restart did not start its kernel.\n",
+        );
+        out.push_str("# TYPE nixdeploy_restart_failed gauge\n");
+        let _ = writeln!(out, "nixdeploy_restart_failed {}", u8::from(restart.failed));
+    }
+
     out
 }
 
@@ -280,6 +307,7 @@ mod tests {
             ceiling: None,
             reimage_owed: false,
             contract_notes: 0,
+            restart: None,
             timestamp: 1_700_000_000,
         }
     }

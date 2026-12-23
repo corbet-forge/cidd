@@ -124,7 +124,10 @@ pub(crate) struct TestEnv {
     pauses: RefCell<Vec<Duration>>,
     /// Run at each pause: how a test changes the world while the receiver waits to retry.
     on_pause: RefCell<Option<Box<dyn Fn()>>>,
-    boot_id: String,
+    pub(crate) boot_id: String,
+    /// What `/run/booted-system` names, and the kernel version of each closure (default 1).
+    pub(crate) booted: RefCell<String>,
+    pub(crate) kernels: RefCell<HashMap<String, u32>>,
     /// Every target the receiver asked to realize (substitute) before it activated anything.
     realize_calls: RefCell<Vec<String>>,
     /// When set, `realize` fails with this detail: a truncated NAR or an unreachable cache.
@@ -216,6 +219,18 @@ impl Env for TestEnv {
 
     fn boot_id(&self) -> Result<String, String> {
         Ok(self.boot_id.clone())
+    }
+
+    fn resolve_link(&self, _path: &std::path::Path) -> Result<String, String> {
+        Ok(self.booted.borrow().clone())
+    }
+
+    fn kernel_of(&self, system: &str) -> Result<nixdeploy::receive::restart::Kernel, String> {
+        let version = *self.kernels.borrow().get(system).unwrap_or(&1);
+        Ok(nixdeploy::receive::restart::Kernel {
+            image: format!("linux-{version}"),
+            modules: format!("modules-{version}"),
+        })
     }
 }
 
@@ -848,6 +863,8 @@ impl Fixture {
             pauses: RefCell::new(Vec::new()),
             on_pause: RefCell::new(None),
             boot_id: "test-boot".to_string(),
+            booted: RefCell::new(OLD_PATH.to_string()),
+            kernels: RefCell::new(HashMap::new()),
             realize_calls: RefCell::new(Vec::new()),
             realize_error: RefCell::new(None),
             shipped: RefCell::new(HashMap::new()),
