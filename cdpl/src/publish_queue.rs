@@ -1072,7 +1072,17 @@ fn remove_ignoring_not_found(path: &Path) -> Result<()> {
     }
 }
 
-fn release_request(config: &Config, descriptor: &Descriptor, now_unix: u64) -> Result<String> {
+fn step_failed(step: &str, error: &PromoteError) -> PublishQueueError {
+    eprintln!("nixdeploy {step}: {error}");
+    PublishQueueError::Fail(format!("nixdeploy {step} failed with exit 1"))
+}
+
+fn release_request<W: Write>(
+    config: &Config,
+    descriptor: &Descriptor,
+    now_unix: u64,
+    out: &mut W,
+) -> Result<String> {
     let result_path = config
         .results_dir()
         .join(format!("{}.json", descriptor.request_id));
@@ -1096,15 +1106,13 @@ fn release_request(config: &Config, descriptor: &Descriptor, now_unix: u64) -> R
             rings: None,
         };
         match promote::promote(&args, now_unix) {
-            Ok(_) => {}
+            Ok(result) => writeln!(out, "{}", result.serialize()).map_err(write_error)?,
             Err(PromoteError::RolloutOpen(_)) => {
                 // Unreachable with `rings: None`; present so the match stays exhaustive
                 // without inventing a terminal result the Python worker never writes.
                 return fail("nixdeploy promote failed with exit 75".to_string());
             }
-            Err(error) => {
-                return fail(error.to_string());
-            }
+            Err(error) => return Err(step_failed("promote", &error)),
         }
         load_terminal_result(descriptor, &result_path)?
     };
@@ -1182,7 +1190,7 @@ fn drain_at<W: Write>(config: &Config, now: u64, out: &mut W) -> Result<()> {
         .map(|s| ((*s).to_string(), 0usize))
         .collect();
     for descriptor in &descriptors {
-        let status = release_request(config, descriptor, now)?;
+        let status = release_request(config, descriptor, now, out)?;
         *outcomes.entry(status.clone()).or_insert(0) += 1;
         writeln!(
             out,
@@ -1243,11 +1251,16 @@ pub fn run_with_output<W: Write>(config: &Config, out: &mut W) -> Result<()> {
     ensure_dir(&config.origin(), 0o755)?;
     ensure_dir(&config.results_dir(), 0o700)?;
 
-    promote::recover(&RecoverArgs {
+    // The Python worker ran `nixdeploy recover` and `promote` as programs, so their lines were in its
+    // output: the result on stdout, the reason on stderr before the worker's own line.
+    let recovered = promote::recover(&RecoverArgs {
         origin: config.origin(),
         signing_key_file: config.signing_key_file.clone(),
     })
-    .map_err(|error| PublishQueueError::Fail(error.to_string()))?;
+    .map_err(|error| step_failed("recover", &error))?;
+    let recovered = serde_json::to_string(&recovered).expect("Recovered always serializes");
+    writeln!(out, "{recovered}").map_err(write_error)?;
+    out.flush().map_err(write_error)?;
 
     drain(config, out)?;
     let deadline = Instant::now() + duration_from_seconds(config.watch_seconds);

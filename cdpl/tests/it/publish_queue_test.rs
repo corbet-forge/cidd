@@ -244,6 +244,14 @@ fn first_request_promotes_and_cleans_up() {
         "{}",
         text
     );
+    // The lines `nixdeploy recover` and `promote` printed when the Python worker ran them.
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], r#"{"recoveredDeploymentSetId":null}"#, "{}", text);
+    assert!(
+        lines[1].starts_with(&format!(r#"{{"version":1,"requestId":"{}""#, id)),
+        "{}",
+        text
+    );
     assert_eq!(env.result(&id)["outcome"]["status"], "promoted");
     assert!(!env.queue.join(format!("{}.json", id)).exists());
     assert!(
