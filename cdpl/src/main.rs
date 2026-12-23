@@ -49,6 +49,7 @@ fn main() -> ExitCode {
         "switch" => switch_main(rest),
         "recover" => recover_main(rest),
         "verify-release" => verify_release_main(rest),
+        "fleet-render" => ExitCode::from(nixdeploy::fleet_render::main(rest)),
         "ci-gate" => ExitCode::from(nixdeploy::ci_gate::CiGate::from_process().main(rest)),
         // The release check asks the shipped binary which version it is.
         "-V" | "--version" => {
@@ -302,6 +303,10 @@ nixdeploy -- deliver a prebuilt closure to a machine that did not build it.
       Read the manifest, size the change against THIS machine's own store, and
       activate, refuse, or route the refusal to a reimage. Prints one JSON outcome.
       Config defaults to /etc/nixdeploy/config.json.
+
+  nixdeploy fleet-render
+      Render a cluster's configuration from main and publish it, behind CI and a lease.
+      `nixdeploy fleet-render --help` lists its settings.
 
   nixdeploy ci-gate <commit|also|all|render-state|render-skips-ci|newer-green> <commit id>
       Publish nothing that CI has not passed: ask the forge about a commit and wait.

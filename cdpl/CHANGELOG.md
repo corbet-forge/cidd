@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: `nixdeploy fleet-render`, the port of `fleet-render.sh` over the modules below, with the same order of steps, lines and exit codes. What the shell script named itself (repository, environment, marker, publish script, forge hosts, input key) is set by the deployer, `nixdeploy fleet-render --help`; a missing one is exit 2 before anything runs. The clone line names the repository; the message for a missing input key no longer names it. Nothing calls it yet; `fleet-render.sh` stays until the job is moved.
 - added: `render_source`, the port of `contrib/render/render-source.sh` (home) and of the render job's choice of the tree. The printed lines say "the host's landed" revision. `render_source_fra` is not ported (the job does not call it). Used by no command yet.
 - added: `job_env`, the ports of `forgejo-git-auth.sh`, the SSH setup of a private input and `nix-config.sh`. Forge hosts, the input alias and host, the key file, the push address, `FORGEJO_GIT_USERNAME`, `FLEET_NIX_SUBSTITUTERS` and `FLEET_NIX_TRUSTED_KEYS` are given by the deployer, none is built in. Used by no command yet.
 - added: `job`, the ports of `fleet-cron-slot.sh`, `ci-resource-guard.sh` (same settings, messages and exit codes 2 and 75) and `ci-job-scratch.sh`. Used by no command yet.

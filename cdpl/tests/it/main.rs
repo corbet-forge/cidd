@@ -4,6 +4,7 @@
 //! closure once instead of once per file (build-efficiency rule 1).
 
 mod ci_gate_test;
+mod fleet_render_test;
 mod job_env_test;
 mod job_test;
 mod lease_test;
