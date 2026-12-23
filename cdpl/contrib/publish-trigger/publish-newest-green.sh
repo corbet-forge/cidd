@@ -6,11 +6,13 @@
 #   env: FORGE_TOKEN (the job token: reads statuses and commits), GITHUB_EVENT_NAME, GITHUB_SERVER_URL, GITHUB_REPOSITORY; run in a checkout with `origin` = the repository.
 #   From the deployer, all required: FLEET_POINTER_URL (the signed stable.json, e.g. https://rollout.example.org/nixdeploy/stable.json), FLEET_RENDERED_REPO (owner/name of the
 #   repository the render is published into), FLEET_BUILD_INPUTS (see fleet-source-current.sh) and FLEET_RENDER_INPUTS (the paths whose change needs a new render).
+#   Optional: SYSTEMCTL, the program that starts the units (default /run/current-system/sw/bin/systemctl). A test sets a stand-in: with the default it would start real units on a host that has it.
 #   event push (the end of ci): publish only when a build input changed since the published revision (the list is FLEET_BUILD_INPUTS of fleet-source-current.sh), render only when a render
 #   input did; schedule and workflow_dispatch: always ask the units (their own freshness logic decides), cron variants on schedule.
 set -eu
 : "${FLEET_POINTER_URL:?the address of the signed pointer is not set}" "${FLEET_RENDERED_REPO:?the rendered repository is not set}"
 : "${FLEET_BUILD_INPUTS:?the build inputs are not set}" "${FLEET_RENDER_INPUTS:?the render inputs are not set}"
+SYSTEMCTL=${SYSTEMCTL:-/run/current-system/sw/bin/systemctl}
 script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 . "$script_dir/../publish-phases/fleet-source-current.sh"
 api="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY"
@@ -124,9 +126,9 @@ if [ "$do_publish" = 1 ]; then
   echo "== starting $instance =="
   if [ "$event" = push ]; then
     # the end of ci only STARTS the unit: a ci run never holds the queue during a publication (the unit reports in its log and in stable.json)
-    /run/current-system/sw/bin/systemctl start --no-block "$instance" || exit $?
+    "$SYSTEMCTL" start --no-block "$instance" || exit $?
   else
-    /run/current-system/sw/bin/systemctl start "$instance" || rc=$?
+    "$SYSTEMCTL" start "$instance" || rc=$?
     tail -n 400 "/var/lib/fleet-publish/logs/$instance.log" || true
     [ "$rc" = 0 ] || exit "$rc"
   fi
@@ -141,10 +143,10 @@ if [ "$do_render" = 1 ]; then
   instance="fleet-render$suffix@$target.service"
   echo "== starting $instance =="
   if [ "$event" = push ]; then
-    /run/current-system/sw/bin/systemctl start --no-block "$instance" || echo "WARNING: could not start $instance"
+    "$SYSTEMCTL" start --no-block "$instance" || echo "WARNING: could not start $instance"
     exit 0
   fi
-  /run/current-system/sw/bin/systemctl start "$instance" || rc=$?
+  "$SYSTEMCTL" start "$instance" || rc=$?
   tail -n 400 "/var/lib/fleet-publish/logs/$instance.log" || true
   # the render is its own result (render-fresh reports it); it must not fail the publication job
   [ "$rc" = 0 ] || echo "WARNING: $instance exited $rc (not failing the publication job)"
