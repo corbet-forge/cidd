@@ -541,3 +541,26 @@ fn glob_count(queue: &Path) -> usize {
         })
         .unwrap_or(0)
 }
+
+#[test]
+fn a_watch_time_that_is_no_number_stops_the_publisher() {
+    for name in [
+        "NIXDEPLOY_PUBLISH_WATCH_SECONDS",
+        "NIXDEPLOY_PUBLISH_WATCH_INTERVAL",
+    ] {
+        for value in ["", "soon", "2s"] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_nixdeploy"))
+                .arg("publish-queue")
+                .env("NIXDEPLOY_PUBLISH_QUEUE", "/nonexistent/queue")
+                .env(name, value)
+                .output()
+                .expect("run nixdeploy");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{name}={value}: {err}");
+            assert!(
+                err.contains(&format!("{name} {value:?} is not a number")),
+                "{err}"
+            );
+        }
+    }
+}

@@ -141,6 +141,19 @@ fn parse_origin_epoch_env() -> std::result::Result<Option<u64>, String> {
     }
 }
 
+/// A watch time from the environment: unset is the default, anything else must be a
+/// number. The Python worker stopped with exit 1 on one that is not, so this is a
+/// failure, not a usage error, and never the default in silence.
+fn parse_watch_env(name: &str, default: f64) -> std::result::Result<f64, String> {
+    match env::var_os(name) {
+        None => Ok(default),
+        Some(value) => value
+            .to_str()
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .ok_or_else(|| format!("{name} {value:?} is not a number")),
+    }
+}
+
 /// A publisher failure. `Usage` is the [`crate::promote::PromoteError::Usage`] case:
 /// bad flags and a malformed `NIXDEPLOY_PUBLISH_ORIGIN_EPOCH`; the binary maps it to
 /// exit 64. Every other message is printed as `nixdeploy publisher: <message>` and
@@ -191,6 +204,8 @@ pub fn parse_args(args: &[String]) -> Result<Config> {
         ..Config::from_env_without_epoch()
     };
     config.origin_epoch = env_epoch;
+    config.watch_seconds = parse_watch_env("NIXDEPLOY_PUBLISH_WATCH_SECONDS", 0.0)?;
+    config.watch_interval = parse_watch_env("NIXDEPLOY_PUBLISH_WATCH_INTERVAL", 2.0)?;
 
     let mut i = 0;
     while i < args.len() {
@@ -1263,8 +1278,12 @@ pub fn run_with_output<W: Write>(config: &Config, out: &mut W) -> Result<()> {
     out.flush().map_err(write_error)?;
 
     drain(config, out)?;
-    let deadline = Instant::now() + duration_from_seconds(config.watch_seconds);
-    while Instant::now() + duration_from_seconds(config.watch_interval) < deadline {
+    // A time too far away to be represented (`inf`) is never reached.
+    let deadline = Instant::now().checked_add(duration_from_seconds(config.watch_seconds));
+    while Instant::now()
+        .checked_add(duration_from_seconds(config.watch_interval))
+        .is_some_and(|next| deadline.is_none_or(|deadline| next < deadline))
+    {
         std::thread::sleep(duration_from_seconds(config.watch_interval));
         if !glob_descriptors(&config.queue)?.is_empty() {
             drain(config, out)?;
@@ -1296,7 +1315,7 @@ fn duration_from_seconds(seconds: f64) -> Duration {
     if seconds.is_nan() || seconds <= 0.0 {
         Duration::ZERO
     } else {
-        Duration::from_secs_f64(seconds)
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
     }
 }
 
