@@ -1825,6 +1825,22 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
 
+    /// A status as cidf reads one. Made from its fields as data, so a field cidf adds later does not stop this from
+    /// compiling.
+    fn status_with(
+        state: StatusState,
+        context: &str,
+        description: &str,
+        target_url: Option<&str>,
+        created: &str,
+    ) -> CommitStatus {
+        serde_json::from_value(serde_json::json!({
+            "state": state, "context": context, "description": description,
+            "target_url": target_url, "created": created,
+        }))
+        .unwrap()
+    }
+
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const OLD_VERSION: &str = "old-version";
     const NEW_VERSION: &str = "new-version-1111-2222-3333-444444444444";
@@ -1970,13 +1986,13 @@ class_name = "Room"
                 asset_lookups: Mutex::new(Vec::new()),
                 release_sums: Mutex::new(None),
                 listing: Mutex::new((false, None)),
-                ci: Mutex::new(vec![CommitStatus {
-                    state: StatusState::Success,
-                    context: "ci / release (push)".into(),
-                    description: "green".into(),
-                    target_url: None,
-                    created: "2026-12-17T00:00:00Z".into(),
-                }]),
+                ci: Mutex::new(vec![status_with(
+                    StatusState::Success,
+                    "ci / release (push)",
+                    "green",
+                    None,
+                    "2026-12-17T00:00:00Z",
+                )]),
             }
         }
         fn statuses(&self) -> Vec<NewStatus> {
@@ -2014,12 +2030,8 @@ class_name = "Room"
         fn set_ci(&self, statuses: &[(&str, StatusState)]) {
             *self.ci.lock().unwrap() = statuses
                 .iter()
-                .map(|(context, state)| CommitStatus {
-                    state: *state,
-                    context: (*context).into(),
-                    description: String::new(),
-                    target_url: None,
-                    created: "2026-12-17T00:00:00Z".into(),
+                .map(|(context, state)| {
+                    status_with(*state, context, "", None, "2026-12-17T00:00:00Z")
                 })
                 .collect();
         }
@@ -2059,13 +2071,13 @@ class_name = "Room"
             }
             self.statuses.lock().unwrap().push(status.clone());
             self.events.lock().unwrap().push("status".to_owned());
-            Ok(CommitStatus {
-                state: status.state,
-                context: status.context.clone(),
-                description: status.description.clone(),
-                target_url: status.target_url.clone(),
-                created: "2026-12-17T00:00:00Z".into(),
-            })
+            Ok(status_with(
+                status.state,
+                &status.context,
+                &status.description,
+                status.target_url.as_deref(),
+                "2026-12-17T00:00:00Z",
+            ))
         }
 
         fn release_asset(
@@ -2174,13 +2186,13 @@ class_name = "Room"
 
     /// A `release-sums/<tag>` status of the release `tag`.
     fn sums_status_of(tag: &str, description: &str, state: StatusState) -> CommitStatus {
-        CommitStatus {
+        status_with(
             state,
-            context: guard::release_sums_context(tag),
-            description: description.into(),
-            target_url: None,
-            created: "2026-12-17T00:00:00Z".into(),
-        }
+            &guard::release_sums_context(tag),
+            description,
+            None,
+            "2026-12-17T00:00:00Z",
+        )
     }
 
     /// Serves the release assets of the fake forge (the files of [`FakeApi`]) and can replace a file after
@@ -5064,13 +5076,8 @@ class_name = "Room"
     #[test]
     fn the_newest_status_decides_whatever_order_the_forge_lists_them_in() {
         let fixture = guard_fixture();
-        let status = |state, created: &str| CommitStatus {
-            state,
-            context: "ci / release (push)".into(),
-            description: String::new(),
-            target_url: None,
-            created: created.into(),
-        };
+        let status =
+            |state, created: &str| status_with(state, "ci / release (push)", "", None, created);
         // Oldest first, with the newest being the failure.
         *fixture.api.ci.lock().unwrap() = vec![
             status(StatusState::Success, "2026-12-17T10:00:00Z"),
@@ -5245,13 +5252,8 @@ class_name = "Room"
 
     #[test]
     fn status_times_are_parsed_not_compared_as_text() {
-        let status = |state, created: &str| CommitStatus {
-            state,
-            context: "ci / release (push)".into(),
-            description: String::new(),
-            target_url: None,
-            created: created.into(),
-        };
+        let status =
+            |state, created: &str| status_with(state, "ci / release (push)", "", None, created);
         // 09:00 UTC (failure) is later than 10:00+02:00 = 08:00 UTC (success), though the text sorts the other way.
         let fixture = guard_fixture();
         *fixture.api.ci.lock().unwrap() = vec![
@@ -5274,13 +5276,13 @@ class_name = "Room"
     fn an_empty_or_unreadable_status_time_refuses_the_required_status() {
         for created in ["", "yesterday", "2026-12-17T10:00:00"] {
             let fixture = guard_fixture();
-            *fixture.api.ci.lock().unwrap() = vec![CommitStatus {
-                state: StatusState::Success,
-                context: "ci / release (push)".into(),
-                description: String::new(),
-                target_url: None,
-                created: created.into(),
-            }];
+            *fixture.api.ci.lock().unwrap() = vec![status_with(
+                StatusState::Success,
+                "ci / release (push)",
+                "",
+                None,
+                created,
+            )];
             let result = fixture.run(&noop).unwrap();
             assert_eq!(result.journal.outcome, "refused", "{created:?}");
             let step = result
@@ -5302,13 +5304,13 @@ class_name = "Room"
     fn an_unreadable_time_on_another_context_does_not_matter() {
         let fixture = guard_fixture();
         let mut statuses = fixture.api.ci.lock().unwrap().clone();
-        statuses.push(CommitStatus {
-            state: StatusState::Failure,
-            context: "lint".into(),
-            description: String::new(),
-            target_url: None,
-            created: "garbage".into(),
-        });
+        statuses.push(status_with(
+            StatusState::Failure,
+            "lint",
+            "",
+            None,
+            "garbage",
+        ));
         *fixture.api.ci.lock().unwrap() = statuses;
         let result = fixture.run(&noop).unwrap();
         assert_eq!(result.journal.outcome, "delivered");
@@ -6042,12 +6044,14 @@ assets = true
         // cut short, so it refuses instead of looking clean.
         let junk = |n: usize| -> Vec<CommitStatus> {
             (0..n)
-                .map(|i| CommitStatus {
-                    state: StatusState::Success,
-                    context: format!("junk-{i}"),
-                    description: String::new(),
-                    target_url: None,
-                    created: "2026-12-17T00:00:00Z".into(),
+                .map(|i| {
+                    status_with(
+                        StatusState::Success,
+                        &format!("junk-{i}"),
+                        "",
+                        None,
+                        "2026-12-17T00:00:00Z",
+                    )
                 })
                 .collect()
         };
