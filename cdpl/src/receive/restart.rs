@@ -72,7 +72,10 @@ pub struct RestartState {
     /// What ran when `system` was installed.
     #[serde(default)]
     pub installed_over: String,
-    /// The boot `system` was installed in, or the restart was sent in.
+    /// The publication no longer names the installed `system`: it is not restarted into.
+    #[serde(default)]
+    pub withdrawn: bool,
+    /// The boot in which `system` was recorded or the restart into it was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<String>,
     /// Why the last attempt did not restart, or why the start failed.
@@ -120,6 +123,7 @@ pub fn load(cfg: &ReceiverConfig) -> Result<RestartState, String> {
         since: 0,
         installed: false,
         installed_over: String::new(),
+        withdrawn: false,
         boot_id: None,
         reason: None,
         failed_kernels: Vec::new(),
@@ -149,7 +153,13 @@ fn store(cfg: &ReceiverConfig, state: &RestartState) -> Result<(), String> {
         .map_err(|e| format!("serializing restart state: {}", e))?;
     bytes.push(b'\n');
     let path = state_path(cfg);
+    // The directory too: `restartSent` has to be there after the machine went down.
     atomicfile::write_atomic(&path, &bytes, 0o600)
+        .and_then(|()| {
+            fs::File::open(&cfg.state_directory)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| e.to_string())
+        })
         .map_err(|e| format!("persisting {}: {}", path.display(), e))
 }
 
@@ -193,43 +203,64 @@ pub(super) fn installed(
     current: &str,
 ) -> Result<(), String> {
     let mut state = load(cfg)?;
-    if !matches!(
-        state.phase,
-        Some(RestartPhase::RestartRequired | RestartPhase::RestartSent)
-    ) {
-        state.since = env.now_unix();
-    }
+    owe(&mut state, env);
     state.phase = Some(RestartPhase::RestartRequired);
     state.system = target.to_string();
     state.kernel = Some(env.kernel_of(target)?);
     state.installed = true;
+    state.withdrawn = false;
     state.installed_over = current.to_string();
     state.boot_id = Some(env.boot_id()?);
     state.reason = None;
     store(cfg, &state)
 }
 
-/// The boot entry is the running system's again (another target was switched to, or the
-/// publication went back): nothing waits installed any more.
-pub(super) fn superseded(cfg: &ReceiverConfig) -> Result<(), String> {
+/// A restart is owed since now, unless one already is.
+fn owe(state: &mut RestartState, env: &dyn Env) {
+    if state.since == 0 {
+        state.since = env.now_unix();
+    }
+}
+
+/// An activation or an install is about to write the loader: whatever this state says it holds
+/// may be gone afterwards, also when that fails. `observe` records anew what is true then. The
+/// age of an owed restart stays.
+pub(super) fn forget(cfg: &ReceiverConfig) -> Result<(), String> {
     let mut state = load(cfg)?;
-    if !state.installed {
+    if matches!(state.phase, None | Some(RestartPhase::StartFailed)) && !state.installed {
         return Ok(());
     }
-    state.installed = false;
     state.phase = None;
+    state.installed = false;
+    state.withdrawn = false;
+    state.system = String::new();
+    state.kernel = None;
     state.boot_id = None;
+    state.reason = None;
+    store(cfg, &state)
+}
+
+/// The publication names `target`: an installed system it no longer names is not restarted into.
+pub(super) fn published(cfg: &ReceiverConfig, target: &str) -> Result<(), String> {
+    let mut state = load(cfg)?;
+    if !state.installed || state.withdrawn == (state.system != target) {
+        return Ok(());
+    }
+    state.withdrawn = state.system != target;
     store(cfg, &state)
 }
 
 /// Before a run looks at the publication: did a restart end somewhere else than it was meant to?
-/// Then the target is pinned here, or this very run would switch to it again. That is a restart
-/// that was sent and came up on another kernel, or any restart after which an installed target is
-/// not what booted.
+/// Then the target is pinned here, or this very run would switch to it again. Any restart counts,
+/// sent from here or not (a power cut, a panic, the boot menu): what was recorded as the next
+/// boot is what has to run afterwards.
 pub(super) fn settle(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> {
     let mut state = load(cfg)?;
-    let sent = state.phase == Some(RestartPhase::RestartSent);
-    if !(sent || state.installed) || state.boot_id.as_deref() == Some(env.boot_id()?.as_str()) {
+    let owed = matches!(
+        state.phase,
+        Some(RestartPhase::RestartRequired | RestartPhase::RestartSent)
+    );
+    if !owed || state.boot_id.as_deref() == Some(env.boot_id()?.as_str()) {
         return Ok(());
     }
     let system = env.resolve_link(&booted_path(cfg))?;
@@ -240,10 +271,6 @@ pub(super) fn settle(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> 
     let Some(wanted) = state.kernel.clone() else {
         return Err("the restart state names no kernel".to_string());
     };
-    // A live switch between the send and the boot changes the system, not what was waited for.
-    if !state.installed && running == wanted {
-        return Ok(());
-    }
     persist_rejected_target(cfg, &state.system, env.now_unix())?;
     let reason = format!(
         "{} did not start: the machine came up with {} and {}",
@@ -254,6 +281,7 @@ pub(super) fn settle(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> 
         state.failed_kernels.push(wanted.image);
     }
     state.installed = false;
+    state.since = 0;
     state.phase = Some(RestartPhase::StartFailed);
     state.reason = Some(reason);
     store(cfg, &state)
@@ -275,6 +303,7 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
         state.installed = false;
         if state.phase == Some(RestartPhase::RestartRequired) {
             state.phase = None;
+            state.since = 0;
         }
         store(cfg, &state)?;
     }
@@ -282,12 +311,14 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
         return Ok(());
     };
     let wanted = env.kernel_of(&current)?;
-    let (_, booted) = booted(env, restart)?;
+
+    let (booted_system, booted) = booted(env, restart)?;
+    let boot_id = env.boot_id()?;
 
     if state.phase == Some(RestartPhase::RestartSent) {
         // `settle` has dealt with a start that ended elsewhere.
-        let arrived = state.boot_id.as_deref() != Some(env.boot_id()?.as_str())
-            && state.kernel.as_ref() == Some(&booted);
+        let arrived =
+            state.boot_id.as_deref() != Some(boot_id.as_str()) && state.system == booted_system;
         let confirmed = || match restart.confirmed.as_deref() {
             Some(command) => activate::run_guard(command).is_ok(),
             None => true,
@@ -296,6 +327,7 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
             return Ok(());
         }
         state.phase = Some(RestartPhase::StartVerified);
+        state.since = 0;
         state.reason = None;
         store(cfg, &state)?;
     }
@@ -304,14 +336,24 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
     if state.failed_kernels.contains(&wanted.image) {
         state.phase = Some(RestartPhase::StartFailed);
         state.system = current;
+        state.since = 0;
         return store(cfg, &state);
     }
 
     if wanted == booted {
-        // Restarted by hand, or the newer target needs none any more.
-        if state.phase == Some(RestartPhase::RestartRequired) {
+        // Restarted by hand, or the newer target needs none any more. After a run that failed
+        // the debt is not settled: its age stays for the next try.
+        let done = match state.phase {
+            Some(RestartPhase::RestartRequired) => true,
+            Some(RestartPhase::StartFailed) => run_passed,
+            _ => run_passed && state.since != 0,
+        };
+        if done {
             state.phase = None;
             state.reason = None;
+            if run_passed {
+                state.since = 0;
+            }
             store(cfg, &state)?;
         }
         return Ok(());
@@ -319,13 +361,11 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
     if state.phase == Some(RestartPhase::RestartRequired) && state.system == current {
         return Ok(());
     }
-    if state.phase != Some(RestartPhase::RestartRequired) {
-        state.since = env.now_unix();
-    }
+    owe(&mut state, env);
     state.phase = Some(RestartPhase::RestartRequired);
     state.system = current;
     state.kernel = Some(wanted);
-    state.boot_id = None;
+    state.boot_id = Some(boot_id);
     state.reason = None;
     store(cfg, &state)
 }
@@ -340,6 +380,12 @@ fn refusal(
     next: &str,
     wanted: &Kernel,
 ) -> Result<Option<String>, String> {
+    if state.installed && state.withdrawn && state.system == next {
+        return Ok(Some(format!(
+            "{} is installed, but the publication no longer names it",
+            next
+        )));
+    }
     if state.failed_kernels.contains(&wanted.image) {
         return Ok(Some(format!(
             "the kernel {} did not start here before",
@@ -407,11 +453,16 @@ fn attempt(cfg: &ReceiverConfig, env: &dyn Env) -> Result<RestartOutcome, String
         return Ok(RestartOutcome::NotNeeded);
     }
     let boot_id = env.boot_id()?;
+    // What is recorded about a restart that waits is complete, so that a boot after it can be
+    // judged, whoever causes it.
     if state.phase != Some(RestartPhase::StartFailed) {
-        if state.phase != Some(RestartPhase::RestartRequired) {
-            state.since = env.now_unix();
+        owe(&mut state, env);
+        if state.phase != Some(RestartPhase::RestartRequired) || state.system != next {
+            state.boot_id = Some(boot_id.clone());
         }
         state.phase = Some(RestartPhase::RestartRequired);
+        state.system = next.clone();
+        state.kernel = Some(wanted.clone());
     }
     if let Some(reason) = refusal(cfg, env, restart, &state, &current, &next, &wanted)? {
         state.reason = Some(reason.clone());

@@ -159,7 +159,12 @@ running system has not passed this receiver's gate, it changes the state epoch o
 `activation.inhibited` exits 10 for a target the running system cannot be switched to live. It is not switched to:
 `activation.installForBoot` makes it the next boot, once, and the machine is `restartRequired` like with a new kernel
 (without `restart` it stays so until somebody restarts). Any other failure of that question is an error and changes
-nothing. A start on anything but the installed target pins it.
+nothing. After any restart, also one this program did not send, the machine has to run what was recorded as its next
+boot; anything else pins that target. An installed target the publication has stopped naming is not restarted into.
+
+A kernel that did not start is listed in `failedKernels` of `restart-<plane>.json` in the state directory and is not
+restarted into again. To try it again, remove it from that list (and remove `rejected-target-<plane>.json` if the same
+target is to be taken).
 `realizeWrapper` puts a command in front of the fetch, to bound its memory.
 
 ## The publisher as a subcommand

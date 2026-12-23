@@ -1846,6 +1846,12 @@ fn attempt_activation(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal) -> 
             detail: format!("{}; nothing was activated", detail),
         });
     }
+    if let Err(detail) = restart::forget(cfg) {
+        return AttemptResult::NotStarted(Outcome::Failed {
+            stage: Stage::State,
+            detail: format!("{}; nothing was activated", detail),
+        });
+    }
 
     let result = match cfg.activation.supervisor.as_deref() {
         Some(supervisor) => match run_supervised(cfg, tx, supervisor) {
@@ -2286,6 +2292,9 @@ fn install_for_next_boot(
     };
     if let Some(outcome) = held_by_guard(cfg) {
         return outcome;
+    }
+    if let Err(detail) = restart::forget(cfg) {
+        return state_failure(detail);
     }
     let detail = match activate::run_with_arguments(command, &[target]) {
         Ok(result) if result.succeeded() => None,
@@ -3289,6 +3298,14 @@ fn converge_following(
         Publication::Changed { target } => *target,
     };
     let entry_digest = plane_entry_digest(&target);
+    // Before anything that can end this run: held, too big or not fetched must not leave a
+    // withdrawn system to be restarted into.
+    if let Err(detail) = restart::published(cfg, &target.store_path) {
+        return Outcome::Failed {
+            stage: Stage::State,
+            detail,
+        };
+    }
 
     measured.deployment_set_id = target.deployment_set_id.clone();
     measured.target = Some(target.store_path.clone());
@@ -3460,7 +3477,7 @@ fn converge_following(
                     };
                 }
             }
-            if let Err(detail) = restart::superseded(cfg) {
+            if let Err(detail) = restart::forget(cfg) {
                 return Outcome::Failed {
                     stage: Stage::State,
                     detail,
@@ -3669,10 +3686,6 @@ fn converge_following(
         }
     };
 
-    // The switch wrote its own boot entry over whatever waited for a restart.
-    if let Err(detail) = restart::superseded(cfg) {
-        eprintln!("nixdeploy: restart state not updated: {}", detail);
-    }
     if tx.no_return_from == Some(crate::release::NoReturnPoint::Gate) {
         if let Err(detail) = raise_floor(cfg, env, &tx) {
             return Outcome::Failed {

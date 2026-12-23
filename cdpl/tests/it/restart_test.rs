@@ -6,7 +6,7 @@ use std::path::Path;
 use nixdeploy::receive::restart::{self, RestartOutcome, RestartPhase};
 use nixdeploy::{HeldReason, Outcome, Stage};
 
-use crate::pipeline_test::{sh, Fixture, TestEnv, NEW_PATH, OLD_PATH};
+use crate::pipeline_test::{republish, sh, Fixture, TestEnv, NEW_PATH, OLD_PATH};
 use crate::safety_test::patch_config;
 
 /// A converged machine whose new system has another kernel than the booted old one.
@@ -313,6 +313,116 @@ fn a_machine_that_never_restarts_itself_reports_the_waiting_target() {
     assert_eq!(machine.receive(), WAITING);
     assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
     machine.boot("second", NEW_PATH);
+    assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+    assert_eq!(machine.phase(), None);
+}
+
+const NEWER: &str = "/nix/store/22222222222222222222222222222222-system-newer";
+
+fn publish_next(machine: &mut Machine, target: &str) {
+    machine.env.present.insert(target.to_string());
+    republish(&machine.fixture.dir, &machine.fixture.manifest, target);
+}
+
+/// NEW waits installed, then `NEWER` is published: `inhibited` answers `code` for it, and the
+/// command under `failing` fails for it.
+fn installed_then_newer(tag: &str, code: u8, failing: &str) -> Machine {
+    let mut machine = Machine::new(tag);
+    inhibit(&machine, 10);
+    converged_on_old(&machine);
+    assert_eq!(machine.receive(), WAITING);
+    let state = machine.fixture.state.display().to_string();
+    patch_config(&machine.config, |doc| {
+        doc["retryFailedActivation"] = false.into();
+        doc["activation"]["inhibited"] =
+            sh(&format!("case $0 in *newer) exit {code};; esac; exit 10")).into();
+        doc["activation"][failing] = sh(&format!(
+            "case $0 in *newer) exit 1;; esac; printf %s $0 >{state}"
+        ))
+        .into();
+    });
+    publish_next(&mut machine, NEWER);
+    machine
+}
+
+fn nothing_is_blamed_on_the_installed_one(machine: &Machine) {
+    assert_eq!(machine.restart(), RestartOutcome::NotNeeded);
+    let cfg = nixdeploy::receive::load_config(&machine.config).unwrap();
+    assert!(restart::load(&cfg).unwrap().failed_kernels.is_empty());
+    let pin = fs::read_to_string(cfg.state_directory.join("rejected-target-nixos.json"))
+        .unwrap_or_default();
+    assert!(!pin.contains(NEW_PATH), "{pin}");
+}
+
+#[test]
+fn a_failed_switch_after_an_install_leaves_nothing_installed() {
+    let machine = installed_then_newer("lost-by-switch", 0, "activate");
+    assert!(matches!(machine.receive(), Outcome::Failed { .. }));
+    nothing_is_blamed_on_the_installed_one(&machine);
+}
+
+#[test]
+fn a_failed_install_after_an_install_leaves_nothing_installed() {
+    let machine = installed_then_newer("lost-by-install", 10, "installForBoot");
+    assert!(matches!(machine.receive(), Outcome::Failed { .. }));
+    nothing_is_blamed_on_the_installed_one(&machine);
+}
+
+#[test]
+fn an_installed_target_the_publication_dropped_is_not_restarted_into() {
+    let machine = installed_then_newer("withdrawn", 0, "activate");
+    patch_config(&machine.config, |doc| {
+        doc["holdWhile"] = "false".into();
+    });
+    assert!(matches!(machine.receive(), Outcome::Held { .. }));
+    match machine.restart() {
+        RestartOutcome::Waiting { reason } => assert!(reason.contains("no longer"), "{reason}"),
+        other => panic!("want Waiting, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_power_cut_before_the_declared_hour_is_judged_too() {
+    let mut machine = Machine::new("cut-before-hour");
+    fs::write(machine.file("unarmed"), "").unwrap();
+    machine.receive();
+    assert!(matches!(machine.restart(), RestartOutcome::Waiting { .. }));
+    machine.boot("second", OLD_PATH);
+    assert!(matches!(
+        machine.receive(),
+        Outcome::Failed {
+            stage: Stage::RejectedTarget,
+            ..
+        }
+    ));
+    assert_eq!(machine.phase(), Some(RestartPhase::StartFailed));
+}
+
+#[test]
+fn another_system_with_the_same_kernel_is_not_an_arrival() {
+    let mut machine = Machine::new("menu-choice");
+    machine.receive();
+    machine.restart();
+    machine
+        .env
+        .kernels
+        .borrow_mut()
+        .insert(NEWER.to_string(), 2);
+    machine.boot("second", NEWER);
+    machine.receive();
+    assert_eq!(machine.phase(), Some(RestartPhase::StartFailed));
+    assert_eq!(machine.fixture.current_path(), NEWER);
+}
+
+#[test]
+fn a_failed_start_is_cleared_when_the_publication_goes_back() {
+    let mut machine = Machine::new("failed-then-back");
+    machine.receive();
+    machine.restart();
+    machine.boot("second", OLD_PATH);
+    machine.receive();
+    assert_eq!(machine.phase(), Some(RestartPhase::StartFailed));
+    republish(&machine.fixture.dir, &machine.fixture.manifest, OLD_PATH);
     assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
     assert_eq!(machine.phase(), None);
 }
