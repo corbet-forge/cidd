@@ -156,7 +156,10 @@ target and its kernel is not restarted into again. No restart, with the reason r
 running system has not passed this receiver's gate, it changes the state epoch or passed a point of no return, `armed`
 (nothing can end a restart that hangs) or `gate` says no, or that kernel failed before.
 
-`activation.inhibited` holds, without a pin, a target that the running system cannot be switched to live.
+`activation.inhibited` exits 10 for a target the running system cannot be switched to live. It is not switched to:
+`activation.installForBoot` makes it the next boot, once, and the machine is `restartRequired` like with a new kernel
+(without `restart` it stays so until somebody restarts). Any other failure of that question is an error and changes
+nothing. A start on anything but the installed target pins it.
 `realizeWrapper` puts a command in front of the fetch, to bound its memory.
 
 ## The publisher as a subcommand

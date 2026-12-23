@@ -48,10 +48,13 @@ pub struct ActivationAdapter {
     /// receiver completes such a switch before it accepts any target.
     #[serde(default)]
     pub pending: Option<String>,
-    /// Takes the target; exits non-zero when it can only be reached through a restart, and a
-    /// live switch must not be tried.
+    /// Takes the target; exits 0 when it may be switched to live, 10 when only a restart reaches
+    /// it, anything else when that cannot be told.
     #[serde(default)]
     pub inhibited: Option<String>,
+    /// Takes a target and makes it what the next boot starts, leaving the running system alone.
+    #[serde(default)]
+    pub install_for_boot: Option<String>,
     /// Exit codes of `activate` that mean "the target is selected, but some jobs failed" (on
     /// NixOS: 4 from `switch-to-configuration`). With a target that declares a contract
     /// (`contract.rs`) such an exit is not the end of the run: the machine is judged by the
@@ -693,6 +696,7 @@ mod tests {
             supervisor: None,
             pending: None,
             inhibited: None,
+            install_for_boot: None,
             selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
@@ -723,6 +727,7 @@ mod tests {
             supervisor: None,
             pending: None,
             inhibited: None,
+            install_for_boot: None,
             selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "new-path").expect("activate should run");
@@ -741,6 +746,7 @@ mod tests {
             supervisor: None,
             pending: None,
             inhibited: None,
+            install_for_boot: None,
             selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
@@ -786,6 +792,7 @@ mod tests {
             supervisor: None,
             pending: None,
             inhibited: None,
+            install_for_boot: None,
             selected_exit_codes: Vec::new(),
         };
         let err = current_path(&adapter).unwrap_err();
@@ -828,6 +835,7 @@ mod tests {
             supervisor: None,
             pending: None,
             inhibited: None,
+            install_for_boot: None,
             selected_exit_codes: Vec::new(),
         };
         assert!(matches!(rollback(&adapter, "previous-path"), Ok(None)));

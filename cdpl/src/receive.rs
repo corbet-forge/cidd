@@ -2212,24 +2212,103 @@ fn held_by_preflight(cfg: &ReceiverConfig, target: &str, allow: &[String]) -> Op
     }
 }
 
-/// Asks the backend whether `target` may replace the running system at all without a restart
-/// (NixOS: its switch inhibitors). A no holds: the switch would refuse, and a refused switch
-/// would pin a target that is not at fault.
-fn held_by_inhibitors(cfg: &ReceiverConfig, target: &str) -> Option<Outcome> {
-    let command = cfg.activation.inhibited.as_ref()?;
+/// The exit code of `activation.inhibited` for "only a restart reaches this target". Its own
+/// number, so that a command that merely broke (1, 127) is never read as a reason to restart.
+const INHIBITED: i32 = 10;
+
+/// Asks the backend whether `target` can only be reached through a restart (NixOS: its switch
+/// inhibitors differ). A list that cannot be read or compared is an error: nothing is touched,
+/// nothing is pinned.
+fn needs_boot(cfg: &ReceiverConfig, target: &str) -> Result<bool, Outcome> {
+    let Some(command) = cfg.activation.inhibited.as_ref() else {
+        return Ok(false);
+    };
     let detail = match activate::run_with_arguments(command, &[target]) {
-        Ok(result) if result.succeeded() => return None,
+        Ok(result) if result.succeeded() => return Ok(false),
+        Ok(result) if result.exit_code() == Some(INHIBITED) => return Ok(true),
         Ok(result) => result.to_string(),
         Err(error) => error.to_string(),
     };
-    eprintln!(
-        "nixdeploy: {} can not be switched to on the running system ({}: {}); it is not pinned",
-        target, command, detail
-    );
-    Some(Outcome::Held {
-        units: Vec::new(),
-        reason: HeldReason::Guard,
+    Err(Outcome::Failed {
+        stage: Stage::Compatibility,
+        detail: format!(
+            "whether {} can be switched to cannot be told ({}: {}); nothing was changed and the \
+             target is not pinned",
+            target, command, detail
+        ),
     })
+}
+
+/// Installs `target` for the next boot and leaves the running system alone. The restart itself
+/// is `restart.rs`'s, or a person's on a machine that never restarts by itself.
+fn install_for_next_boot(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    target: &str,
+    current: &str,
+    shipped: &Shipped,
+) -> Outcome {
+    let waiting = Outcome::Held {
+        units: Vec::new(),
+        reason: HeldReason::RestartRequired,
+    };
+    let state_failure = |detail| Outcome::Failed {
+        stage: Stage::State,
+        detail,
+    };
+    match restart::is_installed(cfg, target, current) {
+        Ok(true) => return waiting,
+        Ok(false) => {}
+        Err(detail) => return state_failure(detail),
+    }
+    // A new state format cannot be checked before it runs and has no way back through the boot
+    // menu: that one stays with a person.
+    let epoch = shipped.transition.as_ref().and_then(|t| t.state_epoch);
+    let running = resolve_shipped(cfg, env, current)
+        .map(|shipped| closure_epoch(&shipped))
+        .unwrap_or(0);
+    let changes_format = epoch.is_some_and(|epoch| epoch != running);
+    let Some(command) = cfg
+        .activation
+        .install_for_boot
+        .as_ref()
+        .filter(|_| !changes_format)
+    else {
+        eprintln!(
+            "nixdeploy: {} can only be reached through a restart and this receiver does not \
+             install it for one; it is held, not pinned",
+            target
+        );
+        return Outcome::Held {
+            units: Vec::new(),
+            reason: HeldReason::Guard,
+        };
+    };
+    if let Some(outcome) = held_by_guard(cfg) {
+        return outcome;
+    }
+    let detail = match activate::run_with_arguments(command, &[target]) {
+        Ok(result) if result.succeeded() => None,
+        Ok(result) => Some(result.to_string()),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(detail) = detail {
+        return Outcome::Failed {
+            stage: Stage::Activate,
+            detail: format!(
+                "installing {} for the next boot failed ({}); it is not pinned",
+                target, detail
+            ),
+        };
+    }
+    if let Err(detail) = restart::installed(cfg, env, target, current) {
+        return state_failure(detail);
+    }
+    eprintln!(
+        "nixdeploy: {} is installed for the next boot: it needs a restart",
+        target
+    );
+    waiting
 }
 
 /// Runs `receiver.holdWhile`, the operator's pre-activation gate.
@@ -2346,6 +2425,10 @@ fn can_reuse_previous_check(
     target: &manifest::Target,
     entry_digest: &str,
 ) -> bool {
+    // With a target waiting installed the published one is not what runs: look in full.
+    if restart::waits_installed(cfg, None) {
+        return false;
+    }
     let Some(verified) = previous.verified.as_ref() else {
         return false;
     };
@@ -3364,6 +3447,26 @@ fn converge_following(
                 }
             }
         }
+        if restart::waits_installed(cfg, Some(&current)) {
+            if let Some(command) = cfg.activation.install_for_boot.as_ref() {
+                let installed = activate::run_with_arguments(command, &[&current]);
+                if !installed.as_ref().is_ok_and(|result| result.succeeded()) {
+                    return Outcome::Failed {
+                        stage: Stage::Activate,
+                        detail: format!(
+                            "{} is published again but could not be made the next boot again",
+                            current
+                        ),
+                    };
+                }
+            }
+            if let Err(detail) = restart::superseded(cfg) {
+                return Outcome::Failed {
+                    stage: Stage::State,
+                    detail,
+                };
+            }
+        }
         if let Err(detail) = reconcile_boot_role(cfg, &target) {
             return Outcome::Failed {
                 stage: Stage::BootReconcile,
@@ -3470,10 +3573,16 @@ fn converge_following(
     // After the ceiling decision and before any actuator: a hold must leave the machine
     // untouched, so there is nothing to roll back and nothing to pin. The target is
     // deliberately re-evaluated on the next run (see `hold.rs` and `Outcome::Held`).
-    if let Some(outcome) = held_by_preflight(cfg, &target.store_path, &target.allow_units) {
-        return outcome;
+    // A target whose switch inhibitors differ is not switched to: it goes in for the next boot.
+    // Its unit changes therefore do not concern `holdUnits`.
+    let boot_only = match needs_boot(cfg, &target.store_path) {
+        Ok(boot_only) => boot_only,
+        Err(outcome) => return outcome,
+    };
+    if boot_only {
+        return install_for_next_boot(cfg, env, &target.store_path, &current, &target_shipped);
     }
-    if let Some(outcome) = held_by_inhibitors(cfg, &target.store_path) {
+    if let Some(outcome) = held_by_preflight(cfg, &target.store_path, &target.allow_units) {
         return outcome;
     }
     // The operator's own "is it my turn / is the cluster safe" question, asked last so that
@@ -3560,6 +3669,10 @@ fn converge_following(
         }
     };
 
+    // The switch wrote its own boot entry over whatever waited for a restart.
+    if let Err(detail) = restart::superseded(cfg) {
+        eprintln!("nixdeploy: restart state not updated: {}", detail);
+    }
     if tx.no_return_from == Some(crate::release::NoReturnPoint::Gate) {
         if let Err(detail) = raise_floor(cfg, env, &tx) {
             return Outcome::Failed {

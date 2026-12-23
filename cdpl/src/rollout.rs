@@ -506,6 +506,7 @@ pub fn verdict(
         // cannot open on an unactivated host, while the next receiver tick gets another
         // chance to clear it.
         Outcome::Held { units, reason } => Verdict::Pending(match reason {
+            HeldReason::RestartRequired => "held: waits for a restart".to_string(),
             HeldReason::RiskyUnits => format!("held: would disturb {}", units.join(", ")),
             HeldReason::PreflightUnavailable => "held: preflight unavailable".to_string(),
             HeldReason::Guard => "held: the node's own guard declined".to_string(),

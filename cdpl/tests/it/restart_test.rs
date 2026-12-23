@@ -4,9 +4,9 @@ use std::fs;
 use std::path::Path;
 
 use nixdeploy::receive::restart::{self, RestartOutcome, RestartPhase};
-use nixdeploy::{Outcome, Stage};
+use nixdeploy::{HeldReason, Outcome, Stage};
 
-use crate::pipeline_test::{Fixture, TestEnv, NEW_PATH, OLD_PATH};
+use crate::pipeline_test::{sh, Fixture, TestEnv, NEW_PATH, OLD_PATH};
 use crate::safety_test::patch_config;
 
 /// A converged machine whose new system has another kernel than the booted old one.
@@ -174,12 +174,145 @@ fn a_failing_restart_command_leaves_the_restart_owed() {
     assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
 }
 
-#[test]
-fn a_target_that_needs_a_restart_to_be_reached_is_held_not_pinned() {
-    let machine = Machine::new("restart-inhibited");
+/// The target cannot be switched to live; installing it for the next boot is logged.
+fn inhibit(machine: &Machine, code: u8) {
+    let dir = machine.fixture.dir.display().to_string();
     patch_config(&machine.config, |doc| {
-        doc["activation"]["inhibited"] = "false".into();
+        doc["activation"]["inhibited"] = sh(&format!("exit {code}")).into();
+        doc["activation"]["installForBoot"] = sh(&format!("echo $0 >>{dir}/installed")).into();
     });
-    assert!(matches!(machine.receive(), Outcome::Held { .. }));
+}
+
+fn installs(machine: &Machine) -> Vec<String> {
+    fs::read_to_string(machine.file("installed"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+const WAITING: Outcome = Outcome::Held {
+    units: Vec::new(),
+    reason: HeldReason::RestartRequired,
+};
+
+#[test]
+fn equal_inhibitors_switch_live() {
+    let machine = Machine::new("inhibit-equal");
+    inhibit(&machine, 0);
+    assert!(matches!(machine.receive(), Outcome::Converged { .. }));
+    assert!(installs(&machine).is_empty());
+}
+
+#[test]
+fn changed_inhibitors_install_for_the_next_boot_once() {
+    let machine = Machine::new("inhibit-changed");
+    machine.env.kernels.borrow_mut().remove(NEW_PATH);
+    inhibit(&machine, 10);
+    assert_eq!(machine.receive(), WAITING);
+    assert_eq!(machine.receive(), WAITING);
+    assert_eq!(installs(&machine), vec![NEW_PATH.to_string()], "once");
     assert_eq!(machine.fixture.current_path(), OLD_PATH);
+    assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
+
+    // Same kernel: a restart is owed for the inhibitors alone, but never over a system that has
+    // not passed this receiver's gate.
+    assert!(matches!(machine.restart(), RestartOutcome::Waiting { .. }));
+}
+
+/// The record a machine has when the update arrives: its running system passed the gate.
+fn converged_on_old(machine: &Machine) {
+    let state = nixdeploy::receive::load_config(&machine.config)
+        .unwrap()
+        .state_directory;
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("converged-nixos.json"),
+        serde_json::json!({"version": 1, "plane": "nixos", "target": OLD_PATH, "recordedAt": 1})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_new_kernel_and_changed_inhibitors_in_one_target_take_one_restart() {
+    let mut machine = Machine::new("inhibit-and-kernel");
+    inhibit(&machine, 10);
+    converged_on_old(&machine);
+    assert_eq!(machine.receive(), WAITING);
+    assert_eq!(machine.fixture.current_path(), OLD_PATH, "no live switch");
+    assert!(matches!(machine.restart(), RestartOutcome::Sent { .. }));
+    machine.boot("second", NEW_PATH);
+    machine.receive();
+    assert_eq!(machine.phase(), Some(RestartPhase::StartVerified));
+    assert_eq!(machine.restart(), RestartOutcome::NotNeeded);
+}
+
+#[test]
+fn the_restart_into_an_installed_target_is_verified() {
+    let mut machine = Machine::new("inhibit-verified");
+    machine.env.kernels.borrow_mut().remove(NEW_PATH);
+    inhibit(&machine, 10);
+    converged_on_old(&machine);
+    assert_eq!(machine.receive(), WAITING);
+    assert_eq!(
+        machine.restart(),
+        RestartOutcome::Sent {
+            system: NEW_PATH.to_string()
+        }
+    );
+    machine.boot("second", NEW_PATH);
+    machine.receive();
+    assert_eq!(machine.phase(), Some(RestartPhase::StartVerified));
+}
+
+#[test]
+fn an_installed_target_that_does_not_boot_is_pinned_and_its_running_kernel_is_not_blamed() {
+    let mut machine = Machine::new("inhibit-failed");
+    machine.env.kernels.borrow_mut().remove(NEW_PATH);
+    inhibit(&machine, 10);
+    machine.receive();
+    // A person restarted, and the machine came up with the old system.
+    machine.boot("second", OLD_PATH);
+    assert!(matches!(
+        machine.receive(),
+        Outcome::Failed {
+            stage: Stage::RejectedTarget,
+            ..
+        }
+    ));
+    let cfg = nixdeploy::receive::load_config(&machine.config).unwrap();
+    assert!(restart::load(&cfg).unwrap().failed_kernels.is_empty());
+}
+
+#[test]
+fn inhibitors_that_cannot_be_compared_are_an_error_and_nothing_changes() {
+    let machine = Machine::new("inhibit-unreadable");
+    for code in [1, 2, 127] {
+        inhibit(&machine, code);
+        assert!(matches!(
+            machine.receive(),
+            Outcome::Failed {
+                stage: Stage::Compatibility,
+                ..
+            }
+        ));
+    }
+    assert!(installs(&machine).is_empty());
+    assert_eq!(machine.fixture.current_path(), OLD_PATH);
+    assert_eq!(machine.phase(), None);
+}
+
+#[test]
+fn a_machine_that_never_restarts_itself_reports_the_waiting_target() {
+    let mut machine = Machine::new("inhibit-no-restart");
+    patch_config(&machine.config, |doc| {
+        doc.as_object_mut().unwrap().remove("restart");
+    });
+    inhibit(&machine, 10);
+    assert_eq!(machine.receive(), WAITING);
+    assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
+    machine.boot("second", NEW_PATH);
+    assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+    assert_eq!(machine.phase(), None);
 }

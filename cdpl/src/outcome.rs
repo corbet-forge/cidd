@@ -155,6 +155,9 @@ pub enum HeldReason {
     /// never pins the target -- the question is re-asked on the next run, because the answer
     /// is about the machine's surroundings and those change.
     Guard,
+    /// The target is installed for the next boot and runs after a restart: a live switch cannot
+    /// reach it (the backend's `activation.inhibited`).
+    RestartRequired,
 }
 
 /// Which stage of a run broke, for `Outcome::Failed`. Ordered roughly as a run proceeds
