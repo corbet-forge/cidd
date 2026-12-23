@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: `render_source`, the port of `contrib/render/render-source.sh` (home) and of the render job's choice of the tree. The printed lines say "the host's landed" revision. `render_source_fra` is not ported (the job does not call it). Used by no command yet.
 - added: `job_env`, the ports of `forgejo-git-auth.sh`, the SSH setup of a private input and `nix-config.sh`. Forge hosts, the input alias and host, the key file, the push address, `FORGEJO_GIT_USERNAME`, `FLEET_NIX_SUBSTITUTERS` and `FLEET_NIX_TRUSTED_KEYS` are given by the deployer, none is built in. Used by no command yet.
 - added: `job`, the ports of `fleet-cron-slot.sh`, `ci-resource-guard.sh` (same settings, messages and exit codes 2 and 75) and `ci-job-scratch.sh`. Used by no command yet.
 - added: `lease`, the port of the writer lease `contrib/publish-helpers/fleet-cache-lock.sh` (same directory, owner line, messages and exit codes 75 and 1), so both exclude each other on one path. A path that cannot become a lease directory is exit 1 at once; the shell helper retried it without end. Used by no command yet; the shell helper stays for the jobs that are shell.

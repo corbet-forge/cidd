@@ -37,6 +37,7 @@ pub mod publish;
 pub mod publish_queue;
 pub mod receive;
 pub mod release;
+pub mod render_source;
 pub mod report;
 pub mod rollout;
 pub mod switch;
