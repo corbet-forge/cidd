@@ -3,6 +3,8 @@
 use std::fs::{self, File, FileTimes};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Barrier;
 use std::time::{Duration, SystemTime};
 
 use nixdeploy::lease::{Lease, LeaseError, Settings};
@@ -195,4 +197,59 @@ fn a_path_that_cannot_be_a_lease_is_an_error_at_once() {
         let error = take(&settings(&lock, 600)).0.expect_err("unusable");
         assert_eq!(error.exit_code(), 1, "{error}");
     }
+}
+
+#[test]
+fn contenders_for_a_stale_lease_never_hold_it_together() {
+    let dir = Dir::new("takeover");
+    let lock = dir.0.join("fleet-lock");
+    let holders = AtomicUsize::new(0);
+    let most = AtomicUsize::new(0);
+    for _ in 0..400 {
+        fs::create_dir(&lock).expect("lock");
+        fs::write(lock.join("owner"), "4194999:1:1\n").expect("owner");
+        age(&lock, 4000);
+        let start = Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let spin = Settings {
+                        retry: 0,
+                        wait_timeout: 1,
+                        ..Settings::new(&lock)
+                    };
+                    start.wait();
+                    let lease = take(&spin).0.expect("in turn");
+                    most.fetch_max(holders.fetch_add(1, SeqCst) + 1, SeqCst);
+                    std::thread::sleep(Duration::from_micros(300));
+                    holders.fetch_sub(1, SeqCst);
+                    drop(lease);
+                });
+            }
+        });
+        assert_eq!(most.load(SeqCst), 1, "two writers held the lease");
+    }
+}
+
+#[test]
+fn the_heartbeat_leaves_a_lease_that_is_no_longer_ours() {
+    let dir = Dir::new("foreign-beat");
+    let lock = dir.0.join("fleet-lock");
+    let fast = Settings {
+        heartbeat: Duration::from_millis(20),
+        ..settings(&lock, 0)
+    };
+    let lease = take(&fast).0.expect("free");
+    fs::write(lock.join("owner"), "1:1:1\n").expect("other owner");
+    std::thread::sleep(Duration::from_millis(60));
+    age(&lock, 4000);
+    std::thread::sleep(Duration::from_millis(200));
+    let changed = fs::metadata(&lock)
+        .and_then(|m| m.modified())
+        .expect("time");
+    assert!(
+        changed.elapsed().expect("past") > Duration::from_secs(3000),
+        "refreshed a foreign lease"
+    );
+    drop(lease);
 }

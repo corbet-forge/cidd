@@ -4,7 +4,9 @@
 //! The lease is a directory (made with one atomic `mkdir`) holding `owner`, the line
 //! `pid:start time:epoch seconds`. While it is held, the directory's time is refreshed. A lease
 //! whose owner is gone is kept for a grace period, because a child of the dead owner may still be
-//! writing, and is then taken over by renaming it away first: only one contender can move it.
+//! writing, and is then taken over by renaming it away first. A contender judges and renames while it
+//! holds a lock on the parent directory, so that it never moves away the lease another one of this
+//! binary has just made. The shell helper takes no such lock and can still do that.
 
 use std::fs::{self, File, FileTimes};
 use std::io::ErrorKind;
@@ -169,7 +171,16 @@ impl Lease {
                     let mut stale = lock.as_os_str().to_owned();
                     stale.push(format!(".stale.{}", std::process::id()));
                     let stale = PathBuf::from(stale);
-                    if fs::rename(lock, &stale).is_ok() {
+                    // Judged again and moved under one lock, released at the end of this block.
+                    let parent = lock.parent().filter(|p| !p.as_os_str().is_empty());
+                    let parent = File::open(parent.unwrap_or(Path::new("."))).ok();
+                    if let Some(parent) = &parent {
+                        let _ = parent.lock();
+                    }
+                    let still = !owner_alive(lock)
+                        && self::age(lock)
+                            .is_some_and(|a| a > 0 && a as u64 > settings.orphan_grace);
+                    if still && fs::rename(lock, &stale).is_ok() {
                         note("stealing stale fleet cache lock");
                         let _ = fs::remove_file(stale.join("owner"));
                         let _ = fs::remove_dir(&stale);
@@ -193,10 +204,12 @@ impl Lease {
             return Err(unusable(format!("{}: {e}", lock.display())));
         }
         let (stop, stopped) = mpsc::channel();
-        let (path, every) = (lock.to_path_buf(), settings.heartbeat);
+        let (path, every, ours) = (lock.to_path_buf(), settings.heartbeat, owner.clone());
         let beat = std::thread::spawn(move || {
             while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
-                touch(&path);
+                if read_owner(&path).as_deref() == Some(ours.as_str()) {
+                    touch(&path);
+                }
             }
         });
         Ok(Lease {
