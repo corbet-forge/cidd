@@ -14,7 +14,7 @@ fleet_realize_with_retention() (
   batch_results="${batch_host_results}.combined-results"
 
   fleet_cache_lock_assert_owned || return 1
-  cp "$batch_host_plan" "$batch_plan" || return 1
+  cp --reflink=never "$batch_host_plan" "$batch_plan" || return 1
   while IFS='|' read -r batch_name batch_attr; do
     fleet_plan_realization "$batch_plan" "retention-$batch_name" \
       "retention/$batch_name" "$batch_attr" || return 1
