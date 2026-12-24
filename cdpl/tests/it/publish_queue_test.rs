@@ -193,7 +193,10 @@ impl Env {
         });
         // serde_json on a `Value` without preserve_order sorts keys (BTreeMap backing).
         let canonical = serde_json::to_string(&body).expect("canonical");
-        let request_id = format!("request-{:x}", Sha256::digest(canonical.as_bytes()));
+        let request_id = format!(
+            "request-{}",
+            hex::encode(Sha256::digest(canonical.as_bytes()))
+        );
         let mut full = body;
         full.as_object_mut()
             .expect("object")

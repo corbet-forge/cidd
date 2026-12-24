@@ -1570,7 +1570,7 @@ pub(crate) fn read(path: &Path) -> Result<Vec<u8>, PromotionError> {
 }
 
 pub fn digest_id(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
 /// The key name a signed envelope carries (`<name>:<base64>`): recovery signs with the name the
