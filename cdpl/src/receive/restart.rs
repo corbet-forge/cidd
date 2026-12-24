@@ -263,6 +263,48 @@ pub(super) fn published(cfg: &ReceiverConfig, target: &str) -> Result<(), String
     store(cfg, &state)
 }
 
+/// Why `target` must not become the next boot here: its kernel did not start on this machine
+/// before, and nothing would bring the machine back from it. Boot counting would, and `confirmed`
+/// is how a machine says that it has that. Asked anew for every target, so one with another
+/// kernel ends it. The reason stays in this state for whoever looks at the machine.
+pub(super) fn refuses_kernel(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    target: &str,
+) -> Result<Option<String>, String> {
+    let way_back = cfg
+        .restart
+        .as_ref()
+        .is_some_and(|restart| restart.confirmed.is_some());
+    let mut state = load(cfg)?;
+    if way_back || state.failed_kernels.is_empty() {
+        return Ok(None);
+    }
+    let wanted = env.kernel_of(target)?;
+    if !state.failed_kernels.contains(&wanted.image) {
+        return Ok(None);
+    }
+    let reason = format!(
+        "{} is not installed: its kernel {} did not start here before, and this machine has no \
+         boot counting to come back from it. A target with another kernel is taken; to try this \
+         one again, remove the kernel from failedKernels in {}",
+        target,
+        wanted.image,
+        state_path(cfg).display()
+    );
+    if state.reason.as_deref() != Some(reason.as_str()) {
+        // A restart that is owed for another system stays on record.
+        if !owed(&state) && !state.installed {
+            state.phase = Some(RestartPhase::StartFailed);
+            state.system = target.to_string();
+            state.kernel = Some(wanted);
+        }
+        state.reason = Some(reason.clone());
+        store(cfg, &state)?;
+    }
+    Ok(Some(reason))
+}
+
 /// A restart is recorded and not judged yet.
 fn owed(state: &RestartState) -> bool {
     matches!(

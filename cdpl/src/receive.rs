@@ -3630,6 +3630,26 @@ fn converge_following(
         return outcome;
     }
 
+    // Before both ways in: a live switch makes the target the next boot as well.
+    match restart::refuses_kernel(cfg, env, &target.store_path) {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
+            return Outcome::Failed {
+                stage: Stage::Compatibility,
+                detail: format!(
+                    "{}; nothing was changed and the target is not pinned",
+                    reason
+                ),
+            }
+        }
+        Err(detail) => {
+            return Outcome::Failed {
+                stage: Stage::State,
+                detail,
+            }
+        }
+    }
+
     // After the ceiling decision and before any actuator: a hold must leave the machine
     // untouched, so there is nothing to roll back and nothing to pin. The target is
     // deliberately re-evaluated on the next run (see `hold.rs` and `Outcome::Held`).

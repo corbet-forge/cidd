@@ -710,3 +710,79 @@ fn a_kernel_that_failed_once_and_runs_now_is_no_longer_a_failed_one() {
     assert_eq!(machine.phase(), None);
     assert!(record(&machine).failed_kernels.is_empty());
 }
+
+/// The kernel of NEW did not start here. Then NEWER is published, with that kernel.
+fn a_failed_kernel_is_published_again(tag: &str, restart: serde_json::Value) -> Machine {
+    let mut machine = Machine::new(tag);
+    patch_config(&machine.config, |doc| doc["restart"] = restart);
+    converged_on_old(&machine);
+    inhibit(&machine, 10);
+    assert_eq!(machine.receive(), WAITING);
+    machine.boot("second", OLD_PATH);
+    machine.receive();
+    assert_eq!(pinned(&machine).as_deref(), Some(NEW_PATH));
+    assert_eq!(record(&machine).failed_kernels.len(), 1);
+    machine
+        .env
+        .kernels
+        .borrow_mut()
+        .insert(NEWER.to_string(), 2);
+    publish_next(&mut machine, NEWER);
+    machine
+}
+
+#[test]
+fn without_a_way_back_a_kernel_that_failed_here_is_not_taken_again() {
+    let no_counting = serde_json::json!({"command": "true", "armed": "true"});
+    for (restart, tag) in [(serde_json::Value::Null, "never"), (no_counting, "armed")] {
+        for code in [0, 10] {
+            let mut machine = a_failed_kernel_is_published_again(
+                &format!("failed-kernel-{tag}-{code}"),
+                restart.clone(),
+            );
+            inhibit(&machine, code);
+            for _ in 0..3 {
+                match machine.receive() {
+                    Outcome::Failed {
+                        stage: Stage::Compatibility,
+                        detail,
+                    } => assert!(detail.contains("did not start here before"), "{detail}"),
+                    other => panic!("want the refusal, got {other:?}"),
+                }
+            }
+            assert_eq!(machine.fixture.current_path(), OLD_PATH);
+            assert_eq!(installs(&machine), vec![NEW_PATH.to_string()]);
+            assert_eq!(pinned(&machine).as_deref(), Some(NEW_PATH), "not pinned");
+            let state = record(&machine);
+            assert_eq!(state.phase, Some(RestartPhase::StartFailed));
+            assert_eq!(state.system, NEWER);
+            assert!(state.reason.unwrap().contains("no boot counting"));
+
+            // The same target with another kernel ends it.
+            machine
+                .env
+                .kernels
+                .borrow_mut()
+                .insert(NEWER.to_string(), 3);
+            if code == 10 {
+                assert_eq!(machine.receive(), WAITING);
+                machine.boot("third", NEWER);
+                assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+            } else {
+                assert!(matches!(machine.receive(), Outcome::Converged { .. }));
+            }
+            assert_ne!(machine.phase(), Some(RestartPhase::StartFailed));
+            assert!(!record(&machine)
+                .reason
+                .is_some_and(|reason| reason.contains("no boot counting")));
+        }
+    }
+}
+
+#[test]
+fn with_boot_counting_a_kernel_that_failed_here_is_still_installed() {
+    let counting = serde_json::json!({"command": "true", "armed": "true", "confirmed": "true"});
+    let machine = a_failed_kernel_is_published_again("failed-kernel-counting", counting);
+    assert_eq!(machine.receive(), WAITING);
+    assert_eq!(installs(&machine), vec![NEW_PATH, NEWER]);
+}

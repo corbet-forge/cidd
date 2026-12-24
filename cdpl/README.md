@@ -171,6 +171,10 @@ every run makes that one the next boot until it has worked.
 A kernel that did not start is listed in `failedKernels` of `restart-<plane>.json` in the state directory and is not
 restarted into again. It leaves the list when it runs after all, in a boot that passed (and is `confirmed`). To try it
 again, remove it from that list (and remove `rejected-target-<plane>.json` if the same target is to be taken).
+On a machine without boot counting (no `restart.confirmed`) a target with a listed kernel is not taken at all, neither
+live nor for the next boot: a power cut would start that kernel again and nothing would bring the machine back. The run
+fails with stage `compatibility` and pins nothing, the reason stands in `restart-<plane>.json`, and the next target with
+another kernel is taken as ever.
 `realizeWrapper` puts a command in front of the fetch, to bound its memory.
 
 ## The publisher as a subcommand
