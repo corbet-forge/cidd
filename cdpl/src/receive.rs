@@ -2342,7 +2342,6 @@ fn install_for_next_boot(
     waiting
 }
 
-/// Makes `system` the next boot; the running system is not touched.
 /// A start failed on a machine without boot counting and somebody chose another system by hand. The
 /// loader still names the one that failed, and the next power cut would start it again: what runs
 /// becomes the next boot as soon as it has passed its own gate.
@@ -2394,6 +2393,7 @@ fn keep_running_system(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String
     Ok(())
 }
 
+/// Makes `system` the next boot; the running system is not touched.
 fn make_next_boot(command: &str, system: &str) -> Result<(), String> {
     match activate::run_with_arguments(command, &[system]) {
         Ok(result) if result.succeeded() => Ok(()),
