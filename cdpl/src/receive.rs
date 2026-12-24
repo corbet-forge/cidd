@@ -857,6 +857,13 @@ pub fn run_with(config_path: &Path, env: &dyn Env) -> Outcome {
         outcome,
         Outcome::Converged { .. } | Outcome::AlreadyCurrent { .. }
     );
+    if let Err(detail) = keep_running_system(&cfg, env) {
+        eprintln!(
+            "nixdeploy: the loader still starts the system that failed: {}; the next run tries \
+             again",
+            detail
+        );
+    }
     if let Err(detail) = restart::observe(&cfg, env, passed) {
         eprintln!("nixdeploy: restart state not updated: {}", detail);
     }
@@ -2336,6 +2343,57 @@ fn install_for_next_boot(
 }
 
 /// Makes `system` the next boot; the running system is not touched.
+/// A start failed on a machine without boot counting and somebody chose another system by hand. The
+/// loader still names the one that failed, and the next power cut would start it again: what runs
+/// becomes the next boot as soon as it has passed its own gate.
+fn keep_running_system(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> {
+    let Some(command) = cfg.activation.install_for_boot.as_ref() else {
+        return Ok(());
+    };
+    let Some(system) = restart::to_be_kept(cfg, env)? else {
+        return Ok(());
+    };
+    let refused = |outcome| format!("{} is not made the next boot: {:?}", system, outcome);
+    let journal = transition::load(cfg)?;
+    if journal
+        .is_some_and(|tx| tx.phase.is_unfinished() || (tx.target != system && tx.past_no_return()))
+    {
+        return Err(format!(
+            "{} is not made the next boot: a transition is unfinished or passed its point of no \
+             return",
+            system
+        ));
+    }
+    let shipped = resolve_shipped(cfg, env, &system)?;
+    check_floor(cfg, &system, &shipped).map_err(refused)?;
+    match run_gate(
+        cfg,
+        env,
+        &own_hostname(cfg, env),
+        &shipped,
+        &system,
+        GateStage::AlreadyActive,
+        crate::contract::FailedBefore::NotApplicable,
+        None,
+    ) {
+        activate::HealthGateOutcome::Passed => {}
+        activate::HealthGateOutcome::Unavailable { command, detail }
+        | activate::HealthGateOutcome::Failed { command, detail } => {
+            return Err(format!(
+                "{} has not passed its own gate ({}: {})",
+                system, command, detail
+            ))
+        }
+    }
+    if let Some(outcome) = held_by_guard(cfg) {
+        return Err(refused(outcome));
+    }
+    make_next_boot(command, &system)?;
+    restart::kept(cfg)?;
+    eprintln!("nixdeploy: {} is the next boot again", system);
+    Ok(())
+}
+
 fn make_next_boot(command: &str, system: &str) -> Result<(), String> {
     match activate::run_with_arguments(command, &[system]) {
         Ok(result) if result.succeeded() => Ok(()),

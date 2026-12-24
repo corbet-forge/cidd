@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- receiver: after a start that failed on a machine without boot counting (no `restart.confirmed`), the system somebody chose instead becomes the next boot (`activation.installForBoot`) as soon as it has passed its own gate; the loader kept the failed one, and the next power cut would have started it again. A write that fails is tried again in the next run (`loaderHolds` in `restart-<plane>.json`).
+- receiver: a new kernel that was switched to live is recorded as `restartRequired` without `restart` too, where `activation.installForBoot` is set. It is a record: nothing restarts the machine. A switch back to the running kernel clears it; a start that ends on another system pins the target, as with `restart`.
+
 ## 0.3.0
 
 - `nixdeploy`: this package now lives in the `corbet-forge/cidd` workspace as `cdpl/`, released together with `cidd` by the release flow declared in `.ci/release.toml`: the static `nixdeploy` binary, the publisher scripts and the new deterministic `cdpl-contrib` tarball of `contrib/`.

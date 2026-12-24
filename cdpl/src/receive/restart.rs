@@ -84,6 +84,10 @@ pub struct RestartState {
     /// Kernel images that were restarted into and did not start.
     #[serde(default)]
     pub failed_kernels: Vec<String>,
+    /// The system that did not start and that the loader still starts next: until the system
+    /// somebody chose instead is made the next boot (`keep_running_system`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_holds: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -127,6 +131,7 @@ pub fn load(cfg: &ReceiverConfig) -> Result<RestartState, String> {
         boot_id: None,
         reason: None,
         failed_kernels: Vec::new(),
+        loader_holds: None,
     };
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -164,8 +169,8 @@ fn store(cfg: &ReceiverConfig, state: &RestartState) -> Result<(), String> {
 }
 
 /// The closure the machine booted, and its kernel.
-fn booted(env: &dyn Env, restart: &RestartConfig) -> Result<(String, Kernel), String> {
-    let system = env.resolve_link(&restart.booted_path)?;
+fn booted(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(String, Kernel), String> {
+    let system = env.resolve_link(&booted_path(cfg))?;
     let kernel = env.kernel_of(&system)?;
     Ok((system, kernel))
 }
@@ -214,6 +219,7 @@ pub(super) fn installed(
     state.installed = true;
     state.withdrawn = false;
     state.installed_over = current.to_string();
+    state.loader_holds = None;
     state.boot_id = Some(env.boot_id()?);
     state.reason = None;
     store(cfg, &state)
@@ -263,27 +269,23 @@ pub(super) fn published(cfg: &ReceiverConfig, target: &str) -> Result<(), String
     store(cfg, &state)
 }
 
-/// The kernel image this machine runs now.
-fn running_image(cfg: &ReceiverConfig, env: &dyn Env) -> Result<String, String> {
-    let system = env.resolve_link(&booted_path(cfg))?;
-    Ok(env.kernel_of(&system)?.image)
+/// Boot counting brings this machine back from a start that fails: `confirmed` is how it says so.
+fn way_back(cfg: &ReceiverConfig) -> bool {
+    cfg.restart
+        .as_ref()
+        .is_some_and(|restart| restart.confirmed.is_some())
 }
 
 /// Why `target` must not become the next boot here: its kernel did not start on this machine
-/// before, and nothing would bring the machine back from it. Boot counting would, and `confirmed`
-/// is how a machine says that it has that. Asked anew for every target, so one with another
+/// before, and nothing would bring the machine back from it. Asked anew for every target, so one with another
 /// kernel ends it. The reason stays in this state for whoever looks at the machine.
 pub(super) fn refuses_kernel(
     cfg: &ReceiverConfig,
     env: &dyn Env,
     target: &str,
 ) -> Result<Option<String>, String> {
-    let way_back = cfg
-        .restart
-        .as_ref()
-        .is_some_and(|restart| restart.confirmed.is_some());
     let mut state = load(cfg)?;
-    if way_back || state.failed_kernels.is_empty() {
+    if way_back(cfg) || state.failed_kernels.is_empty() {
         return Ok(None);
     }
     let wanted = env.kernel_of(target)?;
@@ -291,7 +293,7 @@ pub(super) fn refuses_kernel(
         return Ok(None);
     }
     // It did start after all, whoever started it: `observe` takes it off the list.
-    if running_image(cfg, env)? == wanted.image {
+    if booted(cfg, env)?.1.image == wanted.image {
         return Ok(None);
     }
     let reason = format!(
@@ -357,6 +359,9 @@ pub(super) fn settle(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> 
     if running.image != wanted.image {
         state.failed_kernels.push(wanted.image);
     }
+    if !way_back(cfg) && cfg.activation.install_for_boot.is_some() {
+        state.loader_holds = Some(state.system.clone());
+    }
     state.installed = false;
     state.since = 0;
     state.phase = Some(RestartPhase::StartFailed);
@@ -364,11 +369,40 @@ pub(super) fn settle(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> 
     store(cfg, &state)
 }
 
+/// The running system, when the loader still starts another one that failed. Whoever switched to a
+/// system since then, or started the failed one after all, has written the loader or needs nothing.
+pub(super) fn to_be_kept(cfg: &ReceiverConfig, env: &dyn Env) -> Result<Option<String>, String> {
+    let state = load(cfg)?;
+    let Some(failed) = state.loader_holds.as_deref() else {
+        return Ok(None);
+    };
+    let current = activate::current_path(&cfg.activation).map_err(|e| e.to_string())?;
+    if current == failed || current != env.resolve_link(&booted_path(cfg))? {
+        kept(cfg)?;
+        return Ok(None);
+    }
+    Ok(Some(current))
+}
+
+/// The loader no longer starts the system that failed.
+pub(super) fn kept(cfg: &ReceiverConfig) -> Result<(), String> {
+    let mut state = load(cfg)?;
+    state.loader_holds = None;
+    store(cfg, &state)
+}
+
 /// After a run: what the machine still owes a restart for, and whether the new start has arrived.
 pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> Result<(), String> {
     let mut state = load(cfg)?;
     let nothing_recorded = state.phase.is_none() && !state.installed && state.since == 0;
-    if cfg.restart.is_none() && nothing_recorded && state.failed_kernels.is_empty() {
+    // Without `restart` this is a record for whoever restarts the machine, kept where a next boot
+    // is something this receiver can write.
+    let only_a_record = cfg.restart.is_none();
+    if only_a_record
+        && nothing_recorded
+        && state.failed_kernels.is_empty()
+        && cfg.activation.install_for_boot.is_none()
+    {
         return Ok(());
     }
     let current = activate::current_path(&cfg.activation).map_err(|e| e.to_string())?;
@@ -381,24 +415,13 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
         state.installed = false;
         store(cfg, &state)?;
     }
-    let Some(restart) = cfg.restart.as_ref() else {
-        // Such a machine owes a restart only for an installed target: a run that passed settles
-        // that, and a start that failed.
-        if run_passed {
-            if !state.failed_kernels.is_empty() {
-                let running = running_image(cfg, env)?;
-                state.failed_kernels.retain(|image| *image != running);
-            }
-            state.phase = None;
-            state.reason = None;
-            state.since = 0;
-            store(cfg, &state)?;
-        }
-        return Ok(());
+    let wanted = match env.kernel_of(&current) {
+        // A system without a kernel of its own, as in a container, owes no restart.
+        Err(_) if only_a_record && nothing_recorded => return Ok(()),
+        other => other?,
     };
-    let wanted = env.kernel_of(&current)?;
 
-    let (booted_system, booted) = booted(env, restart)?;
+    let (booted_system, booted) = booted(cfg, env)?;
     let boot_id = env.boot_id()?;
 
     // The start of the recorded system, whoever caused it. `settle` has dealt with one that ended
@@ -407,10 +430,8 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
     let rebooted = state.boot_id.as_deref() != Some(boot_id.as_str());
     let arrived = rebooted && state.system == booted_system;
     let sent = state.phase == Some(RestartPhase::RestartSent);
-    let confirmed = || match restart.confirmed.as_deref() {
-        Some(command) => activate::run_guard(command).is_ok(),
-        None => true,
-    };
+    let confirm = cfg.restart.as_ref().and_then(|r| r.confirmed.as_deref());
+    let confirmed = || confirm.is_none_or(|command| activate::run_guard(command).is_ok());
     if sent || (arrived && state.phase == Some(RestartPhase::RestartRequired)) {
         if !(arrived && run_passed && confirmed()) {
             return Ok(());
@@ -424,7 +445,9 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
     // A start that failed stays reported for as long as that kernel is what the machine wants and
     // has not run here since, in a boot that is confirmed.
     if state.failed_kernels.contains(&wanted.image) {
-        if !(wanted == booted && run_passed && confirmed()) {
+        // Where nothing restarts by itself the image alone tells that it runs.
+        let runs = wanted == booted || (only_a_record && wanted.image == booted.image);
+        if !(runs && run_passed && confirmed()) {
             state.phase = Some(RestartPhase::StartFailed);
             state.system = current;
             state.since = 0;
@@ -546,7 +569,7 @@ fn attempt(cfg: &ReceiverConfig, env: &dyn Env) -> Result<RestartOutcome, String
         current.clone()
     };
     let wanted = env.kernel_of(&next)?;
-    if !installed && wanted == booted(env, restart)?.1 {
+    if !installed && wanted == booted(cfg, env)?.1 {
         return Ok(RestartOutcome::NotNeeded);
     }
     let boot_id = env.boot_id()?;

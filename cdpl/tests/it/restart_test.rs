@@ -314,7 +314,7 @@ fn a_machine_that_never_restarts_itself_reports_the_waiting_target() {
     assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
     machine.boot("second", NEW_PATH);
     assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
-    assert_eq!(machine.phase(), None);
+    assert_eq!(machine.phase(), Some(RestartPhase::StartVerified));
 }
 
 const NEWER: &str = "/nix/store/22222222222222222222222222222222-system-newer";
@@ -751,7 +751,7 @@ fn without_a_way_back_a_kernel_that_failed_here_is_not_taken_again() {
                 }
             }
             assert_eq!(machine.fixture.current_path(), OLD_PATH);
-            assert_eq!(installs(&machine), vec![NEW_PATH.to_string()]);
+            assert_eq!(installs(&machine), vec![NEW_PATH, OLD_PATH], "OLD is kept");
             assert_eq!(pinned(&machine).as_deref(), Some(NEW_PATH), "not pinned");
             let state = record(&machine);
             assert_eq!(state.phase, Some(RestartPhase::StartFailed));
@@ -805,12 +805,12 @@ fn a_failed_kernel_that_was_started_by_hand_is_taken_again_and_leaves_the_list()
             inhibit(&machine, code);
             let outcome = machine.receive();
             assert!(refused(&outcome), "{tag}: {outcome:?}");
-            assert_eq!(installs(&machine), vec![NEW_PATH], "{tag}");
+            assert_eq!(installs(&machine), vec![NEW_PATH, OLD_PATH], "{tag}");
 
             machine.boot("fifth", NEW_PATH);
             if code == 10 {
                 assert_eq!(machine.receive(), WAITING, "{tag}");
-                assert_eq!(installs(&machine), vec![NEW_PATH, NEWER], "{tag}");
+                assert_eq!(installs(&machine), vec![NEW_PATH, OLD_PATH, NEWER], "{tag}");
                 machine.boot("sixth", NEWER);
                 assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
             } else {
@@ -837,4 +837,157 @@ fn with_boot_counting_a_kernel_that_failed_here_is_still_installed() {
     let machine = a_failed_kernel_is_published_again("failed-kernel-counting", counting);
     assert_eq!(machine.receive(), WAITING);
     assert_eq!(installs(&machine), vec![NEW_PATH, NEWER]);
+}
+
+/// OLD ran, NEW was to start next (installed for it: 10, switched to live: 0), somebody chose OLD.
+fn chosen_by_hand(tag: &str, code: u8, restart: serde_json::Value) -> Machine {
+    let mut machine = Machine::new(tag);
+    patch_config(&machine.config, |doc| doc["restart"] = restart);
+    machine.env.present.insert(NEW_PATH.to_string());
+    converged_on_old(&machine);
+    inhibit(&machine, code);
+    machine.receive();
+    assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
+    machine.boot("second", OLD_PATH);
+    machine
+}
+
+/// The systems written to the loader after NEW was.
+fn kept(machine: &Machine) -> Vec<String> {
+    let mut all = installs(machine);
+    all.retain(|system| system != NEW_PATH);
+    all
+}
+
+#[test]
+fn the_system_chosen_by_hand_becomes_the_next_boot_once_it_passed_its_gate() {
+    for code in [0, 10] {
+        let mut machine = chosen_by_hand(&format!("kept-{code}"), code, serde_json::Value::Null);
+        machine.receive();
+        assert_eq!(pinned(&machine).as_deref(), Some(NEW_PATH), "{code}");
+        assert_eq!(kept(&machine), vec![OLD_PATH], "{code}");
+        assert_eq!(record(&machine).loader_holds, None, "{code}");
+        assert_eq!(machine.phase(), Some(RestartPhase::StartFailed), "{code}");
+
+        // Written once, and a second power cut starts it.
+        machine.receive();
+        machine.boot("third", OLD_PATH);
+        machine.receive();
+        assert_eq!(kept(&machine), vec![OLD_PATH], "{code}");
+        assert_eq!(machine.fixture.current_path(), OLD_PATH, "{code}");
+    }
+}
+
+#[test]
+fn a_next_boot_that_cannot_be_written_is_tried_again() {
+    let machine = chosen_by_hand("kept-retry", 0, serde_json::Value::Null);
+    patch_config(&machine.config, |doc| {
+        doc["activation"]["installForBoot"] = "false".into();
+    });
+    for _ in 0..2 {
+        machine.receive();
+        assert_eq!(record(&machine).loader_holds.as_deref(), Some(NEW_PATH));
+    }
+    inhibit(&machine, 0);
+    machine.receive();
+    assert_eq!(kept(&machine), vec![OLD_PATH]);
+    assert_eq!(record(&machine).loader_holds, None);
+}
+
+#[test]
+fn a_system_that_does_not_pass_or_a_closed_guard_is_not_made_the_next_boot() {
+    let machine = chosen_by_hand("kept-guard", 0, serde_json::Value::Null);
+    patch_config(&machine.config, |doc| {
+        doc["holdWhile"] = "false".into();
+    });
+    machine.receive();
+    assert!(kept(&machine).is_empty());
+
+    let machine = chosen_by_hand("kept-gate", 0, serde_json::Value::Null);
+    patch_config(&machine.config, |doc| {
+        doc["healthGate"] = serde_json::json!(["false"]);
+    });
+    machine.receive();
+    assert!(kept(&machine).is_empty());
+    assert_eq!(record(&machine).loader_holds.as_deref(), Some(NEW_PATH));
+}
+
+#[test]
+fn the_failed_system_started_after_all_or_a_newer_one_ends_the_debt_to_the_loader() {
+    // Its gate is closed when OLD runs, so that the debt is still there.
+    let owed = |tag: &str| {
+        let machine = chosen_by_hand(tag, 0, serde_json::Value::Null);
+        patch_config(&machine.config, |doc| {
+            doc["holdWhile"] = "false".into();
+        });
+        machine.receive();
+        assert_eq!(record(&machine).loader_holds.as_deref(), Some(NEW_PATH));
+        machine
+    };
+    let mut machine = owed("kept-started");
+    machine.boot("third", NEW_PATH);
+    machine.receive();
+    assert_eq!(record(&machine).loader_holds, None);
+    assert!(kept(&machine).is_empty());
+
+    let mut machine = owed("kept-newer");
+    publish_next(&mut machine, NEWER);
+    machine
+        .env
+        .kernels
+        .borrow_mut()
+        .insert(NEWER.to_string(), 3);
+    patch_config(&machine.config, |doc| {
+        doc["holdWhile"] = "true".into();
+    });
+    assert!(matches!(machine.receive(), Outcome::Converged { .. }));
+    assert_eq!(record(&machine).loader_holds, None);
+    assert!(kept(&machine).is_empty(), "its switch wrote the loader");
+}
+
+#[test]
+fn boot_counting_needs_no_other_next_boot() {
+    let counting = serde_json::json!({"command": "true", "armed": "true", "confirmed": "true"});
+    let machine = chosen_by_hand("kept-counting", 0, counting);
+    machine.receive();
+    assert_eq!(pinned(&machine).as_deref(), Some(NEW_PATH));
+    assert!(kept(&machine).is_empty());
+    assert_eq!(record(&machine).loader_holds, None);
+}
+
+#[test]
+fn a_new_kernel_is_a_record_on_a_machine_that_never_restarts_itself() {
+    let mut machine = Machine::new("record-only");
+    patch_config(&machine.config, |doc| {
+        doc["restart"] = serde_json::Value::Null
+    });
+    inhibit(&machine, 0);
+    assert!(matches!(machine.receive(), Outcome::Converged { .. }));
+    assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
+    assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+    assert!(matches!(machine.restart(), RestartOutcome::Failed { .. }));
+
+    // Back to the old kernel before any restart: nothing is owed.
+    machine.env.present.insert(NEW_PATH.to_string());
+    republish(&machine.fixture.dir, &machine.fixture.manifest, OLD_PATH);
+    assert!(matches!(machine.receive(), Outcome::Converged { .. }));
+    assert_eq!(machine.phase(), None);
+    assert_eq!(record(&machine).since, 0);
+    machine.boot("second", OLD_PATH);
+    assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+    assert_eq!(pinned(&machine), None);
+}
+
+#[test]
+fn a_plane_without_a_next_boot_of_its_own_records_nothing() {
+    let machine = Machine::new("record-none");
+    patch_config(&machine.config, |doc| {
+        doc["restart"] = serde_json::Value::Null
+    });
+    assert!(matches!(machine.receive(), Outcome::Converged { .. }));
+    assert!(!nixdeploy::receive::load_config(&machine.config)
+        .unwrap()
+        .state_directory
+        .join("restart-nixos.json")
+        .exists());
 }

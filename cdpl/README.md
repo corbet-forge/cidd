@@ -148,8 +148,10 @@ before.
 
 ## Restarts
 
-A live switch cannot replace the running kernel. With `restart` in the receiver config a publication run records that
-a restart is owed (`restart-<plane>.json`, `restartRequired`), and `nixdeploy restart`, started by the machine's own
+A live switch cannot replace the running kernel. A publication run records that a restart is owed
+(`restart-<plane>.json`, `restartRequired`), with `restart` in the receiver config or where `activation.installForBoot`
+is set. Without `restart` that is all: the record waits for whoever restarts the machine, and a switch back to the
+running kernel clears it. With it `nixdeploy restart`, started by the machine's own
 timer, restarts it: `restartSent` is written before the command runs, `startVerified` once a run in the new boot
 passed (and `confirmed`, if given, agrees), `startFailed` when the machine came up with another system. A failed start
 pins the target, and its kernel, when the machine came up with another one, is not restarted into again. No restart,
@@ -167,6 +169,12 @@ boot, and that start is judged like one it sent (a run that passed, `confirmed`)
 first run that passes on a target that came this way lifts the pin of an older one, as a live switch does. An installed
 target the publication has stopped naming is not restarted into; when the publication names the running system again,
 every run makes that one the next boot until it has worked.
+
+After a failed start the loader still names the system that failed. On a machine without boot counting (no
+`restart.confirmed`) the system somebody chose instead becomes the next boot, through `activation.installForBoot`, in the
+first run in which it passes its own gate, so that the next power cut does not start the failed one again. `holdWhile`
+and the floor are asked before, a target past its point of no return keeps its place, and `loaderHolds` in the state
+names the failed system until the loader is written; every run tries again.
 
 A kernel that did not start is listed in `failedKernels` of `restart-<plane>.json` in the state directory and is not
 restarted into again. It leaves the list when it runs after all, in a boot that passed (and is `confirmed`). To try it
