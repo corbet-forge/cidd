@@ -263,6 +263,12 @@ pub(super) fn published(cfg: &ReceiverConfig, target: &str) -> Result<(), String
     store(cfg, &state)
 }
 
+/// The kernel image this machine runs now.
+fn running_image(cfg: &ReceiverConfig, env: &dyn Env) -> Result<String, String> {
+    let system = env.resolve_link(&booted_path(cfg))?;
+    Ok(env.kernel_of(&system)?.image)
+}
+
 /// Why `target` must not become the next boot here: its kernel did not start on this machine
 /// before, and nothing would bring the machine back from it. Boot counting would, and `confirmed`
 /// is how a machine says that it has that. Asked anew for every target, so one with another
@@ -282,6 +288,10 @@ pub(super) fn refuses_kernel(
     }
     let wanted = env.kernel_of(target)?;
     if !state.failed_kernels.contains(&wanted.image) {
+        return Ok(None);
+    }
+    // It did start after all, whoever started it: `observe` takes it off the list.
+    if running_image(cfg, env)? == wanted.image {
         return Ok(None);
     }
     let reason = format!(
@@ -358,7 +368,7 @@ pub(super) fn settle(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> 
 pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> Result<(), String> {
     let mut state = load(cfg)?;
     let nothing_recorded = state.phase.is_none() && !state.installed && state.since == 0;
-    if cfg.restart.is_none() && nothing_recorded {
+    if cfg.restart.is_none() && nothing_recorded && state.failed_kernels.is_empty() {
         return Ok(());
     }
     let current = activate::current_path(&cfg.activation).map_err(|e| e.to_string())?;
@@ -375,6 +385,10 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
         // Such a machine owes a restart only for an installed target: a run that passed settles
         // that, and a start that failed.
         if run_passed {
+            if !state.failed_kernels.is_empty() {
+                let running = running_image(cfg, env)?;
+                state.failed_kernels.retain(|image| *image != running);
+            }
             state.phase = None;
             state.reason = None;
             state.since = 0;

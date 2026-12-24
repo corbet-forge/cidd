@@ -780,6 +780,26 @@ fn without_a_way_back_a_kernel_that_failed_here_is_not_taken_again() {
 }
 
 #[test]
+fn a_failed_kernel_that_was_started_by_hand_is_taken_again_and_leaves_the_list() {
+    let no_counting = serde_json::json!({"command": "true", "armed": "true"});
+    for (restart, tag) in [(serde_json::Value::Null, "never"), (no_counting, "armed")] {
+        let mut machine =
+            a_failed_kernel_is_published_again(&format!("failed-kernel-by-hand-{tag}"), restart);
+        inhibit(&machine, 0);
+        machine.env.present.insert(NEW_PATH.to_string());
+        machine.boot("third", NEW_PATH);
+        let outcome = machine.receive();
+        assert!(
+            matches!(outcome, Outcome::Converged { .. }),
+            "{tag}: {outcome:?}"
+        );
+        assert_eq!(machine.fixture.current_path(), NEWER);
+        assert!(record(&machine).failed_kernels.is_empty(), "{tag}");
+        assert_eq!(machine.phase(), None, "{tag}");
+    }
+}
+
+#[test]
 fn with_boot_counting_a_kernel_that_failed_here_is_still_installed() {
     let counting = serde_json::json!({"command": "true", "armed": "true", "confirmed": "true"});
     let machine = a_failed_kernel_is_published_again("failed-kernel-counting", counting);

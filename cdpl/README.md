@@ -174,7 +174,7 @@ again, remove it from that list (and remove `rejected-target-<plane>.json` if th
 On a machine without boot counting (no `restart.confirmed`) a target with a listed kernel is not taken at all, neither
 live nor for the next boot: a power cut would start that kernel again and nothing would bring the machine back. The run
 fails with stage `compatibility` and pins nothing, the reason stands in `restart-<plane>.json`, and the next target with
-another kernel is taken as ever.
+another kernel is taken as ever. So is one whose kernel runs now, because somebody started it by hand.
 `realizeWrapper` puts a command in front of the fetch, to bound its memory.
 
 ## The publisher as a subcommand
