@@ -425,6 +425,11 @@ fn a_failed_start_is_cleared_when_the_publication_goes_back() {
     republish(&machine.fixture.dir, &machine.fixture.manifest, OLD_PATH);
     assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
     assert_eq!(machine.phase(), None);
+    assert_eq!(
+        pinned(&machine).as_deref(),
+        Some(NEW_PATH),
+        "nothing new has arrived: what did not start stays refused"
+    );
 }
 
 /// A power cut starts the new system, it does not become healthy, and its deadline brings the old
@@ -502,4 +507,206 @@ fn a_restart_that_did_not_happen_keeps_the_age_of_the_debt() {
     fs::write(machine.file("closed"), "").unwrap();
     assert!(matches!(machine.restart(), RestartOutcome::Waiting { .. }));
     assert_eq!(restart::load(&cfg).unwrap().since, 5);
+}
+
+/// The target this plane refuses.
+fn pinned(machine: &Machine) -> Option<String> {
+    let cfg = nixdeploy::receive::load_config(&machine.config).unwrap();
+    let pin = fs::read(cfg.state_directory.join("rejected-target-nixos.json")).ok()?;
+    let pin: serde_json::Value = serde_json::from_slice(&pin).unwrap();
+    Some(pin["target"].as_str().unwrap().to_string())
+}
+
+fn record(machine: &Machine) -> restart::RestartState {
+    restart::load(&nixdeploy::receive::load_config(&machine.config).unwrap()).unwrap()
+}
+
+#[test]
+fn a_target_that_arrived_through_a_restart_lifts_the_pin_of_an_older_one() {
+    let mut machine = Machine::new("pin-lifted-by-a-start");
+    converged_on_old(&machine);
+    let gates = machine.file("gates");
+    let ill = machine.file("ill");
+    let state = machine.fixture.state.display().to_string();
+    patch_config(&machine.config, |doc| {
+        doc["healthGate"] = serde_json::json!([sh(&format!(
+            "test ! -e {} && printf x >>{}",
+            ill.display(),
+            gates.display()
+        ))]);
+        doc["retryFailedActivation"] = false.into();
+        doc["activation"]["activate"] = "false".into();
+        doc["activation"]["rollback"] = sh(&format!("printf %s $0 >{state}")).into();
+    });
+    assert!(matches!(machine.receive(), Outcome::Failed { .. }));
+    assert_eq!(pinned(&machine).as_deref(), Some(NEW_PATH));
+
+    inhibit(&machine, 10);
+    publish_next(&mut machine, NEWER);
+    assert_eq!(machine.receive(), WAITING);
+    assert!(matches!(machine.restart(), RestartOutcome::Sent { .. }));
+    machine.boot("second", NEWER);
+    fs::write(&ill, "").unwrap();
+    assert!(matches!(machine.receive(), Outcome::Failed { .. }));
+    assert_eq!(pinned(&machine).as_deref(), Some(NEW_PATH), "not yet");
+    fs::remove_file(&ill).unwrap();
+    for _ in 0..4 {
+        assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+    }
+    assert_eq!(pinned(&machine), None);
+    assert_eq!(
+        fs::read_to_string(&gates).unwrap(),
+        "x",
+        "judged once, then the check stands"
+    );
+}
+
+#[test]
+fn an_install_that_keeps_failing_is_pinned_and_not_tried_again() {
+    for (retry, tries) in [(true, "xx"), (false, "x")] {
+        let mut machine = Machine::new(&format!("install-fails-{retry}"));
+        converged_on_old(&machine);
+        inhibit(&machine, 10);
+        let log = machine.file("tries");
+        patch_config(&machine.config, |doc| {
+            doc["retryFailedActivation"] = retry.into();
+            doc["activation"]["installForBoot"] =
+                sh(&format!("printf x >>{}; exit 1", log.display())).into();
+        });
+        match machine.receive() {
+            Outcome::Failed {
+                stage: Stage::Activate,
+                detail,
+            } => assert!(detail.contains("will not be installed again"), "{detail}"),
+            other => panic!("want the failed install, got {other:?}"),
+        }
+        for _ in 0..3 {
+            assert!(matches!(
+                machine.receive(),
+                Outcome::Failed {
+                    stage: Stage::RejectedTarget,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(fs::read_to_string(&log).unwrap(), tries);
+        assert_eq!(pinned(&machine).as_deref(), Some(NEW_PATH));
+        assert_eq!(machine.fixture.current_path(), OLD_PATH);
+        assert_eq!(machine.restart(), RestartOutcome::NotNeeded);
+
+        // The next target is taken as ever.
+        inhibit(&machine, 10);
+        publish_next(&mut machine, NEWER);
+        assert_eq!(machine.receive(), WAITING);
+        assert_eq!(installs(&machine), vec![NEWER.to_string()]);
+    }
+}
+
+#[test]
+fn an_install_that_works_at_the_second_try_is_not_pinned() {
+    let machine = Machine::new("install-second-try");
+    converged_on_old(&machine);
+    inhibit(&machine, 10);
+    let dir = machine.fixture.dir.display().to_string();
+    patch_config(&machine.config, |doc| {
+        doc["activation"]["installForBoot"] = sh(&format!(
+            "test -e {dir}/failed-once || {{ touch {dir}/failed-once; exit 1; }}; echo $0 >>{dir}/installed"
+        ))
+        .into();
+    });
+    assert_eq!(machine.receive(), WAITING);
+    assert_eq!(installs(&machine), vec![NEW_PATH.to_string()]);
+    assert_eq!(pinned(&machine), None);
+}
+
+/// NEW waits installed, the publication returns to the running system, and that one can not be made
+/// the next boot again: nobody knows then which of the two the loader holds.
+fn put_back_failed(tag: &str) -> Machine {
+    let machine = Machine::new(tag);
+    inhibit(&machine, 10);
+    converged_on_old(&machine);
+    assert_eq!(machine.receive(), WAITING);
+    patch_config(&machine.config, |doc| {
+        doc["activation"]["installForBoot"] = "false".into();
+    });
+    republish(&machine.fixture.dir, &machine.fixture.manifest, OLD_PATH);
+    not_put_back(&machine);
+    machine
+}
+
+fn not_put_back(machine: &Machine) {
+    match machine.receive() {
+        Outcome::Failed {
+            stage: Stage::Activate,
+            detail,
+        } => assert!(detail.contains("next boot again"), "{detail}"),
+        other => panic!("want the failed put-back, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_failed_put_back_blames_nobody_and_is_tried_until_it_works() {
+    let mut machine = put_back_failed("put-back-fails");
+    match machine.restart() {
+        RestartOutcome::Waiting { reason } => assert!(reason.contains("no longer"), "{reason}"),
+        other => panic!("want Waiting, got {other:?}"),
+    }
+    machine.boot("second", OLD_PATH);
+    not_put_back(&machine);
+    assert_eq!(pinned(&machine), None);
+    assert!(record(&machine).failed_kernels.is_empty());
+
+    inhibit(&machine, 10);
+    assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+    assert_eq!(installs(&machine), vec![NEW_PATH, OLD_PATH]);
+    assert!(!record(&machine).installed);
+    assert_eq!(machine.phase(), None);
+}
+
+#[test]
+fn after_a_failed_put_back_the_target_counts_as_not_installed() {
+    let machine = put_back_failed("put-back-then-again");
+    inhibit(&machine, 10);
+    republish(&machine.fixture.dir, &machine.fixture.manifest, NEW_PATH);
+    let hold = |command: serde_json::Value| {
+        patch_config(&machine.config, |doc| doc["holdWhile"] = command);
+    };
+    hold("false".into());
+    assert!(matches!(machine.receive(), Outcome::Held { .. }));
+    assert!(matches!(machine.restart(), RestartOutcome::Waiting { .. }));
+    hold("true".into());
+    assert_eq!(machine.receive(), WAITING);
+    assert_eq!(installs(&machine), vec![NEW_PATH, NEW_PATH]);
+    assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
+}
+
+#[test]
+fn a_kernel_that_failed_once_and_runs_now_is_no_longer_a_failed_one() {
+    let mut machine = Machine::new("listed-kernel-runs");
+    machine.receive();
+    machine.restart();
+    machine.boot("second", OLD_PATH);
+    machine.receive();
+    machine
+        .env
+        .kernels
+        .borrow_mut()
+        .insert(NEWER.to_string(), 2);
+    publish_next(&mut machine, NEWER);
+    assert!(matches!(machine.receive(), Outcome::Converged { .. }));
+    assert_eq!(machine.phase(), Some(RestartPhase::StartFailed));
+
+    // Somebody restarts it, and it is fine.
+    machine.boot("third", NEWER);
+    fs::write(machine.file("unconfirmed"), "").unwrap();
+    machine.receive();
+    assert_eq!(
+        machine.phase(),
+        Some(RestartPhase::StartFailed),
+        "it may still fall back"
+    );
+    fs::remove_file(machine.file("unconfirmed")).unwrap();
+    machine.receive();
+    assert_eq!(machine.phase(), None);
+    assert!(record(&machine).failed_kernels.is_empty());
 }

@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-- receiver: the restart is a state and an action. New `restart` config (`command`, `armed`, `gate`, `confirmed`, `bootedPath`) and subcommand `nixdeploy restart`; states `restartRequired`, `restartSent`, `startVerified`, `startFailed` in `restart-<plane>.json`; after any restart, sent or not, a machine that came up with another system pins the target; metrics `nixdeploy_restart_required_since_seconds` and `nixdeploy_restart_failed`. Nothing changes without `restart`.
-- receiver: a target only a restart can reach (`activation.inhibited` exits 10) is installed for the next boot (`activation.installForBoot`), never switched to live, and counts as `restartRequired` (held, reason `restartRequired`), with or without `restart` configured.
+- `nixdeploy`: this package now lives in the `corbet-forge/cidd` workspace as `cdpl/`, released together with `cidd` by the release flow declared in `.ci/release.toml`: the static `nixdeploy` binary, the publisher scripts and the new deterministic `cdpl-contrib` tarball of `contrib/`.
+- `nixdeploy publish-queue`: the publisher queue worker as a subcommand of the binary: verify each immutable request descriptor, promote it in process, and remove its queue root only after the durable terminal result.
+- `contrib/`: the helper scripts (metrics, selectors, publish guard, render source and pointer helpers) are part of the release bundle as `cdpl-contrib-v<version>.tar.gz`.
+- receiver: the restart is a state and an action. New `restart` config (`command`, `armed`, `gate`, `confirmed`, `bootedPath`) and subcommand `nixdeploy restart`; states `restartRequired`, `restartSent`, `startVerified`, `startFailed` in `restart-<plane>.json`; after any restart, sent or not, a machine that came up with another system pins the target, and a target that arrived and passed lifts the pin of an older one; metrics `nixdeploy_restart_required_since_seconds` and `nixdeploy_restart_failed`. Nothing changes without `restart`.
+- receiver: a target only a restart can reach (`activation.inhibited` exits 10) is installed for the next boot (`activation.installForBoot`), never switched to live, and counts as `restartRequired` (held, reason `restartRequired`), with or without `restart` configured. An install that fails twice pins the target.
 - receiver: `realizeWrapper` puts a bounding command in front of the fetch.
 - added: `nixdeploy fleet-render`, the port of `fleet-render.sh` over the modules below, with the same order of steps, lines and exit codes. What the shell script named itself (repository, environment, marker, publish script, forge hosts, input key) is set by the deployer, `nixdeploy fleet-render --help`; a missing one is exit 2 before anything runs. The clone line names the repository; the message for a missing input key no longer names it. Nothing calls it yet; `fleet-render.sh` stays until the job is moved.
 - added: `render_source`, the port of `contrib/render/render-source.sh` (home) and of the render job's choice of the tree. The printed lines say "the host's landed" revision. `render_source_fra` is not ported (the job does not call it). Used by no command yet.
@@ -21,12 +24,6 @@
 - contract: fatal are a SECOND failed start (more than `allowedRestarts` in all, not waited on), continued restarting, a unit that restarts during the stable period, one still waiting out a restart when the readiness window ends, and a failed readiness check. `contract.noRestartUnits` names critical writers that allow no restart at all: their first failed start is fatal.
 - contract: `auto-restart-queued` (the sub-state of a failed service whose restart waits behind other jobs, systemd 254 and later) counts as `auto-restart`.
 - switch: the switch unit asks the floor (`floor_permits`) before it activates the journal's target, so a hand-started unit with a stale or restored journal cannot put a closure below the floor on the machine; it records that nothing ran and why.
-
-## 0.3.0
-
-- `nixdeploy`: this package now lives in the `corbet-forge/cidd` workspace as `cdpl/`, released together with `cidd` by the release flow declared in `.ci/release.toml`: the static `nixdeploy` binary, the publisher scripts, `fleet-wait`, and the new deterministic `cdpl-contrib` tarball of `contrib/`.
-- `nixdeploy publish-queue`: the publisher queue worker as a subcommand of the binary: verify each immutable request descriptor, promote it in process, and remove its queue root only after the durable terminal result.
-- `contrib/`: the helper scripts (metrics, selectors, publish guard, render source and pointer helpers) are part of the release bundle as `cdpl-contrib-v<version>.tar.gz`.
 
 ## 0.2.0
 

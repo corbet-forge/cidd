@@ -155,18 +155,22 @@ passed (and `confirmed`, if given, agrees), `startFailed` when the machine came 
 pins the target, and its kernel, when the machine came up with another one, is not restarted into again. No restart,
 with the reason recorded and printed, when: the running system has not passed this receiver's gate, it changes the
 state epoch or passed a point of no return, `armed` (nothing can end a restart that hangs) or `gate` says no, or that
-kernel failed before.
+kernel failed before. A new system that starts and then fails its own gate is neither pinned nor rolled back: every run
+reports it, and only the machine's own way back to the old boot entry leaves it.
 
 `activation.inhibited` exits 10 for a target the running system cannot be switched to live. It is not switched to:
 `activation.installForBoot` makes it the next boot, once, and the machine is `restartRequired` like with a new kernel
-(without `restart` it stays so until somebody restarts). Any other failure of that question is an error and changes
+(without `restart` it stays so until somebody restarts). An install that fails is tried once more
+(`retryFailedActivation`), then the target is pinned. Any other failure of that question is an error and changes
 nothing. After any restart, also one this program did not send, the machine has to run what was recorded as its next
-boot, and that start is judged like one it sent (a run that passed, `confirmed`); anything else pins that target. An
-installed target the publication has stopped naming is not restarted into.
+boot, and that start is judged like one it sent (a run that passed, `confirmed`); anything else pins that target. The
+first run that passes on a target that came this way lifts the pin of an older one, as a live switch does. An installed
+target the publication has stopped naming is not restarted into; when the publication names the running system again,
+every run makes that one the next boot until it has worked.
 
 A kernel that did not start is listed in `failedKernels` of `restart-<plane>.json` in the state directory and is not
-restarted into again. To try it again, remove it from that list (and remove `rejected-target-<plane>.json` if the same
-target is to be taken).
+restarted into again. It leaves the list when it runs after all, in a boot that passed (and is `confirmed`). To try it
+again, remove it from that list (and remove `rejected-target-<plane>.json` if the same target is to be taken).
 `realizeWrapper` puts a command in front of the fetch, to bound its memory.
 
 ## The publisher as a subcommand

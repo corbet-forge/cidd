@@ -2296,18 +2296,33 @@ fn install_for_next_boot(
     if let Err(detail) = restart::forget(cfg) {
         return state_failure(detail);
     }
-    let detail = match activate::run_with_arguments(command, &[target]) {
-        Ok(result) if result.succeeded() => None,
-        Ok(result) => Some(result.to_string()),
-        Err(error) => Some(error.to_string()),
-    };
-    if let Some(detail) = detail {
-        return Outcome::Failed {
-            stage: Stage::Activate,
-            detail: format!(
-                "installing {} for the next boot failed ({}); it is not pinned",
-                target, detail
-            ),
+    let mut made = make_next_boot(command, target);
+    if let (Err(first), true) = (&made, cfg.retry_failed_activation) {
+        eprintln!(
+            "nixdeploy: installing {} for the next boot failed ({}); one more try in {} s",
+            target,
+            first,
+            ACTIVATION_RETRY_PAUSE.as_secs()
+        );
+        env.pause(ACTIVATION_RETRY_PAUSE);
+        made = make_next_boot(command, target);
+    }
+    if let Err(detail) = made {
+        // Pinned like a switch that failed, or every run would write the loader again.
+        let failure = format!(
+            "installing {} for the next boot failed ({})",
+            target, detail
+        );
+        return match persist_rejected_target(cfg, target, env.now_unix()) {
+            Ok(()) => Outcome::Failed {
+                stage: Stage::Activate,
+                detail: format!(
+                    "{}; it is pinned in {} and will not be installed again",
+                    failure,
+                    rejected_target_path(cfg).display()
+                ),
+            },
+            Err(detail) => state_failure(format!("{}, and {}", failure, detail)),
         };
     }
     if let Err(detail) = restart::installed(cfg, env, target, current) {
@@ -2318,6 +2333,15 @@ fn install_for_next_boot(
         target
     );
     waiting
+}
+
+/// Makes `system` the next boot; the running system is not touched.
+fn make_next_boot(command: &str, system: &str) -> Result<(), String> {
+    match activate::run_with_arguments(command, &[system]) {
+        Ok(result) if result.succeeded() => Ok(()),
+        Ok(result) => Err(result.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Runs `receiver.holdWhile`, the operator's pre-activation gate.
@@ -3465,23 +3489,27 @@ fn converge_following(
             }
         }
         if restart::waits_installed(cfg, Some(&current)) {
+            let state_failure = |detail| Outcome::Failed {
+                stage: Stage::State,
+                detail,
+            };
             if let Some(command) = cfg.activation.install_for_boot.as_ref() {
-                let installed = activate::run_with_arguments(command, &[&current]);
-                if !installed.as_ref().is_ok_and(|result| result.succeeded()) {
+                if let Err(detail) = restart::putting_back(cfg) {
+                    return state_failure(detail);
+                }
+                if let Err(detail) = make_next_boot(command, &current) {
                     return Outcome::Failed {
                         stage: Stage::Activate,
                         detail: format!(
-                            "{} is published again but could not be made the next boot again",
-                            current
+                            "{} is published again but could not be made the next boot again \
+                             ({}); the next run tries again",
+                            current, detail
                         ),
                     };
                 }
             }
             if let Err(detail) = restart::forget(cfg) {
-                return Outcome::Failed {
-                    stage: Stage::State,
-                    detail,
-                };
+                return state_failure(detail);
             }
         }
         if let Err(detail) = reconcile_boot_role(cfg, &target) {
@@ -3489,6 +3517,21 @@ fn converge_following(
                 stage: Stage::BootReconcile,
                 detail,
             };
+        }
+        // The first run that passes on a target that came through a restart: as after a live switch
+        // the pin of an older one is history. Not when the publication merely came back to what
+        // runs, or a source that serves an old state would have the refused target tried again.
+        if rejected.is_some() && restart::arrived(cfg, env, &current) {
+            if let Err(detail) = clear_rejected_target(cfg) {
+                return Outcome::Failed {
+                    stage: Stage::State,
+                    detail: format!(
+                        "{:?} is current and healthy, but the pin of an older target could not \
+                         be cleared: {}",
+                        current, detail
+                    ),
+                };
+            }
         }
         let facts = ConvergedFacts::from_target(
             &target,

@@ -177,14 +177,18 @@ fn booted_path(cfg: &ReceiverConfig) -> PathBuf {
         .unwrap_or_else(default_booted)
 }
 
-/// Whether `target` is already installed for the next boot over what runs now.
+/// Whether `target` is already installed for the next boot over what runs now. Without a phase that
+/// is not certain any more (`putting_back`).
 pub(super) fn is_installed(
     cfg: &ReceiverConfig,
     target: &str,
     current: &str,
 ) -> Result<bool, String> {
     let state = load(cfg)?;
-    Ok(state.installed && state.system == target && state.installed_over == current)
+    Ok(state.installed
+        && state.phase.is_some()
+        && state.system == target
+        && state.installed_over == current)
 }
 
 /// Whether some target waits, installed, for a restart.
@@ -240,14 +244,39 @@ pub(super) fn forget(cfg: &ReceiverConfig) -> Result<(), String> {
     store(cfg, &state)
 }
 
+/// The running system is about to be made the next boot again. Until that has worked the loader may
+/// hold either system: the installed one is not to blame for a start that ends elsewhere.
+pub(super) fn putting_back(cfg: &ReceiverConfig) -> Result<(), String> {
+    let mut state = load(cfg)?;
+    state.phase = None;
+    store(cfg, &state)
+}
+
 /// The publication names `target`: an installed system it no longer names is not restarted into.
 pub(super) fn published(cfg: &ReceiverConfig, target: &str) -> Result<(), String> {
     let mut state = load(cfg)?;
-    if !state.installed || state.withdrawn == (state.system != target) {
+    // Without a phase (`putting_back`) it has to be installed again first.
+    if !state.installed || state.phase.is_none() || state.withdrawn == (state.system != target) {
         return Ok(());
     }
     state.withdrawn = state.system != target;
     store(cfg, &state)
+}
+
+/// A restart is recorded and not judged yet.
+fn owed(state: &RestartState) -> bool {
+    matches!(
+        state.phase,
+        Some(RestartPhase::RestartRequired | RestartPhase::RestartSent)
+    )
+}
+
+/// Whether the running system is the recorded next boot, and no run has passed on it yet.
+pub(super) fn arrived(cfg: &ReceiverConfig, env: &dyn Env, current: &str) -> bool {
+    let (Ok(state), Ok(boot_id)) = (load(cfg), env.boot_id()) else {
+        return false;
+    };
+    owed(&state) && state.system == current && state.boot_id != Some(boot_id)
 }
 
 /// Before a run looks at the publication: did a restart end somewhere else than it was meant to?
@@ -256,11 +285,7 @@ pub(super) fn published(cfg: &ReceiverConfig, target: &str) -> Result<(), String
 /// boot is what has to run afterwards.
 pub(super) fn settle(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> {
     let mut state = load(cfg)?;
-    let owed = matches!(
-        state.phase,
-        Some(RestartPhase::RestartRequired | RestartPhase::RestartSent)
-    );
-    if !owed || state.boot_id.as_deref() == Some(env.boot_id()?.as_str()) {
+    if !owed(&state) || state.boot_id.as_deref() == Some(env.boot_id()?.as_str()) {
         return Ok(());
     }
     let system = env.resolve_link(&booted_path(cfg))?;
@@ -326,11 +351,11 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
     let rebooted = state.boot_id.as_deref() != Some(boot_id.as_str());
     let arrived = rebooted && state.system == booted_system;
     let sent = state.phase == Some(RestartPhase::RestartSent);
+    let confirmed = || match restart.confirmed.as_deref() {
+        Some(command) => activate::run_guard(command).is_ok(),
+        None => true,
+    };
     if sent || (arrived && state.phase == Some(RestartPhase::RestartRequired)) {
-        let confirmed = || match restart.confirmed.as_deref() {
-            Some(command) => activate::run_guard(command).is_ok(),
-            None => true,
-        };
         if !(arrived && run_passed && confirmed()) {
             return Ok(());
         }
@@ -340,12 +365,17 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
         store(cfg, &state)?;
     }
 
-    // A start that failed stays reported for as long as that kernel is what the machine wants.
+    // A start that failed stays reported for as long as that kernel is what the machine wants and
+    // has not run here since, in a boot that is confirmed.
     if state.failed_kernels.contains(&wanted.image) {
-        state.phase = Some(RestartPhase::StartFailed);
-        state.system = current;
-        state.since = 0;
-        return store(cfg, &state);
+        if !(wanted == booted && run_passed && confirmed()) {
+            state.phase = Some(RestartPhase::StartFailed);
+            state.system = current;
+            state.since = 0;
+            return store(cfg, &state);
+        }
+        state.failed_kernels.retain(|image| *image != wanted.image);
+        store(cfg, &state)?;
     }
 
     if wanted == booted {
@@ -388,12 +418,6 @@ fn refusal(
     next: &str,
     wanted: &Kernel,
 ) -> Result<Option<String>, String> {
-    if state.installed && state.withdrawn && state.system == next {
-        return Ok(Some(format!(
-            "{} is installed, but the publication no longer names it",
-            next
-        )));
-    }
     if state.failed_kernels.contains(&wanted.image) {
         return Ok(Some(format!(
             "the kernel {} did not start here before",
@@ -451,6 +475,15 @@ fn attempt(cfg: &ReceiverConfig, env: &dyn Env) -> Result<RestartOutcome, String
     let mut state = load(cfg)?;
     let current = activate::current_path(&cfg.activation).map_err(|e| e.to_string())?;
     let installed = state.installed && state.system != current;
+    if installed && state.withdrawn {
+        let reason = format!(
+            "{} is installed, but the publication no longer names it",
+            state.system
+        );
+        state.reason = Some(reason.clone());
+        store(cfg, &state)?;
+        return Ok(RestartOutcome::Waiting { reason });
+    }
     let next = if installed {
         state.system.clone()
     } else {
