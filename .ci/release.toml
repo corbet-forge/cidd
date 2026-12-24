@@ -17,6 +17,9 @@ kind = "binary"
 version = "cdpl/Cargo.toml"
 platforms = ["linux-x86_64", "linux-aarch64"]
 build = ["ccid", "check", "--repo", ".", "--check", "cdpl-release-build"]
+# What the release is made of. Besides these cidr always counts .ci, the workspace's Cargo.toml and Cargo.lock and this
+# program's manifest. cidd/Cargo.toml: cargo reads every member's manifest.
+inputs = ["cdpl/src", "cdpl/lib", "cdpl/publisher", "cdpl/contrib", "cidd/Cargo.toml"]
 
 [program.artifacts]
 linux-x86_64 = [
