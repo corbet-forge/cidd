@@ -150,17 +150,19 @@ before.
 
 A live switch cannot replace the running kernel. With `restart` in the receiver config a publication run records that
 a restart is owed (`restart-<plane>.json`, `restartRequired`), and `nixdeploy restart`, started by the machine's own
-timer, restarts it: `restartSent` is written before the command runs, `startVerified` once a run in the new boot passed
-(and `confirmed`, if given, agrees), `startFailed` when the machine came up with another kernel. A failed start pins the
-target and its kernel is not restarted into again. No restart, with the reason recorded and printed, when: the
-running system has not passed this receiver's gate, it changes the state epoch or passed a point of no return, `armed`
-(nothing can end a restart that hangs) or `gate` says no, or that kernel failed before.
+timer, restarts it: `restartSent` is written before the command runs, `startVerified` once a run in the new boot
+passed (and `confirmed`, if given, agrees), `startFailed` when the machine came up with another system. A failed start
+pins the target, and its kernel, when the machine came up with another one, is not restarted into again. No restart,
+with the reason recorded and printed, when: the running system has not passed this receiver's gate, it changes the
+state epoch or passed a point of no return, `armed` (nothing can end a restart that hangs) or `gate` says no, or that
+kernel failed before.
 
 `activation.inhibited` exits 10 for a target the running system cannot be switched to live. It is not switched to:
 `activation.installForBoot` makes it the next boot, once, and the machine is `restartRequired` like with a new kernel
 (without `restart` it stays so until somebody restarts). Any other failure of that question is an error and changes
 nothing. After any restart, also one this program did not send, the machine has to run what was recorded as its next
-boot; anything else pins that target. An installed target the publication has stopped naming is not restarted into.
+boot, and that start is judged like one it sent (a run that passed, `confirmed`); anything else pins that target. An
+installed target the publication has stopped naming is not restarted into.
 
 A kernel that did not start is listed in `failedKernels` of `restart-<plane>.json` in the state directory and is not
 restarted into again. To try it again, remove it from that list (and remove `rejected-target-<plane>.json` if the same

@@ -1823,6 +1823,12 @@ fn attempt_activation(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal) -> 
     if let Err(refusal) = floor_permits(cfg, env, &tx.target) {
         return AttemptResult::NotStarted(refusal);
     }
+    if let Err(detail) = restart::forget(cfg) {
+        return AttemptResult::NotStarted(Outcome::Failed {
+            stage: Stage::State,
+            detail: format!("{}; nothing was activated", detail),
+        });
+    }
     // Crossing a `switch` point of no return raises the floor FIRST, durably: from the moment
     // the switch may start, the closure it replaces must never come back.
     if tx.no_return_from == Some(crate::release::NoReturnPoint::Switch) {
@@ -1841,12 +1847,6 @@ fn attempt_activation(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal) -> 
     tx.observed_path = None;
     tx.detail = None;
     if let Err(detail) = transition::store(cfg, tx, env.now_unix()) {
-        return AttemptResult::NotStarted(Outcome::Failed {
-            stage: Stage::State,
-            detail: format!("{}; nothing was activated", detail),
-        });
-    }
-    if let Err(detail) = restart::forget(cfg) {
         return AttemptResult::NotStarted(Outcome::Failed {
             stage: Stage::State,
             detail: format!("{}; nothing was activated", detail),

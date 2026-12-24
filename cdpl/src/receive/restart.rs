@@ -4,9 +4,9 @@
 //! that as `restartRequired`, and `nixdeploy restart` (started by the machine's own timer, so
 //! the hour is declared there) restarts it when nothing speaks against it. `restartSent` is on disk
 //! before the machine is told to restart. The new boot is `startVerified` once the publication
-//! run in it passed, or `startFailed` when the machine came up with another kernel (its boot way
-//! back did that): the target is then pinned like a rejected one and its kernel is not tried
-//! again.
+//! run in it passed and it is confirmed, or `startFailed` when the machine came up with another
+//! system (its boot way back did that): the target is then pinned like a rejected one, and its
+//! kernel, when that differs, is not tried again. A restart nobody here sent is judged the same.
 
 use super::*;
 
@@ -287,10 +287,11 @@ pub(super) fn settle(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), String> 
     store(cfg, &state)
 }
 
-/// After a run: what the machine still owes a restart for, and whether a sent one has arrived.
+/// After a run: what the machine still owes a restart for, and whether the new start has arrived.
 pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> Result<(), String> {
     let mut state = load(cfg)?;
-    if cfg.restart.is_none() && !state.installed {
+    let nothing_recorded = state.phase.is_none() && !state.installed && state.since == 0;
+    if cfg.restart.is_none() && nothing_recorded {
         return Ok(());
     }
     let current = activate::current_path(&cfg.activation).map_err(|e| e.to_string())?;
@@ -301,13 +302,17 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
         }
         // It runs: what is left is the ordinary account of a new system.
         state.installed = false;
-        if state.phase == Some(RestartPhase::RestartRequired) {
-            state.phase = None;
-            state.since = 0;
-        }
         store(cfg, &state)?;
     }
     let Some(restart) = cfg.restart.as_ref() else {
+        // Such a machine owes a restart only for an installed target: a run that passed settles
+        // that, and a start that failed.
+        if run_passed {
+            state.phase = None;
+            state.reason = None;
+            state.since = 0;
+            store(cfg, &state)?;
+        }
         return Ok(());
     };
     let wanted = env.kernel_of(&current)?;
@@ -315,10 +320,13 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
     let (booted_system, booted) = booted(env, restart)?;
     let boot_id = env.boot_id()?;
 
-    if state.phase == Some(RestartPhase::RestartSent) {
-        // `settle` has dealt with a start that ended elsewhere.
-        let arrived =
-            state.boot_id.as_deref() != Some(boot_id.as_str()) && state.system == booted_system;
+    // The start of the recorded system, whoever caused it. `settle` has dealt with one that ended
+    // elsewhere. Until it is confirmed the machine may still fall back, and the record has to be
+    // there for the boot after that.
+    let rebooted = state.boot_id.as_deref() != Some(boot_id.as_str());
+    let arrived = rebooted && state.system == booted_system;
+    let sent = state.phase == Some(RestartPhase::RestartSent);
+    if sent || (arrived && state.phase == Some(RestartPhase::RestartRequired)) {
         let confirmed = || match restart.confirmed.as_deref() {
             Some(command) => activate::run_guard(command).is_ok(),
             None => true,
@@ -341,8 +349,8 @@ pub(super) fn observe(cfg: &ReceiverConfig, env: &dyn Env, run_passed: bool) -> 
     }
 
     if wanted == booted {
-        // Restarted by hand, or the newer target needs none any more. After a run that failed
-        // the debt is not settled: its age stays for the next try.
+        // The newer target needs no restart any more. After a run that failed the debt is not
+        // settled: its age stays for the next try.
         let done = match state.phase {
             Some(RestartPhase::RestartRequired) => true,
             Some(RestartPhase::StartFailed) => run_passed,

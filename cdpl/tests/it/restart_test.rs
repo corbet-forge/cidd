@@ -426,3 +426,80 @@ fn a_failed_start_is_cleared_when_the_publication_goes_back() {
     assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
     assert_eq!(machine.phase(), None);
 }
+
+/// A power cut starts the new system, it does not become healthy, and its deadline brings the old
+/// one back: the first arrival must not have closed the account.
+fn arrives_unconfirmed_then_falls_back(machine: &mut Machine) {
+    machine.boot("second", NEW_PATH);
+    fs::write(machine.file("unconfirmed"), "").unwrap();
+    machine.receive();
+    assert_eq!(machine.phase(), Some(RestartPhase::RestartRequired));
+    machine.boot("third", OLD_PATH);
+    assert!(matches!(
+        machine.receive(),
+        Outcome::Failed {
+            stage: Stage::RejectedTarget,
+            ..
+        }
+    ));
+    assert_eq!(machine.phase(), Some(RestartPhase::StartFailed));
+    assert_eq!(machine.fixture.current_path(), OLD_PATH);
+}
+
+#[test]
+fn an_unsent_start_that_is_never_confirmed_and_falls_back_is_judged() {
+    let mut machine = Machine::new("unsent-unconfirmed");
+    machine.receive();
+    arrives_unconfirmed_then_falls_back(&mut machine);
+}
+
+#[test]
+fn an_unsent_start_of_an_installed_target_that_falls_back_is_judged() {
+    let mut machine = Machine::new("unsent-installed");
+    inhibit(&machine, 10);
+    converged_on_old(&machine);
+    assert_eq!(machine.receive(), WAITING);
+    arrives_unconfirmed_then_falls_back(&mut machine);
+}
+
+#[test]
+fn an_unsent_start_is_verified_like_a_sent_one() {
+    let mut machine = Machine::new("unsent-good");
+    machine.receive();
+    machine.boot("second", NEW_PATH);
+    assert_eq!(machine.restart(), RestartOutcome::NotNeeded);
+    machine.receive();
+    assert_eq!(machine.phase(), Some(RestartPhase::StartVerified));
+}
+
+#[test]
+fn a_failed_start_is_cleared_on_a_machine_that_never_restarts_itself() {
+    let mut machine = Machine::new("failed-then-back-no-restart");
+    patch_config(&machine.config, |doc| {
+        doc.as_object_mut().unwrap().remove("restart");
+    });
+    inhibit(&machine, 10);
+    assert_eq!(machine.receive(), WAITING);
+    machine.boot("second", OLD_PATH);
+    machine.receive();
+    assert_eq!(machine.phase(), Some(RestartPhase::StartFailed));
+    republish(&machine.fixture.dir, &machine.fixture.manifest, OLD_PATH);
+    assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+    assert_eq!(machine.phase(), None);
+}
+
+#[test]
+fn a_restart_that_did_not_happen_keeps_the_age_of_the_debt() {
+    let machine = Machine::new("sent-not-happened");
+    machine.receive();
+    assert!(matches!(machine.restart(), RestartOutcome::Sent { .. }));
+    let cfg = nixdeploy::receive::load_config(&machine.config).unwrap();
+    let path = cfg.state_directory.join("restart-nixos.json");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["since"] = 5.into();
+    fs::write(&path, state.to_string()).unwrap();
+    // Still the same boot: the machine did not go down.
+    fs::write(machine.file("closed"), "").unwrap();
+    assert!(matches!(machine.restart(), RestartOutcome::Waiting { .. }));
+    assert_eq!(restart::load(&cfg).unwrap().since, 5);
+}
