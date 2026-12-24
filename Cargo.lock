@@ -216,7 +216,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf.git?branch=main#d29b241e1e2f9d75eda37c595b2fad9c9dc0d7e7"
+source = "git+https://git.corbet.ch/corbet-forge/cidf.git?branch=main#2dc78979d5cb700c74f97b1130321ab175467c60"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -230,12 +230,12 @@ dependencies = [
 [[package]]
 name = "cidk"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidk.git?branch=main#03590d88457364132ab01b11d3381edf7600ecf6"
+source = "git+https://git.corbet.ch/corbet-forge/cidk.git?branch=main#c691ce7a0559330eb166b8f29778b4a251e48a76"
 
 [[package]]
 name = "cidr"
 version = "0.1.7"
-source = "git+https://git.corbet.ch/corbet-forge/cidr.git?branch=main#bf35039212bc6d887904a6617681b8cd07edc659"
+source = "git+https://git.corbet.ch/corbet-forge/cidr.git?branch=main#1858af1b5e5687ce0825cfbfb35ba6c7586bcd0f"
 dependencies = [
  "anyhow",
  "cidf",
