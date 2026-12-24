@@ -322,95 +322,6 @@ impl RunLock {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    fn cfg(dir: &std::path::Path) -> ReceiverConfig {
-        serde_json::from_value(serde_json::json!({
-            "manifest": { "url": "https://example.org/m.json", "publicKey": "k" },
-            "plane": { "name": "nixos", "backend": "nixos" },
-            "stateDirectory": dir,
-            "activation": { "activate": "/bin/true", "currentPath": "/bin/true" }
-        }))
-        .expect("config")
-    }
-
-    fn tmpdir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nixdeploy-transition-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn a_journal_round_trips_and_a_missing_one_is_none() {
-        let dir = tmpdir("roundtrip");
-        let cfg = cfg(&dir);
-        assert_eq!(load(&cfg).unwrap(), None);
-        let mut journal = Journal::intent(
-            &cfg,
-            "/nix/store/t",
-            "/nix/store/p",
-            Some("sha256:x".into()),
-            10,
-        );
-        journal.expected_mounts = vec!["/data".into()];
-        journal.must_return = vec!["db.service".into()];
-        store(&cfg, &mut journal, 11).unwrap();
-        let read = load(&cfg).unwrap().expect("journal");
-        assert_eq!(read, journal);
-        assert_eq!(read.updated_at, 11);
-        assert!(read.phase.is_unfinished());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_journal_of_another_plane_or_version_is_an_error_not_a_guess() {
-        let dir = tmpdir("foreign");
-        let cfg = cfg(&dir);
-        let mut journal = Journal::intent(&cfg, "/nix/store/t", "/nix/store/p", None, 10);
-        journal.plane = "home-manager".into();
-        fs::write(journal_path(&cfg), serde_json::to_vec(&journal).unwrap()).unwrap();
-        assert!(load(&cfg).unwrap_err().contains("belongs to plane"));
-        journal.plane = "nixos".into();
-        journal.version = 99;
-        fs::write(journal_path(&cfg), serde_json::to_vec(&journal).unwrap()).unwrap();
-        assert!(load(&cfg).unwrap_err().contains("unsupported"));
-        fs::write(journal_path(&cfg), b"not json").unwrap();
-        assert!(load(&cfg).is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_run_lock_makes_a_second_run_wait_for_the_first() {
-        let dir = tmpdir("lock");
-        let cfg = std::sync::Arc::new(cfg(&dir));
-        let first = RunLock::acquire(&cfg).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let other = cfg.clone();
-        let waiter = std::thread::spawn(move || {
-            let _second = RunLock::acquire(&other).unwrap();
-            tx.send(()).unwrap();
-        });
-        assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "the second run must wait while the first holds the lock"
-        );
-        drop(first);
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("the second run proceeds once released");
-        waiter.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
-
 /// What a closure declares about its own transition in its shipped receiver config
 /// (`nixdeploy.receiver.transition`). It lives IN THE CLOSURE, so it is covered by the closure
 /// the release signs and travels with it into every later publication that names it; a promotion
@@ -539,4 +450,93 @@ pub fn store_floor(
                 e
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn cfg(dir: &std::path::Path) -> ReceiverConfig {
+        serde_json::from_value(serde_json::json!({
+            "manifest": { "url": "https://example.org/m.json", "publicKey": "k" },
+            "plane": { "name": "nixos", "backend": "nixos" },
+            "stateDirectory": dir,
+            "activation": { "activate": "/bin/true", "currentPath": "/bin/true" }
+        }))
+        .expect("config")
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nixdeploy-transition-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_journal_round_trips_and_a_missing_one_is_none() {
+        let dir = tmpdir("roundtrip");
+        let cfg = cfg(&dir);
+        assert_eq!(load(&cfg).unwrap(), None);
+        let mut journal = Journal::intent(
+            &cfg,
+            "/nix/store/t",
+            "/nix/store/p",
+            Some("sha256:x".into()),
+            10,
+        );
+        journal.expected_mounts = vec!["/data".into()];
+        journal.must_return = vec!["db.service".into()];
+        store(&cfg, &mut journal, 11).unwrap();
+        let read = load(&cfg).unwrap().expect("journal");
+        assert_eq!(read, journal);
+        assert_eq!(read.updated_at, 11);
+        assert!(read.phase.is_unfinished());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_journal_of_another_plane_or_version_is_an_error_not_a_guess() {
+        let dir = tmpdir("foreign");
+        let cfg = cfg(&dir);
+        let mut journal = Journal::intent(&cfg, "/nix/store/t", "/nix/store/p", None, 10);
+        journal.plane = "home-manager".into();
+        fs::write(journal_path(&cfg), serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert!(load(&cfg).unwrap_err().contains("belongs to plane"));
+        journal.plane = "nixos".into();
+        journal.version = 99;
+        fs::write(journal_path(&cfg), serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert!(load(&cfg).unwrap_err().contains("unsupported"));
+        fs::write(journal_path(&cfg), b"not json").unwrap();
+        assert!(load(&cfg).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_run_lock_makes_a_second_run_wait_for_the_first() {
+        let dir = tmpdir("lock");
+        let cfg = std::sync::Arc::new(cfg(&dir));
+        let first = RunLock::acquire(&cfg).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let other = cfg.clone();
+        let waiter = std::thread::spawn(move || {
+            let _second = RunLock::acquire(&other).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the second run must wait while the first holds the lock"
+        );
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the second run proceeds once released");
+        waiter.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
