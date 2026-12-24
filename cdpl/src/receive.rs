@@ -276,6 +276,10 @@ struct ConvergedState {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_revision: Option<String>,
     recorded_at: u64,
+    /// The version of the receiver that made this record: of the program that ran, which can be
+    /// older than the one its unit names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiver_version: Option<String>,
     /// Present when this target became active only through the retry of a failed activation, and
     /// kept by every already-current run of the same target: a host that always needs the retry
     /// must not look like one that converges cleanly (metrics read it).
@@ -1405,6 +1409,7 @@ fn record_converged(cfg: &ReceiverConfig, env: &dyn Env, facts: &ConvergedFacts,
         source_repository: facts.source_repository.clone(),
         source_revision: facts.source_revision.clone(),
         recorded_at: env.now_unix(),
+        receiver_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         converged_after_retry,
         verified: facts.verified.clone(),
     };

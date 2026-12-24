@@ -227,7 +227,8 @@ fn watch_main(args: &[String]) -> ExitCode {
     // `watch` reads the same config file `receive` does (its `notify.url` names the channel),
     // so there is one rendered file and one place a plane's policy lives.
     let config_path = receive::parse_args(args);
-    watch::run(&config_path)
+    watch::run(&config_path);
+    ExitCode::SUCCESS
 }
 
 fn switch_main(args: &[String]) -> ExitCode {

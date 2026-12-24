@@ -9,7 +9,7 @@
 #
 # Positional arguments:
 #   HOST          Host label value (e.g. hostname).
-#   ROOT          Root filesystem path containing var/lib/nixdeploy and etc/systemd/system.
+#   ROOT          Root filesystem path containing var/lib/nixdeploy.
 #   PLANE         Deployment plane name (e.g. nixos, system-manager).
 #   STATEFILE     Path to JSON state file persisted across runs to cache manifest fetches.
 #   OUTPUT        Destination path for the Prometheus textfile output (atomically replaced).
@@ -51,20 +51,10 @@ if [ -n "$cid" ] && [ "$cid" = "$pub_id" ]; then
 fi
 rejected=0
 [ -e "$root/var/lib/nixdeploy/rejected-target-$plane.json" ] && rejected=1
-# The receiver binary version this rootfs runs: named by the receiver unit's ExecStart (.../nixdeploy-<version>/bin/nixdeploy receive ...). The converged record carries no binary version (its `version` is the record schema), so the unit file in this rootfs is the only source the writer has. Only the plane's own unit is read (nixos and system-manager both render /etc/systemd/system/nixdeploy-receiver.service; the home-manager plane renders a user unit under a home this writer is never pointed at, and those planes carry no writer). No readable unit, or an ExecStart without a versioned store path: no series, and the version rule stays silent for this plane (ReceiverUnverified covers a host that stops reporting altogether).
-receiverVersion=""
-unitFile=$root/etc/systemd/system/nixdeploy-receiver.service
-if [ -r "$unitFile" ]; then
-  while IFS= read -r line; do
-    case "$line" in
-      ExecStart=*"nixdeploy-"*"/bin/nixdeploy "*|ExecStart=*"nixdeploy-"*"/bin/nixdeploy")
-        rest=${line#*nixdeploy-}
-        receiverVersion=${rest%%/*}
-        break
-        ;;
-    esac
-  done < "$unitFile"
-fi
+# The version of the receiver that ran, as it wrote it into its record (`receiverVersion`). Not the unit file's: a
+# long-running watcher goes on with its old binary after the unit names a new one. A record without it was made by a
+# receiver older than 0.3.2: `unknown`, which differs from every pinned version.
+receiverVersion=$(jq -r '.receiverVersion // "unknown"' "$converged")
 case "$receiverVersion" in
   *[!0-9A-Za-z._-]*|"") receiverVersion="" ;;
 esac
@@ -98,7 +88,7 @@ l="host=\"$host\",plane=\"$plane\""
   echo "# TYPE nixdeploy_latest_published_timestamp_seconds gauge"
   echo "nixdeploy_latest_published_timestamp_seconds{host=\"$host\"} $pub_at"
   if [ -n "$receiverVersion" ]; then
-    echo "# HELP nixdeploy_receiver_version_info The receiver binary version this host runs (from its receiver unit's ExecStart): 1 per version, so a version other than the pinned one is an old receiver."
+    echo "# HELP nixdeploy_receiver_version_info The version of the receiver that made this host's last record, unknown before 0.3.2: 1 per version, so a version other than the pinned one is an old receiver."
     echo "# TYPE nixdeploy_receiver_version_info gauge"
     echo "nixdeploy_receiver_version_info{$l,version=\"$receiverVersion\"} 1"
   fi

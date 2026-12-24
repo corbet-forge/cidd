@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2
+
+- `watch`: the watcher takes a new release by itself. After every finished run it asks systemd what its unit starts, and when that is another binary or config than at its own start, it ends with 0 and `Restart=always` starts the new one. It never ends during a run. A switch does not restart it, so until now it went on with the old binary and the old config. Needs `systemctl` on the unit's `PATH`; without an answer it says so and stays.
+- receiver: `converged-<plane>.json` has `receiverVersion`, the version of the program that made the record. The metrics writer (`contrib/metrics/nixdeploy-metrics.sh`) takes `nixdeploy_receiver_version_info` from it, not from the unit file; a record of an older receiver reads `unknown`.
+
 ## 0.3.1
 
 - receiver: after a start that failed on a machine without boot counting (no `restart.confirmed`), the system somebody chose instead becomes the next boot (`activation.installForBoot`) as soon as it has passed its own gate; the loader kept the failed one, and the next power cut would have started it again. A write that fails is tried again in the next run (`loaderHolds` in `restart-<plane>.json`).

@@ -43,26 +43,26 @@ run_writer() {
   MANIFEST_URL="$url" "$bin" testhost "$root" nixos "$root/state/state.json" "$root/out.prom"
 }
 
-# 1. Versioned receiver unit (0.2.0) + contract verdict with two notes.
+# 1. A record that names its receiver, under a unit that names a newer one (a watcher not restarted yet), + contract
+# verdict with two notes.
 w="$tmp/case1-versioned-notes"; fixture "$w"
 mkdir -p "$w/etc/systemd/system"
-printf '%s\n' '[Service]' 'ExecStart=/nix/store/65z2cqq3zdaxf6j5znmzcfk9ivg9f230-nixdeploy-0.2.0/bin/nixdeploy receive -config /nix/store/abc-nixdeploy-config.json' > "$w/etc/systemd/system/nixdeploy-receiver.service"
+printf '%s\n' '[Service]' 'ExecStart=/nix/store/65z2cqq3zdaxf6j5znmzcfk9ivg9f230-nixdeploy-0.4.0/bin/nixdeploy receive -config /nix/store/abc-nixdeploy-config.json' > "$w/etc/systemd/system/nixdeploy-receiver.service"
+printf '%s\n' '{"version":1,"plane":"nixos","target":"/nix/store/00000000000000000000000000000000-system","deploymentSetId":"sha256:aa","recordedAt":1700000000,"receiverVersion":"0.3.2"}' > "$w/var/lib/nixdeploy/converged-nixos.json"
 printf '%s\n' '{"version":1,"plane":"nixos","target":"/nix/store/65z2cqq3zdaxf6j5znmzcfk9ivg9f230-nixdeploy-0.2.0","recordedAt":1700000060,"fatal":[],"unavailable":[],"notes":["first","second"]}' > "$w/var/lib/nixdeploy/contract-nixos.json"
 run_writer "$w"
-grep -Fq 'nixdeploy_receiver_version_info{host="testhost",plane="nixos",version="0.2.0"} 1' "$w/out.prom" || fail "version_info for 0.2.0 missing"
+grep -Fq 'nixdeploy_receiver_version_info{host="testhost",plane="nixos",version="0.3.2"} 1' "$w/out.prom" || fail "version_info does not name the receiver that ran"
 grep -Fq 'nixdeploy_contract_notes{host="testhost",plane="nixos"} 2' "$w/out.prom" || fail "contract_notes 2 missing"
 grep -Fq 'nixdeploy_receiver_recorded_timestamp_seconds{host="testhost",plane="nixos"} 1700000000' "$w/out.prom" || fail "the recorded reading changed"
 grep -Fq 'nixdeploy_converged_timestamp_seconds{host="testhost",plane="nixos"} 1700000500' "$w/out.prom" || fail "converged timestamp did not use deterministic clock"
-echo "ok: versioned unit + two contract notes -> version_info 0.2.0, contract_notes 2"
+echo "ok: a record of 0.3.2 under a newer unit + two contract notes -> version_info 0.3.2, contract_notes 2"
 
-# 2. Versioned receiver unit (0.1.0) + no contract verdict.
+# 2. A record without a receiver version + no contract verdict.
 w="$tmp/case2-no-contract"; fixture "$w"
-mkdir -p "$w/etc/systemd/system"
-printf '%s\n' 'ExecStart=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixdeploy-0.1.0/bin/nixdeploy receive -config /nix/store/abc-nixdeploy-config.json' > "$w/etc/systemd/system/nixdeploy-receiver.service"
 run_writer "$w"
-grep -Fq 'nixdeploy_receiver_version_info{host="testhost",plane="nixos",version="0.1.0"} 1' "$w/out.prom" || fail "version_info for 0.1.0 missing"
+grep -Fq 'nixdeploy_receiver_version_info{host="testhost",plane="nixos",version="unknown"} 1' "$w/out.prom" || fail "a record without a version should read unknown"
 if grep -Fq 'nixdeploy_contract_notes' "$w/out.prom"; then fail "contract_notes appeared without a contract verdict"; fi
-echo "ok: no contract verdict -> no contract_notes series, version_info still emitted"
+echo "ok: no contract verdict -> no contract_notes series, version_info unknown for an old record"
 
 # 3. Clean contract verdict (notes: []).
 w="$tmp/case3-clean-contract"; fixture "$w"
@@ -71,18 +71,13 @@ run_writer "$w"
 grep -Fq 'nixdeploy_contract_notes{host="testhost",plane="nixos"} 0' "$w/out.prom" || fail "clean contract should read contract_notes 0"
 echo "ok: clean contract verdict -> contract_notes 0"
 
-# 4. Unversioned receiver unit and absent unit.
-w="$tmp/case4-unversioned-absent"; fixture "$w"
-mkdir -p "$w/etc/systemd/system"
-printf '%s\n' 'ExecStart=/usr/bin/nixdeploy receive -config /nix/store/abc-nixdeploy-config.json' > "$w/etc/systemd/system/nixdeploy-receiver.service"
+# 4. A version that is no label value.
+w="$tmp/case4-bad-version"; fixture "$w"
+printf '%s\n' '{"version":1,"plane":"nixos","target":"/nix/store/00000000000000000000000000000000-system","recordedAt":1700000000,"receiverVersion":"0.3\"}"}' > "$w/var/lib/nixdeploy/converged-nixos.json"
 run_writer "$w"
-if grep -Fq 'nixdeploy_receiver_version_info' "$w/out.prom"; then fail "version_info appeared for an unversioned unit"; fi
+if grep -Fq 'nixdeploy_receiver_version_info' "$w/out.prom"; then fail "version_info appeared for a bad version"; fi
 grep -Fq 'nixdeploy_converged_current{host="testhost",plane="nixos"} 0' "$w/out.prom" || fail "the converged readings vanished"
-rm "$w/etc/systemd/system/nixdeploy-receiver.service"
-run_writer "$w"
-if grep -Fq 'nixdeploy_receiver_version_info' "$w/out.prom"; then fail "version_info appeared with no unit file"; fi
-grep -Fq 'nixdeploy_converged_current{host="testhost",plane="nixos"} 0' "$w/out.prom" || fail "the converged readings vanished with absent unit"
-echo "ok: unversioned or absent unit -> no version_info, writer still succeeds"
+echo "ok: a version that is no label value -> no version_info, writer still succeeds"
 
 # 5. Unreadable contract verdict (not json).
 w="$tmp/case5-bad-contract"; fixture "$w"
