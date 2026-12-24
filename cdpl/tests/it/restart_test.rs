@@ -782,20 +782,52 @@ fn without_a_way_back_a_kernel_that_failed_here_is_not_taken_again() {
 #[test]
 fn a_failed_kernel_that_was_started_by_hand_is_taken_again_and_leaves_the_list() {
     let no_counting = serde_json::json!({"command": "true", "armed": "true"});
+    let refused = |outcome: &Outcome| {
+        matches!(outcome, Outcome::Failed { stage: Stage::Compatibility, detail }
+            if detail.contains("did not start here before"))
+    };
     for (restart, tag) in [(serde_json::Value::Null, "never"), (no_counting, "armed")] {
-        let mut machine =
-            a_failed_kernel_is_published_again(&format!("failed-kernel-by-hand-{tag}"), restart);
-        inhibit(&machine, 0);
-        machine.env.present.insert(NEW_PATH.to_string());
-        machine.boot("third", NEW_PATH);
-        let outcome = machine.receive();
-        assert!(
-            matches!(outcome, Outcome::Converged { .. }),
-            "{tag}: {outcome:?}"
-        );
-        assert_eq!(machine.fixture.current_path(), NEWER);
-        assert!(record(&machine).failed_kernels.is_empty(), "{tag}");
-        assert_eq!(machine.phase(), None, "{tag}");
+        for code in [0, 10] {
+            let tag = format!("failed-kernel-by-hand-{tag}-{code}");
+            let mut machine = a_failed_kernel_is_published_again(&tag, restart.clone());
+            machine.env.present.insert(NEW_PATH.to_string());
+
+            // It runs, but no run passes: the kernel stays on the list.
+            machine.boot("third", NEW_PATH);
+            inhibit(&machine, 1);
+            let outcome = machine.receive();
+            assert!(matches!(outcome, Outcome::Failed { .. }), "{tag}");
+            assert!(!refused(&outcome), "{tag}: {outcome:?}");
+            assert_eq!(record(&machine).failed_kernels.len(), 1, "{tag}");
+
+            // Another kernel runs again: refused as before.
+            machine.boot("fourth", OLD_PATH);
+            inhibit(&machine, code);
+            let outcome = machine.receive();
+            assert!(refused(&outcome), "{tag}: {outcome:?}");
+            assert_eq!(installs(&machine), vec![NEW_PATH], "{tag}");
+
+            machine.boot("fifth", NEW_PATH);
+            if code == 10 {
+                assert_eq!(machine.receive(), WAITING, "{tag}");
+                assert_eq!(installs(&machine), vec![NEW_PATH, NEWER], "{tag}");
+                machine.boot("sixth", NEWER);
+                assert!(matches!(machine.receive(), Outcome::AlreadyCurrent { .. }));
+            } else {
+                let outcome = machine.receive();
+                assert!(
+                    matches!(outcome, Outcome::Converged { .. }),
+                    "{tag}: {outcome:?}"
+                );
+            }
+            assert_eq!(machine.fixture.current_path(), NEWER, "{tag}");
+            assert!(record(&machine).failed_kernels.is_empty(), "{tag}");
+            let phase = machine.phase();
+            assert!(
+                matches!(phase, None | Some(RestartPhase::StartVerified)),
+                "{tag}: {phase:?}"
+            );
+        }
     }
 }
 
