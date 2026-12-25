@@ -1,7 +1,7 @@
 //! A secret held in memory. Its `Debug` and `Display` always print `[redacted]`.
 //!
-//! File and environment reading is delegated to the shared `cidk::leaf` reader in
-//! [`cidk::leaf::Mode::ModeChecked`]: one trailing newline (then one `\r`) is removed, and a file
+//! File and environment reading is delegated to the shared `cfrgl::leaf` reader in
+//! [`cfrgl::leaf::Mode::ModeChecked`]: one trailing newline (then one `\r`) is removed, and a file
 //! accessible by group or others is refused.
 
 use crate::{Error, Result};
@@ -16,23 +16,23 @@ pub const FORGE_TOKEN_VAR: &str = "CIDD_FORGE_TOKEN";
 /// Test and development fallback only: the package-write token as an environment variable.
 pub const PACKAGE_TOKEN_VAR: &str = "CIDD_PACKAGE_TOKEN";
 /// The credentials directory a systemd unit provides (`LoadCredential=`, `ImportCredential=`).
-pub const CREDENTIALS_DIRECTORY_VAR: &str = cidk::leaf::CREDENTIALS_DIRECTORY_VAR;
+pub const CREDENTIALS_DIRECTORY_VAR: &str = cfrgl::leaf::CREDENTIALS_DIRECTORY_VAR;
 /// The Cloudflare API token, a file of the credentials directory.
-pub const CLOUDFLARE_TOKEN_FILE: &str = cidk::leaf::names::CLOUDFLARE_TOKEN;
+pub const CLOUDFLARE_TOKEN_FILE: &str = cfrgl::leaf::names::CLOUDFLARE_TOKEN;
 /// The forge token that reads the repository and the release and sets commit statuses.
-pub const FORGE_TOKEN_FILE: &str = cidk::leaf::names::FORGE_TOKEN;
+pub const FORGE_TOKEN_FILE: &str = cfrgl::leaf::names::FORGE_TOKEN;
 /// The forge token that may write generic packages (the journal). When absent, the forge token is used.
-pub const PACKAGE_TOKEN_FILE: &str = cidk::leaf::names::PACKAGE_TOKEN;
+pub const PACKAGE_TOKEN_FILE: &str = cfrgl::leaf::names::PACKAGE_TOKEN;
 /// The SSH command (read-only fetch key, pinned host keys) that `ccid`'s job runtime sets for the job.
 pub const SSH_COMMAND_VAR: &str = "GIT_SSH_COMMAND";
 
 /// A credential value. It is never printed through `Debug`, `Display` or serialization.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Secret(cidk::leaf::Secret);
+pub struct Secret(cfrgl::leaf::Secret);
 
 impl Secret {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(cidk::leaf::Secret::new(value))
+        Self(cfrgl::leaf::Secret::new(value))
     }
 
     pub fn expose(&self) -> &str {
@@ -53,8 +53,8 @@ impl Secret {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        cidk::leaf::Directory::in_dir(parent)
-            .read(&file_name.to_string_lossy(), cidk::leaf::Mode::ModeChecked)
+        cfrgl::leaf::Directory::in_dir(parent)
+            .read(&file_name.to_string_lossy(), cfrgl::leaf::Mode::ModeChecked)
             .map(Self)
             .map_err(|e| Error::Secret(e.to_string()))
     }
@@ -62,7 +62,7 @@ impl Secret {
     /// Read a credential from the environment variable `name`. An unset, empty or non-UTF-8 variable is refused;
     /// the error names the variable, never its value.
     pub fn from_env(name: &str) -> Result<Self> {
-        cidk::leaf::secret_from_env(name)
+        cfrgl::leaf::secret_from_env(name)
             .map(Self)
             .map_err(|e| Error::Secret(e.to_string()))
     }
@@ -115,7 +115,7 @@ pub enum TokenSource {
 impl TokenSource {
     /// The directory given, else `$CREDENTIALS_DIRECTORY`, else the environment.
     pub fn resolve(directory: Option<std::path::PathBuf>) -> Self {
-        match cidk::leaf::Directory::resolve(directory.as_deref()) {
+        match cfrgl::leaf::Directory::resolve(directory.as_deref()) {
             Ok(dir) => TokenSource::Directory(dir.as_path().to_path_buf()),
             Err(_) => TokenSource::Environment,
         }
@@ -124,8 +124,8 @@ impl TokenSource {
     /// Open one credential now.
     pub fn open(&self, credential: Credential) -> Result<Secret> {
         match self {
-            TokenSource::Directory(directory) => cidk::leaf::Directory::in_dir(directory)
-                .read(credential.file(), cidk::leaf::Mode::ModeChecked)
+            TokenSource::Directory(directory) => cfrgl::leaf::Directory::in_dir(directory)
+                .read(credential.file(), cfrgl::leaf::Mode::ModeChecked)
                 .map(Secret)
                 .map_err(|e| Error::Secret(e.to_string())),
             TokenSource::Environment => Secret::from_env(credential.variable()),
@@ -136,13 +136,13 @@ impl TokenSource {
     pub fn open_package(&self) -> Result<Secret> {
         match self {
             TokenSource::Directory(directory) => {
-                match cidk::leaf::Directory::in_dir(directory)
-                    .read(PACKAGE_TOKEN_FILE, cidk::leaf::Mode::ModeChecked)
+                match cfrgl::leaf::Directory::in_dir(directory)
+                    .read(PACKAGE_TOKEN_FILE, cfrgl::leaf::Mode::ModeChecked)
                 {
                     Ok(secret) => Ok(Secret(secret)),
                     // Fall back to the forge token only when the file is absent: a file that is there but cannot be
                     // read or is too open is an error, not a reason to use another credential.
-                    Err(cidk::leaf::ReadError::Absent { .. }) => self.open(Credential::Forge),
+                    Err(cfrgl::leaf::ReadError::Absent { .. }) => self.open(Credential::Forge),
                     Err(err) => Err(Error::Secret(err.to_string())),
                 }
             }
