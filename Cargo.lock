@@ -190,6 +190,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cfrgl"
+version = "0.5.5"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#bc787663ba0e7ef6c7d3914e4b6bb94b98580fcd"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "cidd"
 version = "0.1.0"
 dependencies = [
@@ -216,7 +224,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf.git?branch=main#2dc78979d5cb700c74f97b1130321ab175467c60"
+source = "git+https://git.corbet.ch/corbet-forge/cidf.git?branch=main#dde17c3e643733527af9ba64af860b0eedf075c7"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -230,12 +238,15 @@ dependencies = [
 [[package]]
 name = "cidk"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidk.git?branch=main#c691ce7a0559330eb166b8f29778b4a251e48a76"
+source = "git+https://git.corbet.ch/corbet-forge/cidk.git?branch=main#4d998c49b5cf4088722f091a1edb8f0b267fe2eb"
+dependencies = [
+ "cfrgl",
+]
 
 [[package]]
 name = "cidr"
-version = "0.1.7"
-source = "git+https://git.corbet.ch/corbet-forge/cidr.git?branch=main#1858af1b5e5687ce0825cfbfb35ba6c7586bcd0f"
+version = "0.1.8"
+source = "git+https://git.corbet.ch/corbet-forge/cidr.git?branch=main#3483d020b60843f2ace5ac7164857f5aacdcbc88"
 dependencies = [
  "anyhow",
  "cidf",
@@ -243,7 +254,9 @@ dependencies = [
  "clap",
  "flate2",
  "hex",
+ "lzma-rust2",
  "pinfile",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -825,11 +838,12 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.107"
+version = "0.3.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+checksum = "33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849"
 dependencies = [
  "cfg-if",
+ "tokio",
  "wasm-bindgen",
 ]
 
@@ -856,6 +870,15 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2 0.11.3",
+]
 
 [[package]]
 name = "memchr"
@@ -921,9 +944,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pin-project-lite"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
 name = "pinfile"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#aae407c850c359b06bdcced5457e442c8a6a5aaa"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#bc787663ba0e7ef6c7d3914e4b6bb94b98580fcd"
 
 [[package]]
 name = "pkg-config"
@@ -1087,6 +1116,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "same-file"
@@ -1423,6 +1461,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio"
+version = "1.55.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+dependencies = [
+ "pin-project-lite",
+]
+
+[[package]]
 name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1460,6 +1507,12 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"
@@ -1590,9 +1643,9 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
+checksum = "18e5f814917065b8ddd19846d13f505774b4a5467eecb0bbe8d4b09212855868"
 dependencies = [
  "cfg-if",
  "rustversion",
@@ -1602,9 +1655,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
+checksum = "d872aa2e0562d356030319721e531a8ed7d9a5993665fdbec34164f39b91b1a8"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -1612,9 +1665,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
+checksum = "7ee02243e690d838d8614750216a99a50c90d06273916bfe0fc863c708b95fe1"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -1625,9 +1678,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
+checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
 dependencies = [
  "unicode-ident",
 ]
