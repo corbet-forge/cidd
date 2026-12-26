@@ -220,6 +220,17 @@ impl Lease {
     }
 }
 
+impl Lease {
+    /// Whether the lease is still the one this run took: a contender that judged it stale may have renamed it away.
+    pub fn still_owned(&self) -> Result<(), String> {
+        if read_owner(&self.path).as_deref() == Some(self.owner.as_str()) {
+            Ok(())
+        } else {
+            Err("fleet cache lock: ownership lost".into())
+        }
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some((stop, beat)) = self.heartbeat.take() {

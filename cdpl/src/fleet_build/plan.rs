@@ -64,9 +64,9 @@ pub fn retention_names(plan: &serde_json::Value) -> Result<Vec<String>, String> 
 
 #[derive(Debug, Default)]
 pub struct Plans {
-    realization: Vec<(String, String, String)>,
+    pub(super) realization: Vec<(String, String, String)>,
     publication: Vec<String>,
-    retention: Vec<(String, String)>,
+    pub(super) retention: Vec<(String, String)>,
 }
 
 /// One machine plane of the publication plan.

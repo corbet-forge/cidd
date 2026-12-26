@@ -3,6 +3,8 @@
 //! Which machines, planes and packages exist is the caller's: nothing here names one.
 
 pub mod freshness;
+pub mod nocompile;
 pub mod plan;
+pub mod realize;
 pub mod records;
 pub mod select;
