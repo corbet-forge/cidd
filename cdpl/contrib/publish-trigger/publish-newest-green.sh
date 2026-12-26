@@ -16,8 +16,14 @@ SYSTEMCTL=${SYSTEMCTL:-/run/current-system/sw/bin/systemctl}
 script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 . "$script_dir/../publish-phases/fleet-source-current.sh"
 api="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY"
-get_repo() { curl -fsS --max-time 30 -H "Authorization: token $FORGE_TOKEN" "$GITHUB_SERVER_URL/api/v1/repos/$1/$2"; }
-get() { curl -fsS --max-time 30 -H "Authorization: token $FORGE_TOKEN" "$api/$1"; }
+# The token goes to curl on stdin and to git in its environment: an argument is readable by every process of the machine.
+authorized() { printf 'Authorization: token %s\n' "$FORGE_TOKEN" | curl -fsS --max-time 30 -H @- "$1"; }
+get_repo() { authorized "$GITHUB_SERVER_URL/api/v1/repos/$1/$2"; }
+get() { authorized "$api/$1"; }
+# git with the token and without any other configured rewrite or header
+fetch_from_forge() {
+  GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: token $FORGE_TOKEN" git fetch "$@"
+}
 event="${GITHUB_EVENT_NAME:-workflow_dispatch}"
 
 ctx_state() { # <statuses json> <context>
@@ -58,13 +64,13 @@ unshallow=
 [ "$(git rev-parse --is-shallow-repository)" != true ] || unshallow=--unshallow
 # shellcheck disable=SC2086
 git fetch --quiet $unshallow origin "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null \
-  || GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 git -c "http.extraHeader=Authorization: token $FORGE_TOKEN" fetch --quiet $unshallow origin "+refs/heads/main:refs/remotes/origin/main"
+  || fetch_from_forge --quiet $unshallow origin "+refs/heads/main:refs/remotes/origin/main"
 # The first fetch may read a nearby copy (a runner's GIT_CONFIG_SYSTEM can rewrite the forge URLs to it), a push mirror that can lag a landing: it succeeds with a stale main and lacks the commit
 # the forge API just named (seen once: the job ran seconds after a landing, started no unit, and nothing ran after it). Ask the forge itself; when even it lacks the commit the
 # run FAILS, because "the next run picks it up" is false when no other run is coming.
 if ! git cat-file -e "$target^{commit}" 2>/dev/null; then
   echo "the green commit $target is not in the history fetched from the nearby copy (lagging mirror): asking the forge directly"
-  GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 git -c "http.extraHeader=Authorization: token $FORGE_TOKEN" fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main" || true
+  fetch_from_forge --quiet origin "+refs/heads/main:refs/remotes/origin/main" || true
   git cat-file -e "$target^{commit}" 2>/dev/null || { echo "ERROR: the green commit $target is not on the forge's main either" >&2; exit 1; }
 fi
 published=$(curl -fsS --max-time 30 "$FLEET_POINTER_URL" | jq -r .payload | base64 -d \

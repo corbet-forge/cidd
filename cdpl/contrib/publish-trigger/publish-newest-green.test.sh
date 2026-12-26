@@ -24,6 +24,7 @@ git -C "$tmp/w" push -q "$tmp/forge.git" main; git -C "$tmp/w" remote add origin
 mkdir "$tmp/bin"
 cat > "$tmp/bin/curl" <<EOF
 #!/bin/sh
+case "\$*" in *token-not-for-argv*) echo "\$*" >> "$tmp/leaked" ;; esac
 for u; do :; done
 case \$u in
   *org/workloads/commits*) printf '[{"commit":{"message":"render\\\\n\\\\nRendered-From: infra@%s"}}]' "\${RENDERED:-$A}" ;;
@@ -56,7 +57,7 @@ export FLEET_POINTER_URL=https://rollout.example.org/nixdeploy/stable.json FLEET
 export FLEET_BUILD_INPUTS="flake.nix flake.lock hosts modules" FLEET_RENDER_INPUTS="flake.nix flake.lock hosts modules gitops/rendered"
 pub() { # pub PUBLISHED [EVENT]: the script in the checkout, as the unit starts it (sh, a push event unless named), its output
   (cd "$tmp/w" && env PATH="$tmp/bin:${UNIT_PATH:-$PATH}" PUBLISHED="$1" GITHUB_EVENT_NAME="${2:-push}" GITHUB_SERVER_URL=https://forge.example \
-    GITHUB_REPOSITORY=org/infra FORGE_TOKEN=t sh scripts/forgejo/publish-newest-green.sh 2>&1)
+    GITHUB_REPOSITORY=org/infra FORGE_TOKEN=token-not-for-argv sh scripts/forgejo/publish-newest-green.sh 2>&1)
 }
 for v in FLEET_POINTER_URL FLEET_RENDERED_REPO FLEET_BUILD_INPUTS FLEET_RENDER_INPUTS; do
   if out=$(unset "$v"; pub "$B") || ! grep -q "$v" <<< "$out"; then no "a run without $v was not refused: $out"; fi
@@ -110,5 +111,6 @@ expect "ccid gate, history red"
 out=$(env "${ccid_env[@]}" bash -c "$(declare -f pub); tmp=$tmp; pub $A") || no "ccid gate, only the old pair is green: exit $?: $out"
 grep -q "nothing to publish" <<< "$out" || no "the old pair's statuses must not stand in for the ccid gate: $out"
 expect "ccid gate, only the old pair green"
+[ ! -e "$tmp/leaked" ] || no "the token was given to curl as an argument"
 [ "$fail" = 0 ] && echo "publish-newest-green: all tests passed"
 exit "$fail"
