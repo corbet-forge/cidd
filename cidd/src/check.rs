@@ -169,9 +169,6 @@ pub fn check_repo(repo_root: &Path) -> Result<CheckReport> {
                     }
                 }
             }
-
-            // 6. migrations.
-            problems.extend(check_migrations(repo_root, target));
         }
     }
 
@@ -367,15 +364,6 @@ fn check_assets_dir(root: &Path, relative: &Path, target: &Target, problems: &mu
     }
 }
 
-/// TODO: check `[[target.migration]]` once the declaration schema gains it.
-///
-/// The schema gains `[[target.migration]]` later: each entry names a migration
-/// file that must exist and records its sha256. The current schema has no
-/// migrations, so there is nothing to check yet.
-pub fn check_migrations(_repo_root: &Path, _target: &Target) -> Vec<String> {
-    Vec::new()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +467,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Delivery runs no migrations, so a declaration of one must not pass as if it were checked.
+    #[test]
+    fn check_refuses_a_declared_migration() {
+        let _guard = test_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let node = tree(tmp.path(), r#","compatibility_date":"2026-12-01""#);
+        std::env::set_var("CIDR_NODE", &node);
+        let path = tmp.path().join(".ci/delivery.toml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("\n[[target.migration]]\nfile = \"0001.sql\"\n");
+        fs::write(&path, text).unwrap();
+        let report = check_repo(tmp.path()).unwrap();
+        assert!(
+            report.problems.iter().any(|p| p.contains("migration")),
+            "{:?}",
+            report.problems
+        );
     }
 
     #[test]
