@@ -65,8 +65,6 @@ printf 'helper\n' >"$src/configs/helper/kustomization.yaml"
   printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: argocd-gpg-keys-cm\ndata:\n'
   printf '  %s: |\n' "${OWNER:24}"; armored "$OWNER"
   printf '  %s: |\n' "${CI:24}"; armored "$CI"
-  printf -- '---\napiVersion: argoproj.io/v1alpha1\nkind: AppProject\nspec:\n  sourceIntegrity:\n    git:\n      policies:\n'
-  printf '      - repos:\n        - url: file:///workloads\n        gpg:\n          mode: strict\n          keys:\n          - %s\n          - %s\n' "$CI" "$OWNER"
 } >"$src/kubernetes/flux/source-integrity.yaml"
 git -C "$src" init -q
 render() { # render <n>: a new render in the infra checkout, committed
@@ -188,6 +186,29 @@ done
 if WORKLOADS_URL=ssh://git@git.example.org/org/workloads.git WORKLOADS_DEPLOY_KEY_FILE=$tmp/ci.key bash "$rtw" "$src" >"$tmp/nohost.log" 2>&1 \
   || ! grep -q WORKLOADS_SSH_HOST_KEY "$tmp/nohost.log"; then bad "an ssh URL without a host key was not refused"; sed 's/^/        /' "$tmp/nohost.log"
 else ok "an ssh URL without a host key: refused"; fi
+
+# 6b. a message that only names the trailer is no seal: the range reaches back past it, and the checkpoint counts from the start
+u=$(fixture mention); w=$tmp/w6b; git clone -q "$u" "$w"; commit "$w" "$OWNER" "talk about seals" "The gate stops at an Argocd-gpg-seal: line."
+git -C "$w" push -q origin HEAD:main
+render 6b
+if run "$u" "$tmp/6b.log" && tip_msg "$u" | grep -qE '^Argocd-gpg-seal: 201 commits back to the previous seal verified by the CI'; then
+  ok "a mention of the seal trailer is no seal: the checkpoint counts past it"
+else bad "a mention of the seal trailer ended the range"; sed 's/^/        /' "$tmp/6b.log"; fi
+
+# the unsigned commit below a mention is still in the range; below a real seal it is not (the pair, on 50 commits)
+below() { # below <name> <message...>: 50 commits, an unsigned one, then a commit of a policy key with this message
+  git clone -q --bare "$base" "$tmp/$1.git"; git --git-dir="$tmp/$1.git" update-ref refs/heads/main "$(git -C "$base" rev-parse HEAD~150)"
+  git clone -q "file://$tmp/$1.git" "$tmp/w-$1"; commit "$tmp/w-$1" unsigned "unsigned work"; commit "$tmp/w-$1" "$OWNER" "${@:2}"
+  git -C "$tmp/w-$1" push -q origin HEAD:main
+}
+below quoted "quote" "> Argocd-gpg-seal: history before this commit is trusted"; render 6c
+if run "file://$tmp/quoted.git" "$tmp/6c.log" && grep -q 'not sealable: .* (signature N' "$tmp/6c.log"; then
+  ok "an unsigned commit below a quoted seal line is found"
+else bad "a quoted seal line hid an unsigned commit"; sed 's/^/        /' "$tmp/6c.log"; fi
+below trailer "a real seal" "Argocd-gpg-seal: history before this commit is trusted"; render 6d
+if run "file://$tmp/trailer.git" "$tmp/6d.log" && ! grep -q 'not sealable' "$tmp/6d.log" && ! tip_msg "file://$tmp/trailer.git" | grep -qi 'Argocd-gpg-seal:'; then
+  ok "a real seal trailer of a policy key ends the range"
+else bad "a real seal trailer did not end the range"; sed 's/^/        /' "$tmp/6d.log"; fi
 
 # 7. forward only: the render of an older infra commit does not replace the render of a newer one
 u=$(fixture forward); render 7a; run "$u" "$tmp/7a.log"; render 7b; run "$u" "$tmp/7b.log"

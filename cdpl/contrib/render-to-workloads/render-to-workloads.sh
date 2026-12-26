@@ -20,7 +20,7 @@
 #                               targets=("<folder or pathspec>:<function>" ...). Each function makes <folder> of the
 #                               workloads checkout (the current directory) equal to the render of $src; it may call
 #                               copy_to_workloads <table>. An entry whose files another function writes names `true`
-#   WORKLOADS_POLICY_FILE       the source integrity policy (AppProject and public keys), relative to <source checkout>
+#   WORKLOADS_POLICY_FILE       the source integrity policy (a keyring ConfigMap: `<key ID>: |` entries with the public keys), relative to <source checkout>
 #   WORKLOADS_COMMIT_NAME, WORKLOADS_COMMIT_EMAIL   author and committer of the render commit
 #   WORKLOADS_SOURCE_NAME       optional: what the commit message calls the source repository (default: infra)
 # Exit 0 when workloads already equals the render or the push worked. Prints no secret.
@@ -29,7 +29,7 @@
 # validly signed commit with the trailer `Argocd-gpg-seal:` (strict source integrity, one gpg per commit). With a
 # long unsealed run a render costs seconds per commit and the repo-server can time out. So once SEAL_EVERY or more commits lie between the
 # parent of the render commit and the newest seal, the render commit carries that trailer itself, but only after this script has
-# verified every one of those commits as Argo CD does: a good signature by a key of the AppProject's policy. The keys and the policy
+# verified every one of those commits as Argo CD does: a good signature by a key of the policy. The keys and the policy
 # come from THE SOURCE checkout (WORKLOADS_POLICY_FILE, what the principal
 # pushes), never from the workloads tree, which a forged commit could change along with ci/verify-signatures.sh. A range that does
 # not verify gets no seal; the commit is then made and gated exactly as without this step.
@@ -96,23 +96,28 @@ verify_home=$keys/v
 install -m700 -d "$verify_home"
 awk '/-----BEGIN PGP PUBLIC KEY BLOCK-----/ { p = 1 } p { sub(/^[[:space:]]+/, ""); print } /-----END PGP PUBLIC KEY BLOCK-----/ { p = 0 }' \
   "$policy" >"$keys/policy.asc"
-mapfile -t policy_fprs < <(awk '/^[[:space:]]+keys:[[:space:]]*$/ { k = 1; next }
-  k && /^[[:space:]]+-[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]*$/ { print toupper($2); next } k { k = 0 }' "$policy" | sort -u)
-[ "${#policy_fprs[@]}" -gt 0 ] || die "no key fingerprint in the policy $policy"
+# the keys the policy file (a keyring ConfigMap) names: one `<16 hex key ID>: |` entry each, its armored block below it
+mapfile -t policy_names < <(awk '/^[[:space:]]+[0-9A-F]+: \|[[:space:]]*$/ { sub(/:.*/, ""); print $1 }' "$policy" | sort -u)
+[ "${#policy_names[@]}" -gt 0 ] || die "no key in the policy $policy"
 GNUPGHOME=$verify_home gpg --batch --quiet --import "$keys/policy.asc" 2>/dev/null || die "cannot import the keys of the policy"
-printf '%s:6:\n' "${policy_fprs[@]}" | GNUPGHOME=$verify_home gpg --batch --quiet --import-ownertrust 2>/dev/null \
-  || die "cannot set the ownertrust of the policy keys"
 GNUPGHOME=$verify_home gpg --batch --quiet --check-trustdb >/dev/null 2>&1 || true   # built once, so each verification stays quiet
 have=$(GNUPGHOME=$verify_home gpg --batch --with-colons --with-fingerprint --list-keys | awk -F: '$1 == "fpr" { print $10 }')
-for f in "${policy_fprs[@]}"; do grep -qx "$f" <<<"$have" || die "the policy names the key $f, but its keyring has no such key"; done
+policy_fprs=()
+for id in "${policy_names[@]}"; do
+  f=$(grep -m1 -x ".*$id" <<<"$have") || die "the policy names the key $id, but its keyring has no such key"
+  policy_fprs+=("$f")
+done
+printf '%s:6:\n' "${policy_fprs[@]}" | GNUPGHOME=$verify_home gpg --batch --quiet --import-ownertrust 2>/dev/null \
+  || die "cannot set the ownertrust of the policy keys"
 policy_ids=" $(for f in "${policy_fprs[@]}"; do printf '%s ' "${f:24}"; done)"
 
-# The commits between <rev> and the newest valid seal, each checked as Argo CD checks it. Prints their number when every one
+# The commits between <rev> and the newest valid seal (the trailer, signed by a policy key), each checked as Argo CD checks it. Prints their number when every one
 # carries a good signature by a policy key; prints nothing (and the first offenders to stderr) otherwise.
 verified_since_seal() {
   local rev=$1 seals=() n=0 bad=0 sha g kid
-  mapfile -t seals < <(GNUPGHOME=$verify_home git log --format='%G? %H %GK' --grep='Argocd-gpg-seal:' --regexp-ignore-case "$rev" \
-    | awk -v ids="$policy_ids" '$1 == "G" && index(ids, " " $3 " ") { print $2 }')
+  # the grep narrows the list; the fourth field is filled only by a commit that has the name among its trailers, as git reads them
+  mapfile -t seals < <(GNUPGHOME=$verify_home git log --format='%G? %H %GK %(trailers:key=Argocd-gpg-seal,keyonly,separator=%x2C)' \
+    --grep='Argocd-gpg-seal:' --regexp-ignore-case "$rev" | awk -v ids="$policy_ids" 'NF >= 4 && $1 == "G" && index(ids, " " $3 " ") { print $2 }')
   while read -r sha g kid; do
     n=$((n + 1))
     if [ "$g" != G ] || [ -z "$kid" ] || [[ $policy_ids != *" $kid "* ]]; then
@@ -181,7 +186,7 @@ while :; do
   parent=$(git rev-parse --verify HEAD)
   since=$(verified_since_seal "$parent")
   if [ -z "$since" ]; then
-    echo "render-to-workloads: no seal: a commit since the newest seal is not signed by a key of the policy (Argo CD refuses it too)" >&2
+    echo "render-to-workloads: no seal: a commit since the newest seal is not signed by a key of the policy" >&2
   elif [ "$since" -ge "$SEAL_EVERY" ]; then
     printf 'Argocd-gpg-seal: %s commits back to the previous seal verified by the CI before this commit (parent %s, keys of the policy at infra@%s)\n' \
       "$since" "$parent" "${rev:0:12}" >>"$work/msg"

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- `contrib/render-to-workloads`: `WORKLOADS_POLICY_FILE` is a keyring ConfigMap (one `<16 hex key ID>: |` entry per public key); the `keys:` list of an AppProject is no longer read. A commit that only mentions the seal trailer in its text no longer ends the range a checkpoint seal counts back over: it takes the trailer itself, signed by a policy key.
+
 ## 0.3.2
 
 - `watch`: the watcher takes a new release by itself. After every finished run it asks systemd what its unit starts, and when that is another binary or config than at its own start, it ends with 0 and `Restart=always` starts the new one. It never ends during a run. A switch does not restart it, so until now it went on with the old binary and the old config. Needs `systemctl` on the unit's `PATH`; without an answer it says so and stays.
