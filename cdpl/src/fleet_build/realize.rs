@@ -4,6 +4,7 @@
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use super::nocompile;
 use super::plan::Plans;
@@ -17,6 +18,80 @@ pub trait Nix {
     fn read(&mut self, args: &[String]) -> Option<String>;
     /// `nix build --dry-run --no-link`: success, and everything it wrote.
     fn dry_run(&mut self, installables: &[String]) -> (bool, String);
+    /// Put one regular file into the store under `name` with the flat hash of `store add-file`, its out-link made before the
+    /// connection ends: no garbage collection can run between the two.
+    fn add_file(&mut self, file: &Path, name: &str, out_link: &Path) -> bool;
+    /// `nix-store --add-root <root> -r <path>`.
+    fn add_root(&mut self, root: &Path, store_path: &str) -> bool;
+}
+
+/// The programs of the host.
+pub struct Host;
+
+impl Nix for Host {
+    fn run(&mut self, args: &[String]) -> bool {
+        Command::new("nix")
+            .args(args)
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn read(&mut self, args: &[String]) -> Option<String> {
+        let out = Command::new("nix")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    }
+
+    fn dry_run(&mut self, installables: &[String]) -> (bool, String) {
+        let out = Command::new("nix")
+            .args(["build", "--dry-run", "--no-link"])
+            .args(installables)
+            .stdin(Stdio::null())
+            .output();
+        match out {
+            Ok(out) => (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            ),
+            Err(e) => (false, format!("nix: {e}")),
+        }
+    }
+
+    // A direct path value: `--argstr` applies lambdas only in the legacy derivation path, which rejects a plain store path.
+    fn add_file(&mut self, file: &Path, name: &str, out_link: &Path) -> bool {
+        let expr = format!(
+            "builtins.path {{ path = builtins.getEnv \"NIXDEPLOY_TARGETS_FILE\"; name = \"{name}\"; recursive = false; }}"
+        );
+        Command::new("nix")
+            .args(["build", "--impure", "--expr", &expr, "--out-link"])
+            .arg(out_link)
+            .env("NIXDEPLOY_TARGETS_FILE", file)
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn add_root(&mut self, root: &Path, store_path: &str) -> bool {
+        Command::new("nix-store")
+            .arg("--add-root")
+            .arg(root)
+            .args(["-r", store_path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
 }
 
 fn words(args: &[&str]) -> Vec<String> {
@@ -397,6 +472,14 @@ mod tests {
 
         fn dry_run(&mut self, _: &[String]) -> (bool, String) {
             (true, self.dry.clone())
+        }
+
+        fn add_file(&mut self, _: &Path, _: &str, _: &Path) -> bool {
+            unreachable!("not part of realization")
+        }
+
+        fn add_root(&mut self, _: &Path, _: &str) -> bool {
+            unreachable!("not part of realization")
         }
     }
 
