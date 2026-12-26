@@ -59,7 +59,7 @@ NIXDEPLOY_PUBLISH_WATCH_SECONDS and NIXDEPLOY_PUBLISH_WATCH_INTERVAL.";
 
 /// Configuration for one publisher run. Flags override the environment variables named
 /// in [`USAGE`]; the environment in turn overrides the defaults, matching the Python
-/// worker. Built by [`parse_args`] or [`Config::from_env`].
+/// worker. Built by [`parse_args`].
 #[derive(Debug, Clone)]
 pub struct Config {
     pub queue: PathBuf,
@@ -73,33 +73,22 @@ pub struct Config {
 }
 
 impl Config {
-    /// The queue, state, signing key, store root and origin directories, resolved from
-    /// flags and environment exactly as `nixdeploy-publisher.py` resolves its module
-    /// constants. `origin` is `state/origin`, `results` is `state/results`.
-    pub fn from_env() -> Self {
+    /// What the environment says before the flags are read: paths and the pointer switch.
+    /// The numbers are parsed by [`parse_args`], which refuses a malformed one.
+    fn defaults_from_env() -> Self {
+        let path = |name: &str, default: &str| {
+            env::var_os(name).map_or_else(|| PathBuf::from(default), PathBuf::from)
+        };
         Self {
-            queue: PathBuf::from(
-                env_var("NIXDEPLOY_PUBLISH_QUEUE").unwrap_or_else(|| DEFAULT_QUEUE.to_string()),
-            ),
-            state: PathBuf::from(
-                env_var("NIXDEPLOY_PUBLISH_STATE").unwrap_or_else(|| DEFAULT_STATE.to_string()),
-            ),
-            signing_key_file: PathBuf::from(
-                env_var("NIXDEPLOY_MANIFEST_SIGNING_KEY")
-                    .unwrap_or_else(|| DEFAULT_SIGNING_KEY.to_string()),
-            ),
-            store_root: PathBuf::from(
-                env_var("NIXDEPLOY_STORE_ROOT").unwrap_or_else(|| DEFAULT_STORE_ROOT.to_string()),
-            ),
-            pointer: env_var("NIXDEPLOY_PUBLISH_POINTER")
+            queue: path("NIXDEPLOY_PUBLISH_QUEUE", DEFAULT_QUEUE),
+            state: path("NIXDEPLOY_PUBLISH_STATE", DEFAULT_STATE),
+            signing_key_file: path("NIXDEPLOY_MANIFEST_SIGNING_KEY", DEFAULT_SIGNING_KEY),
+            store_root: path("NIXDEPLOY_STORE_ROOT", DEFAULT_STORE_ROOT),
+            pointer: env::var_os("NIXDEPLOY_PUBLISH_POINTER")
                 .is_some_and(|value| !value.is_empty() && value != "0"),
-            origin_epoch: parse_origin_epoch_env().unwrap_or_default(),
-            watch_seconds: env_var("NIXDEPLOY_PUBLISH_WATCH_SECONDS")
-                .and_then(|value| value.parse::<f64>().ok())
-                .unwrap_or(0.0),
-            watch_interval: env_var("NIXDEPLOY_PUBLISH_WATCH_INTERVAL")
-                .and_then(|value| value.parse::<f64>().ok())
-                .unwrap_or(2.0),
+            origin_epoch: None,
+            watch_seconds: 0.0,
+            watch_interval: 2.0,
         }
     }
 
@@ -201,9 +190,8 @@ pub fn parse_args(args: &[String]) -> Result<Config> {
     let env_epoch = parse_origin_epoch_env().map_err(PublishQueueError::Usage)?;
     let mut config = Config {
         origin_epoch: env_epoch,
-        ..Config::from_env_without_epoch()
+        ..Config::defaults_from_env()
     };
-    config.origin_epoch = env_epoch;
     config.watch_seconds = parse_watch_env("NIXDEPLOY_PUBLISH_WATCH_SECONDS", 0.0)?;
     config.watch_interval = parse_watch_env("NIXDEPLOY_PUBLISH_WATCH_INTERVAL", 2.0)?;
 
@@ -283,14 +271,6 @@ pub fn parse_args(args: &[String]) -> Result<Config> {
         return usage("--origin-epoch needs --pointer".to_string());
     }
     Ok(config)
-}
-
-impl Config {
-    fn from_env_without_epoch() -> Self {
-        let mut config = Self::from_env();
-        config.origin_epoch = None;
-        config
-    }
 }
 
 /// A validated queue descriptor: the fields `release_request` in the Python worker
@@ -1317,11 +1297,6 @@ fn duration_from_seconds(seconds: f64) -> Duration {
     } else {
         Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
     }
-}
-
-/// The queue glob used by the watch loop and by tests: `queue/request-*.json`.
-pub fn queue_paths(queue: &Path) -> Vec<PathBuf> {
-    glob_descriptors(queue).unwrap_or_default()
 }
 
 #[cfg(test)]
