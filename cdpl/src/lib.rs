@@ -24,6 +24,7 @@ pub mod atomicfile;
 pub mod ci_gate;
 pub mod contract;
 pub mod delta;
+pub mod fleet_build;
 pub mod fleet_render;
 pub mod hold;
 pub mod job;
