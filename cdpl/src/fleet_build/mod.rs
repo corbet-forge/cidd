@@ -4,4 +4,5 @@
 
 pub mod freshness;
 pub mod plan;
+pub mod records;
 pub mod select;
