@@ -46,6 +46,10 @@ pub fn walk(
 ) -> Result<Walked, String> {
     let records: Vec<Record> = serde_json::from_value(plan["publication"].clone())
         .map_err(|e| format!("nixdeploy-build: the publication list of the plan: {e}"))?;
+    // A plan without a single record would end green and publish nothing.
+    if records.is_empty() {
+        return Err("nixdeploy-build: the publication list of the plan is empty".into());
+    }
     if let Some(bad) = records.iter().find(|r| !planes.contains(&r.plane.as_str())) {
         return Err(format!(
             "nixdeploy-build: unknown plane '{}' in the publication record of {}",
@@ -95,6 +99,15 @@ pub fn walk(
     Ok(out)
 }
 
+/// False when exactly this realization is planned already; the same id for something else stays an error.
+fn add_realization(out: &mut Walked, id: &str, label: &str, what: &str) -> Result<bool, String> {
+    let line = format!("{id}|{label}|{what}");
+    if out.plans.realization_lines().lines().any(|l| l == line) {
+        return Ok(false);
+    }
+    out.plans.realization(id, label, what).map(|()| true)
+}
+
 fn record_plans(
     plan: &Value,
     selectors: &Selectors,
@@ -104,20 +117,22 @@ fn record_plans(
     if !selectors.selected(&r.host_attr, &r.plane) {
         return Ok(());
     }
-    out.selected += 1;
-    out.published += 1;
-    let derivation = |id: &str| {
-        if plan["planes"][id].is_null() {
-            installable(plan, FIRST_PLANE, &r.host_attr)
-        } else {
-            installable(plan, "planes", id)
-        }
+    // Only a NixOS plane may be the host's own toplevel: a mistyped target of another plane must not publish the system.
+    let target = if r.plane == FIRST_PLANE && plan["planes"][&r.target].is_null() {
+        installable(plan, FIRST_PLANE, &r.host_attr)?
+    } else {
+        installable(plan, "planes", &r.target)?
     };
-    out.plans.realization(
+    // A second record of the same target (a host published under a second name too) adds only its publication line.
+    if add_realization(
+        out,
         &r.target,
         &format!("{}/{}", r.host_attr, r.plane),
-        &derivation(&r.target)?,
-    )?;
+        &target,
+    )? {
+        out.selected += 1;
+        out.published += 1;
+    }
     // The receiver indexes the signed manifest by this name: an odd one fails its host, not the run.
     if r.host.is_empty()
         || !r
@@ -133,7 +148,8 @@ fn record_plans(
         return Ok(());
     }
     if let Some(rescue) = &r.rescue {
-        out.plans.realization(
+        add_realization(
+            out,
             rescue,
             &format!("{}/nixrescue", r.host_attr),
             &installable(plan, "planes", rescue)?,
@@ -242,5 +258,38 @@ mod tests {
         let w = walk(&p, &Selectors::default(), PLANES, None).unwrap();
         assert_eq!(w.failed, ["alpha"]);
         assert_eq!(lines(&w.plans.publication_lines()), ["plane|rt-beta"]);
+    }
+
+    #[test]
+    fn a_second_name_of_a_target_adds_a_publication_line_and_no_second_build() {
+        let mut p = plan();
+        let mut second = p["publication"][0].clone();
+        second["host"] = json!("rt-alpha-old");
+        p["publication"].as_array_mut().unwrap().push(second);
+        let w = walk(&p, &Selectors::default(), PLANES, None).unwrap();
+        assert_eq!(lines(&w.plans.realization_lines()).len(), 3);
+        assert_eq!((w.selected, w.published), (2, 2));
+        assert!(w
+            .plans
+            .publication_lines()
+            .contains("plane|rt-alpha-old|nixos|"));
+    }
+
+    #[test]
+    fn a_mistyped_target_of_another_plane_never_becomes_the_system() {
+        let mut p = plan();
+        p["publication"][1] = record("alpha", "system-manager", "alpha-typo", None);
+        assert!(walk(&p, &Selectors::default(), PLANES, None)
+            .unwrap_err()
+            .contains("planes.alpha-typo"));
+    }
+
+    #[test]
+    fn a_plan_without_records_is_refused() {
+        let mut p = plan();
+        p["publication"] = json!([]);
+        assert!(walk(&p, &Selectors::default(), PLANES, Some("far"))
+            .unwrap_err()
+            .contains("empty"));
     }
 }
