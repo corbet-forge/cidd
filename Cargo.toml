@@ -1,3 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["cidd", "cdpl"]
+
+# No `unsafe` in any member: what std lacks comes from rustix and signal-hook.
+[workspace.lints.rust]
+unsafe_code = "forbid"

@@ -198,9 +198,11 @@ fn a_termination_waits_for_the_step_and_keeps_its_directory() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let pid = i32::try_from(child.id()).expect("pid");
-    // SAFETY: signalling the child this test started.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::TERM,
+    )
+    .expect("signal the child");
     let (code, out) = said(child.wait_with_output().expect("wait"));
     assert_eq!(code, Some(143), "{out}");
     assert!(out.contains("retaining interrupted job scratch"), "{out}");

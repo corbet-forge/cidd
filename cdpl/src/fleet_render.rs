@@ -9,7 +9,8 @@
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ci_gate::{CiGate, Refusal};
@@ -55,18 +56,16 @@ const REQUIRED: [&str; 9] = [
 ];
 
 /// The signal that asked the job to stop, 0 before one did.
-static SIGNAL: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn remember(signal: libc::c_int) {
-    SIGNAL.store(signal, Ordering::SeqCst);
-}
+static SIGNAL: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
 
 /// From here on HUP, INT and TERM are remembered and acted on when the running step has ended: it
 /// may still be writing.
 fn catch_signals() {
-    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
-        unsafe { libc::signal(signal, remember as *const () as libc::sighandler_t) };
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
+        // A job that cannot hear the request to stop would be cut off in the middle of a step.
+        signal_hook::flag::register_usize(signal, Arc::clone(&SIGNAL), signal as usize)
+            .expect("catching HUP, INT and TERM");
     }
 }
 

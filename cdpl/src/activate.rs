@@ -545,10 +545,11 @@ fn run_bounded(
             Err(e) => return Err(BoundedError::Spawn(e.to_string())),
         }
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            // SAFETY: signalling the process group this function created for the child.
-            unsafe {
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-            }
+            // The process group this function created for the child.
+            let _ = rustix::process::kill_process_group(
+                rustix::process::Pid::from_child(&child),
+                rustix::process::Signal::KILL,
+            );
             let _ = child.kill();
             let _ = child.wait();
             let _ = collect(reader);

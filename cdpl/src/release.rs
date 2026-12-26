@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -1201,22 +1200,15 @@ impl PromotionLock {
             .write(true)
             .open(path)
             .map_err(|e| PromotionError::Lock(path.to_path_buf(), e.to_string()))?;
-        let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if status != 0 {
-            return Err(PromotionError::Lock(
-                path.to_path_buf(),
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
+        file.lock()
+            .map_err(|e| PromotionError::Lock(path.to_path_buf(), e.to_string()))?;
         Ok(Self { file })
     }
 }
 
 impl Drop for PromotionLock {
     fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.file.unlock();
     }
 }
 

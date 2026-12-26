@@ -62,8 +62,18 @@ url = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 
-# gethostname(2) (receive.rs): the manifest is one combined document keyed by hostname (see
-# lib/manifest.nix), so the receiver needs its own hostname to find its entry in it. Reused
-# from nixnet's own dependency list rather than shelling out to a `hostname` command or a
-# higher-level crate for one syscall.
+# The open(2) flag and errno constants (report.rs, publish_queue.rs).
 libc = "0.2"
+
+# The system calls std has no function for, without `unsafe` here: the hostname this receiver
+# looks itself up by, and ending a probe's whole process group.
+rustix = { version = "1", features = ["process", "system"] }
+
+# Remembering HUP, INT and TERM in the render job.
+signal-hook = "0.4"
+
+[dev-dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[lints]
+workspace = true

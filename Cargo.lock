@@ -904,11 +904,13 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "signal-hook",
  "ureq 2.12.1",
  "url",
 ]

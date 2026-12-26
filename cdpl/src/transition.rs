@@ -293,7 +293,6 @@ pub struct RunLock {
 
 impl RunLock {
     pub fn acquire(cfg: &ReceiverConfig) -> Result<RunLock, String> {
-        use std::os::unix::io::AsRawFd as _;
         fs::create_dir_all(&cfg.state_directory).map_err(|e| {
             format!(
                 "preparing declared state directory {}: {}",
@@ -310,14 +309,8 @@ impl RunLock {
             .write(true)
             .open(&path)
             .map_err(|e| format!("opening {}: {}", path.display(), e))?;
-        // SAFETY: flock on a file descriptor this value owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(format!(
-                "locking {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
+        file.lock()
+            .map_err(|e| format!("locking {}: {}", path.display(), e))?;
         Ok(RunLock { _file: file })
     }
 }

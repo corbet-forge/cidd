@@ -4196,21 +4196,15 @@ pub fn parse_args(args: &[String]) -> PathBuf {
 }
 
 /// This machine's own hostname -- the key this receiver looks itself up by in the
-/// manifest's fleet-wide `hosts` map (see `manifest.rs`'s "Wire shape"). A direct
-/// `gethostname(2)` call rather than shelling out to a `hostname` binary or reading
-/// `networking.hostName` out of some rendered config: it needs no PATH lookup, no extra
-/// process, and no assumption that this crate's own config file happens to carry a copy of
-/// a fact the kernel already has.
+/// manifest's fleet-wide `hosts` map (see `manifest.rs`'s "Wire shape"). uname(2) rather than
+/// shelling out to a `hostname` binary or reading `networking.hostName` out of some rendered
+/// config: it needs no PATH lookup, no extra process, and no assumption that this crate's own
+/// config file happens to carry a copy of a fact the kernel already has.
 fn local_hostname() -> Result<String, String> {
-    // 256 bytes comfortably covers POSIX's HOST_NAME_MAX (64) with room to spare; a
-    // hostname that still doesn't fit is not a case worth a resizing retry loop for.
-    let mut buf = vec![0u8; 256];
-    let ret = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if ret != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8(buf[..len].to_vec())
+    rustix::system::uname()
+        .nodename()
+        .to_str()
+        .map(str::to_owned)
         .map_err(|e| format!("hostname is not valid UTF-8: {}", e))
 }
 

@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::TcpListener;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2088,8 +2087,14 @@ fn finishes_within<T: Send + 'static>(
 }
 
 fn mkfifo(path: &Path) {
-    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -2361,7 +2366,7 @@ fn a_rollback_filed_while_a_step_waits_for_the_promotion_lock_is_seen() {
         .truncate(false)
         .open(f.origin.join(".promotion.lock"))
         .unwrap();
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    lock.lock().unwrap();
     let args = f.args("request-1", &new, Some(&base), f.ring_args(Some(DEADLINE)));
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -2383,7 +2388,7 @@ fn a_rollback_filed_while_a_step_waits_for_the_promotion_lock_is_seen() {
         },
         1750,
     );
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    lock.unlock().unwrap();
 
     // The step takes the lock and reads the reports as they are now: it halts instead of
     // opening `early` on evidence that is no longer true.

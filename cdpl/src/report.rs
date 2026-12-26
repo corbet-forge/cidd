@@ -46,7 +46,6 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Read as _;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -369,22 +368,15 @@ impl SlotLock {
         if !metadata.is_file() {
             return Err(format!("{} is not a regular file", path.display()));
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(format!(
-                "locking {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
+        file.lock()
+            .map_err(|e| format!("locking {}: {}", path.display(), e))?;
         Ok(Self { file })
     }
 }
 
 impl Drop for SlotLock {
     fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.file.unlock();
     }
 }
 
@@ -474,6 +466,12 @@ pub fn load(dir: &Path, host: &str, plane: &str) -> Result<Option<Report>, Strin
 
 #[cfg(test)]
 mod tests {
+    fn mkfifo(path: &std::path::Path) {
+        let kind = rustix::fs::FileType::Fifo;
+        let mode = rustix::fs::Mode::from_raw_mode(0o644);
+        rustix::fs::mknodat(rustix::fs::CWD, path, kind, mode, 0).expect("a FIFO");
+    }
+
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -813,8 +811,7 @@ mod tests {
         fs::remove_file(&lock).unwrap();
 
         // A FIFO nobody writes to would block an ordinary open.
-        let c_path = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        mkfifo(&lock);
         let error = store_in_time(dir.clone(), report()).expect_err("a FIFO is no lock");
         assert!(error.contains("not a regular file"), "{}", error);
         fs::remove_file(&lock).unwrap();
@@ -843,8 +840,7 @@ mod tests {
         };
 
         // A FIFO nobody writes to would block `open` or `read` forever.
-        let c_path = std::ffi::CString::new(slot.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        mkfifo(&slot);
         let error = load_in_time(dir.clone()).expect_err("a FIFO is no report");
         assert!(error.contains("not a regular file"), "{}", error);
         fs::remove_file(&slot).unwrap();
