@@ -1,7 +1,7 @@
 //! The plans of one run from the plan evaluation: the caller's `publication` list names each machine's planes, and this walks it.
 //! Nothing here knows a machine or a place.
 
-use super::plan::{installable, Plane, Plans};
+use super::plan::{installable, retention_names, Plane, Plans};
 use super::select::Selectors;
 use serde::Deserialize;
 use serde_json::Value;
@@ -79,6 +79,11 @@ pub fn walk(
         published: 0,
         failed: Vec::new(),
     };
+    // Kept in the host store whatever the selectors say, and never published.
+    for name in retention_names(plan)? {
+        out.plans
+            .retention(&name, &installable(plan, "retention", &name)?)?;
+    }
     for record in records.iter().filter(|r| r.plane == FIRST_PLANE) {
         record_plans(plan, selectors, record, &mut out)?;
     }
@@ -185,6 +190,7 @@ mod tests {
     fn plan() -> Value {
         json!({
             "nixos": {"alpha": drv("alpha")},
+            "retention": {"crate": drv("crate")},
             "far": {"gamma": drv("gamma")},
             "planes": {"beta-system": drv("beta"), "alpha-rescue": drv("rescue")},
             "publication": [record("alpha", "nixos", "nixos-alpha", Some("alpha-rescue")), record("beta", "system-manager", "beta-system", None)],
@@ -214,6 +220,7 @@ mod tests {
             "plane|rt-alpha|nixos|nixos|-|managed|nixos-alpha|alpha-rescue\nplane|rt-beta|system-manager|system-manager|-|none|beta-system|-\n"
         );
         assert_eq!((w.selected, w.published, w.failed.len()), (3, 2, 0));
+        assert!(w.plans.retention_lines().starts_with("crate|/nix/store/"));
     }
 
     #[test]
