@@ -352,7 +352,30 @@ pub trait Fetcher {
 /// Every network read that gates a receiver run is bounded. Fetching happens before any
 /// activation state is touched, so a timeout is a safe failed run that the next timer tick
 /// can retry; an unbounded read can silently stop convergence forever.
-pub const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// 20 s cuts short a stalled connection while still leaving room for an edge proxy that fails
+/// over from a primary origin to a fallback origin (for example, two ~8 s upstream legs).
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Short pause before retrying a failed small-file GET so a transient connection reset or
+/// canceled proxy stream has a moment to clear without stalling the run.
+pub(crate) const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+/// Issues one HTTP(S) GET for a small text file (manifest or narinfo), retrying once after
+/// [`RETRY_PAUSE`] on a transport error (timeout, connection reset, or dropped stream). HTTP
+/// status responses such as 404 are returned immediately without retrying because the server
+/// already answered. The error is boxed to keep the `Result` small.
+pub(crate) fn get_with_retry(
+    url: &str,
+    timeout: Duration,
+) -> Result<ureq::Response, Box<ureq::Error>> {
+    match ureq::get(url).timeout(timeout).call() {
+        Err(ureq::Error::Transport(_)) => {
+            std::thread::sleep(RETRY_PAUSE);
+            ureq::get(url).timeout(timeout).call().map_err(Box::new)
+        }
+        other => other.map_err(Box::new),
+    }
+}
 
 /// A manifest source that is a local file instead of a URL: `file:///path` or an absolute path.
 /// `None` for everything else (an HTTP(S) URL).
@@ -392,9 +415,7 @@ impl Fetcher for HttpFetcher {
         if let Some(path) = local_source_path(url) {
             return read_local_source(path);
         }
-        ureq::get(url)
-            .timeout(FETCH_TIMEOUT)
-            .call()
+        get_with_retry(url, FETCH_TIMEOUT)
             .map_err(|e| e.to_string())?
             .into_string()
             .map_err(|e| e.to_string())

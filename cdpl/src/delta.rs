@@ -20,10 +20,17 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::process::Command;
+use std::time::Duration;
 
 use url::Url;
 
-use crate::manifest::FETCH_TIMEOUT;
+use crate::manifest::get_with_retry;
+
+/// Per-attempt timeout for a `.narinfo` GET. A narinfo is a few hundred bytes of text, never a
+/// NAR transfer, and `compute` queries missing paths serially; bounding each try to 10 s
+/// matches the other small HTTP calls in this crate and avoids hanging a delta walk for a full
+/// minute on a stalled connection.
+const NARINFO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Nix's default store directory. Not configurable here: a receiver running a non-default
 /// store directory is a genuinely unusual setup this crate does not claim to support, and
@@ -238,7 +245,7 @@ impl NarinfoSource for HttpNarinfoSource {
                     continue;
                 }
             };
-            match ureq::get(&url).timeout(FETCH_TIMEOUT).call() {
+            match get_with_retry(&url, NARINFO_TIMEOUT).map_err(|e| *e) {
                 Ok(response) => {
                     let body = response
                         .into_string()
@@ -718,5 +725,101 @@ mod tests {
             "exactly at the ceiling is not over it"
         );
         assert!(exceeds_ceiling(101, Some(100)));
+    }
+
+    #[test]
+    fn dropped_or_stalled_small_file_get_pauses_retries_once_and_fails_fast() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        use crate::manifest::{Fetcher, HttpFetcher, FETCH_TIMEOUT, RETRY_PAUSE};
+
+        assert!(NARINFO_TIMEOUT <= Duration::from_secs(10));
+        assert!(FETCH_TIMEOUT <= Duration::from_secs(20));
+        assert!(RETRY_PAUSE > Duration::ZERO);
+
+        let drain_headers = |stream: &std::net::TcpStream| {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                line.clear();
+            }
+        };
+
+        let drop_then_serve = |body: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = std::thread::spawn(move || {
+                let (first, _) = listener.accept().expect("accept 1");
+                drain_headers(&first);
+                drop(first);
+
+                let (mut second, _) = listener.accept().expect("accept 2");
+                drain_headers(&second);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = second.write_all(resp.as_bytes());
+            });
+            (addr, handle)
+        };
+
+        // 1) Dropped narinfo stream pauses, retries once, and succeeds.
+        let narinfo_body = "StorePath: x\nNarSize: 4242\nReferences: \n";
+        let (addr, server) = drop_then_serve(narinfo_body);
+        let target = format!("/nix/store/{HASH}-nixos-system-host");
+        let source = HttpNarinfoSource {
+            substituters: vec![format!("http://{addr}/fleet?priority=50")],
+            store_dir: DEFAULT_STORE_DIR.to_string(),
+        };
+        let started = Instant::now();
+        let info = source
+            .fetch(&target)
+            .expect("retry recovers dropped narinfo status line");
+        assert_eq!(info.nar_size, 4242);
+        assert!(started.elapsed() >= RETRY_PAUSE);
+        server.join().expect("narinfo server");
+
+        // 2) Dropped manifest stream pauses, retries once, and succeeds.
+        let manifest_body = r#"{"ok":true}"#;
+        let (addr, server) = drop_then_serve(manifest_body);
+        let started = Instant::now();
+        let fetched = HttpFetcher
+            .get(&format!("http://{addr}/manifest.json"))
+            .expect("retry recovers dropped manifest status line");
+        assert_eq!(fetched, manifest_body);
+        assert!(started.elapsed() >= RETRY_PAUSE);
+        server.join().expect("manifest server");
+
+        // 3) Stalled stream times out quickly, pauses, retries once, and succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (stalled, _) = listener.accept().expect("accept stall");
+            let (mut second, _) = listener.accept().expect("accept retry");
+            drain_headers(&second);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                narinfo_body.len(),
+                narinfo_body
+            );
+            let _ = second.write_all(resp.as_bytes());
+            drop(second);
+            drop(stalled);
+        });
+        let started = Instant::now();
+        let resp = get_with_retry(
+            &format!("http://{addr}/fleet/{HASH}.narinfo"),
+            Duration::from_millis(150),
+        )
+        .expect("retry recovers stalled stream");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= RETRY_PAUSE);
+        assert!(elapsed < Duration::from_secs(2));
+        assert_eq!(resp.into_string().expect("body"), narinfo_body);
+        server.join().expect("stalled server");
     }
 }
