@@ -49,20 +49,15 @@ SHIM
 
 grep -q "^version = \"$CIDR_RELEASE_VERSION\"$" "$work/cidd/Cargo.toml" || { echo "cidd/Cargo.toml does not name $CIDR_RELEASE_VERSION" >&2; exit 1; }
 
-# The aarch64 C parts cannot be compiled by the host's cc (it emits x86_64 objects): they need a cross compiler for aarch64 musl.
+# The C parts of the aarch64 program need a compiler that writes aarch64 objects. It is named here by the exact nixpkgs commit, like
+# the Go tools name theirs (corbet-forge/cido), and comes from the binary cache. Until 0.3.2 this looked for one that happened to lie
+# in the runner's /nix/store: the store's cleaning took it away, and the release failed after the x86_64 build (2026-12-27).
+aarch64_nixpkgs='github:NixOS/nixpkgs/b7c2ada94fe99c15b0dbcf4d11fd7850b957a436?narHash=sha256-IItrdb7Puk05RqOBWZYFC5X6Wl1sJmCfh5MWVHw5iMM='
 resolve_aarch64_cc() {
   if [ -n "${CC_aarch64_unknown_linux_musl:-}" ]; then printf '%s\n' "$CC_aarch64_unknown_linux_musl"; return 0; fi
-  local cand
-  cand=$(command -v aarch64-unknown-linux-musl-gcc || true)
-  [ -n "$cand" ] && { printf '%s\n' "$cand"; return 0; }
-  cand=$(command -v aarch64-linux-musl-gcc || true)
-  [ -n "$cand" ] && { printf '%s\n' "$cand"; return 0; }
-  # The nix cross wrapper already in the store on fleet machines (pkgsCross.aarch64-multiplatform-musl.stdenv.cc).
-  local p
-  for p in /nix/store/*aarch64-unknown-linux-musl-gcc-wrapper*/bin/aarch64-unknown-linux-musl-gcc; do
-    [ -x "$p" ] && { printf '%s\n' "$p"; return 0; }
-  done
-  return 1
+  local out
+  out=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths "$aarch64_nixpkgs#pkgsCross.aarch64-multiplatform-musl.stdenv.cc^out") || return 1
+  printf '%s\n' "$out/bin/aarch64-unknown-linux-musl-gcc"
 }
 
 build_target() {
@@ -77,7 +72,7 @@ build_target() {
   if [ "$triple" = aarch64-unknown-linux-musl ]; then
     # The runner's shared toolchain may lack the aarch64 musl stdlib; fetch it once (rustup needs network for this one target).
     rustup target list --installed 2>/dev/null | grep -qx "$triple" || rustup target add "$triple"
-    cc=$(resolve_aarch64_cc) || { echo "no aarch64 musl cross compiler found (set CC_aarch64_unknown_linux_musl)" >&2; exit 1; }
+    cc=$(resolve_aarch64_cc) || { echo "the pinned aarch64 musl compiler could not be fetched (see above)" >&2; exit 1; }
     cxx=${cc%gcc}g++ ; [ -x "$cxx" ] || cxx=
     ar=${cc%gcc}ar ; [ -x "$ar" ] || ar=
     eval "cflags=\"\${CFLAGS_${lower}:-}\""
